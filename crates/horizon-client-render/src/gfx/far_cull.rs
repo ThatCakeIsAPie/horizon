@@ -87,6 +87,7 @@ const OCCLUDED: usize = 1;
 const DRAWS: usize = 2;
 const TRIANGLES: usize = 4;
 const TESTED: usize = 6;
+const ALL_TRIANGLES: usize = 7;
 /// Threads per workgroup of the passes over ids.
 const WORKGROUP: u32 = 64;
 /// Workgroups along x of a dispatch over blocks of ids (the shader's `ROW`).
@@ -179,6 +180,12 @@ impl Record {
             tile.bounds_box(),
         )
         .facing(&s.sides)
+        .voxel(1 << key.level)
+    }
+    /// The record with its voxel size (blocks): `far_raster`'s switch reads it from `a[3]`.
+    fn voxel(mut self, blocks: u32) -> Self {
+        self.a[3] = blocks;
+        self
     }
     pub fn page(&self) -> u32 {
         self.origin[3] as u32
@@ -280,6 +287,8 @@ pub(super) struct FarGpuStats {
     /// Draws and triangles per phase.
     pub draws: [u32; 2],
     pub triangles: [u32; 2],
+    /// The triangles of every solid quad of the records drawn, each face direction.
+    pub all_triangles: u32,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1138,7 +1147,32 @@ impl FarCull {
         }
     }
 
+    /// What `far_raster` reads of this frame's lists: their buffers and pages, with the
+    /// world pass's `globals`.
+    pub fn raster_inputs<'a>(&'a self, globals: &'a wgpu::Buffer) -> super::far_raster::Inputs<'a> {
+        super::far_raster::Inputs {
+            globals,
+            params: &self.params,
+            records: &self.table.buffer,
+            instances: &self.instances.buffer,
+            draws: &self.draws.buffer,
+            counts: &self.counts.buffer,
+            pages: &self.pages,
+        }
+    }
+
     /// Draw calls `draw` makes.
+    /// The arena pages this frame's draws read (the terrain visibility buffer resolves each).
+    pub fn drawn_pages(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pages.iter().map(|&(page, _, _)| page)
+    }
+
+    /// The draws' origins, which their first instance indexes (the visibility buffer's
+    /// resolve reads them as storage).
+    pub fn instance_buffer(&self) -> &wgpu::Buffer {
+        &self.instances.buffer
+    }
+
     pub fn draw_calls(&self) -> usize {
         self.pages.len()
     }
@@ -1249,6 +1283,7 @@ impl FarCull {
                         tested: words[TESTED],
                         draws: [words[DRAWS], words[DRAWS + 1]],
                         triangles: [words[TRIANGLES], words[TRIANGLES + 1]],
+                        all_triangles: words[ALL_TRIANGLES],
                     });
                 }
             }
@@ -1654,6 +1689,51 @@ mod tests {
     fn depth_at(view_proj: &Mat4, distance: f32) -> f32 {
         let p = *view_proj * Vec4::new(0.0, 0.0, -distance, 1.0);
         p.z / p.w
+    }
+
+    /// The world's lens without a far plane, 20 million blocks out (looking west, toward -x):
+    /// the level-22 node (67,108,864 blocks wide) holding the camera, and the one ahead of it
+    /// whose near side is 2e7 blocks away, pass the frustum and, over the sky (depth 0), the
+    /// Hi-Z test; a ridge 1e7 blocks out hides the one ahead.
+    #[test]
+    fn a_level_22_node_stays_in_view_of_the_infinite_lens() {
+        let vp = world_projection(70.0, 16.0 / 9.0, crate::gfx::WORLD_FAR)
+            * Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        let input = FarInputs {
+            camera: DVec3::new(20_000_000.3, 2_000.5, -19_999_999.7),
+            planes: Frustum::from_view_projection(vp).planes,
+            eye: None,
+            view_proj: vp,
+            occlude: true,
+        };
+        let f = Frame::new(&input);
+        assert!(f.planes.iter().all(|p| p.is_finite()));
+        let size = 16 << crate::lod::cube::MAX_CUBE_LEVEL;
+        assert_eq!(size, 67_108_864);
+        let sky = pyramid(128, 72, |_, _| 0.0);
+        let ridge = {
+            let ahead = vp * Vec4::new(-1e7, 0.0, 0.0, 1.0);
+            pyramid(128, 72, move |_, _| ahead.z / ahead.w)
+        };
+        assert!(ridge[0].0[0] > 0.0, "terrain at 1e7 blocks is not the sky");
+        // Node-local mesh bounds: its whole width, the ground from 0 to 300.
+        let (min, max) = (Vec3::ZERO, Vec3::new(size as f32, 300.0, size as f32));
+        for (x, ahead) in [(0, false), (-1, true)] {
+            let key = CubeKey::new(crate::lod::cube::MAX_CUBE_LEVEL, x, 0, -1);
+            let o = origin_rel(key.origin(), f.cam_int, f.cam_frac);
+            assert!(o.is_finite());
+            let (lo, hi) = (o + min, o + max);
+            assert!(
+                in_frustum(&f.planes, lo, hi, 1.0),
+                "{key:?}: in the frustum"
+            );
+            assert!(box_seen_in(&vp, lo, hi, &sky), "{key:?}: seen over the sky");
+            assert_eq!(
+                !box_seen_in(&vp, lo, hi, &ridge),
+                ahead,
+                "{key:?} behind the ridge"
+            );
+        }
     }
 
     #[test]
