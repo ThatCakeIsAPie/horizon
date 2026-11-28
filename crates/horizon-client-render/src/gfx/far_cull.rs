@@ -568,6 +568,15 @@ impl FarRecords {
         for (&key, tile) in tiles {
             match tile.far_class(key.level, now) {
                 FarClass::Gpu => {
+                    let wet = tile.drawn().sorted_indices.is_some();
+                    assert_eq!(self.water.contains(&key), wet, "{key:?}'s water");
+                    water += usize::from(wet);
+                    assert!(!self.cpu.contains(&key), "{key:?} is also the CPU's");
+                    // Translucent quads alone hold no arena page: no record (see `sync`).
+                    if tile.drawn().solid == 0 {
+                        assert!(!self.ids.contains_key(&key), "{key:?} has a record");
+                        continue;
+                    }
                     gpu += 1;
                     let id = self
                         .ids
@@ -577,10 +586,6 @@ impl FarRecords {
                         self.records[*id as usize].same(&Record::of(key, tile)),
                         "{key:?}'s record is stale"
                     );
-                    assert!(!self.cpu.contains(&key), "{key:?} is also the CPU's");
-                    let wet = tile.drawn().sorted_indices.is_some();
-                    assert_eq!(self.water.contains(&key), wet, "{key:?}'s water");
-                    water += usize::from(wet);
                 }
                 FarClass::Cpu => {
                     cpu += 1;
@@ -594,7 +599,11 @@ impl FarRecords {
                 }
             }
         }
-        assert_eq!(self.ids.len(), gpu, "records of tiles that are not Gpu");
+        assert_eq!(
+            self.ids.len(),
+            gpu,
+            "records of tiles that are not Gpu with solid quads"
+        );
         assert_eq!(self.cpu.len(), cpu);
         assert_eq!(self.water.len(), water);
         self.check_tables();
@@ -2150,7 +2159,7 @@ mod tests {
         let draws = compact(&far.records, &culled, far.page_records(), pages, |_| true);
         let gpu = tiles
             .iter()
-            .filter(|(k, t)| t.far_class(k.level, now) == FarClass::Gpu)
+            .filter(|(k, t)| t.far_class(k.level, now) == FarClass::Gpu && t.drawn().solid != 0)
             .count();
         assert_eq!(culled.len(), gpu);
         for (page, list) in draws.iter().enumerate() {
