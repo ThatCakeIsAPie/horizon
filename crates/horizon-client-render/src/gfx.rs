@@ -560,6 +560,7 @@ pub mod cube_gen;
 pub mod cube_mesh;
 pub mod earth_class;
 mod cull;
+mod draw_chunks;
 mod draw_compact;
 mod dx12_compiler;
 pub mod earth_window;
@@ -11496,6 +11497,9 @@ impl Renderer {
                         pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
                         if split_solid {
                             pass.set_pipeline(self.solid_opaque.get(hdr));
+                            if fine_parts() {
+                                pass.stage(self.own_timing.as_mut(), "sections");
+                            }
                             self.draw_sections_from(
                                 &mut pass,
                                 &cull.phase2,
@@ -11505,6 +11509,9 @@ impl Renderer {
                                 true,
                             );
                             pass.set_pipeline(self.solid_cutout.get(hdr));
+                            if fine_parts() {
+                                pass.stage(self.own_timing.as_mut(), "sections");
+                            }
                             self.draw_sections_from(
                                 &mut pass,
                                 &cull.phase2,
@@ -11515,6 +11522,9 @@ impl Renderer {
                             );
                         } else {
                             pass.set_pipeline(solid_pipeline);
+                            if fine_parts() {
+                                pass.stage(self.own_timing.as_mut(), "sections");
+                            }
                             self.draw_sections_from(
                                 &mut pass,
                                 &cull.phase2,
@@ -11565,6 +11575,9 @@ impl Renderer {
                             pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
                             if split_solid {
                                 pass.set_pipeline(self.solid_opaque.get(hdr));
+                                if fine_parts() {
+                                    pass.stage(self.own_timing.as_mut(), "sections");
+                                }
                                 self.draw_sections_from(
                                     &mut pass,
                                     &cull.phase2,
@@ -11574,6 +11587,9 @@ impl Renderer {
                                     true,
                                 );
                                 pass.set_pipeline(self.solid_cutout.get(hdr));
+                                if fine_parts() {
+                                    pass.stage(self.own_timing.as_mut(), "sections");
+                                }
                                 self.draw_sections_from(
                                     &mut pass,
                                     &cull.phase2,
@@ -11584,6 +11600,9 @@ impl Renderer {
                                 );
                             } else {
                                 pass.set_pipeline(solid_pipeline);
+                                if fine_parts() {
+                                    pass.stage(self.own_timing.as_mut(), "sections");
+                                }
                                 self.draw_sections_from(
                                     &mut pass,
                                     &cull.phase2,
@@ -11846,6 +11865,9 @@ impl Renderer {
                             pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
                             for (pipeline, _, draws) in passes {
                                 pass.set_pipeline(pipeline);
+                                if fine_parts() {
+                                    pass.stage(self.own_timing.as_mut(), "sections");
+                                }
                                 self.draw_sections_vis(
                                     vis,
                                     &mut pass,
@@ -11856,6 +11878,9 @@ impl Renderer {
                                     pulled,
                                 );
                                 if let Some(far) = far_test {
+                                    if fine_parts() {
+                                        pass.stage(self.own_timing.as_mut(), "far tiles");
+                                    }
                                     far.draw(
                                         &mut pass,
                                         &self.arena,
@@ -11887,6 +11912,9 @@ impl Renderer {
                                 pass.set_pipeline(pipeline);
                                 // GPU culling's draws first, all within the render distance.
                                 if let Some(gpu) = gpu {
+                                    if fine_parts() {
+                                        pass.stage(self.own_timing.as_mut(), "gpu sections");
+                                    }
                                     gpu.draw(
                                         &mut pass,
                                         &self.arena,
@@ -11897,6 +11925,9 @@ impl Renderer {
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                 }
                                 if !occluding {
+                                    if fine_parts() {
+                                        pass.stage(self.own_timing.as_mut(), "sections");
+                                    }
                                     self.draw_sections_vis(
                                         vis,
                                         &mut pass,
@@ -11908,6 +11939,9 @@ impl Renderer {
                                     );
                                 }
                                 if let Some(far) = far {
+                                    if fine_parts() {
+                                        pass.stage(self.own_timing.as_mut(), "far tiles");
+                                    }
                                     far.draw(
                                         &mut pass,
                                         &self.arena,
@@ -11986,6 +12020,9 @@ impl Renderer {
                                 pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
                                 for (pipeline, draws, _) in passes {
                                     pass.set_pipeline(pipeline);
+                                    if fine_parts() {
+                                        pass.stage(self.own_timing.as_mut(), "gpu sections");
+                                    }
                                     gpu.draw(
                                         &mut pass,
                                         &self.arena,
@@ -11994,6 +12031,9 @@ impl Renderer {
                                         self.look_groups.as_ref(),
                                     );
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
+                                    if fine_parts() {
+                                        pass.stage(self.own_timing.as_mut(), "sections");
+                                    }
                                     self.draw_sections_vis(
                                         vis,
                                         &mut pass,
@@ -12004,6 +12044,9 @@ impl Renderer {
                                         pulled,
                                     );
                                     if let Some(far) = far_test {
+                                        if fine_parts() {
+                                            pass.stage(self.own_timing.as_mut(), "far tiles");
+                                        }
                                         far.draw(
                                             &mut pass,
                                             &self.arena,
@@ -12063,6 +12106,9 @@ impl Renderer {
                                 pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
                                 for (pipeline, _, _) in passes {
                                     pass.set_pipeline(pipeline);
+                                    if fine_parts() {
+                                        pass.stage(self.own_timing.as_mut(), "far tiles");
+                                    }
                                     far.draw(
                                         &mut pass,
                                         &self.arena,
@@ -12151,11 +12197,17 @@ impl Renderer {
             if let Some(far) = cube_far {
                 pass.set_bind_group(0, &self.group, &[]);
                 if !vis_terrain_frame || !far.draws_ids() {
+                    if fine_parts() {
+                        pass.stage(self.own_timing.as_mut(), "cube far");
+                    }
                     far.draw(&mut pass, false);
                 }
                 if let Some(tiles) = surface_tiles
                     && (!vis_terrain_frame || !tiles.draws_ids())
                 {
+                    if fine_parts() {
+                        pass.stage(self.own_timing.as_mut(), "surface tiles");
+                    }
                     tiles.draw(&mut pass, false);
                 }
             }
@@ -16776,4 +16828,12 @@ mod block_entity_mark_tests {
         std::fs::write(std::env::temp_dir().join("hz-measure-frustum.txt"), &report).unwrap();
         println!("{report}");
     }
+}
+
+/// `HORIZON_GPU_PARTS=fine`: the solid terrain stages timed by what they draw (sections,
+/// GPU culling's and the far tiles' lists, cube far, surface tiles), under the pass that
+/// draws them; what is left in "solid terrain phase 2" is the pass's own start.
+fn fine_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HORIZON_GPU_PARTS").as_deref() == Ok("fine"))
 }

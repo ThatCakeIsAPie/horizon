@@ -724,6 +724,9 @@ pub(super) struct FarCull {
     /// apply, cull, count, scan, scatter.
     pipelines: [wgpu::ComputePipeline; 5],
     phase2: Option<Phase2>,
+    /// Each page's count draw cut into chunks with a count each (`draw_chunks`), unless
+    /// `HORIZON_DRAW_CHUNK=0`.
+    chunks: Option<super::draw_chunks::DrawChunks>,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     table: Grown,
@@ -855,6 +858,8 @@ impl FarCull {
         Some(Self {
             pipelines,
             phase2,
+            chunks: (super::draw_chunks::chunk_env() > 0)
+                .then(|| super::draw_chunks::DrawChunks::new(device)),
             layout,
             params: try_create(
                 device,
@@ -1049,6 +1054,21 @@ impl FarCull {
         if self.group.is_none() {
             self.group = Some(self.bind(device));
         }
+        if let Some(chunks) = self.chunks.as_mut() {
+            let regions = (0..2u32).flat_map(|phase| {
+                self.pages.iter().map(move |&(page, first, size)| {
+                    (STATS + phase * pass_pages + page, first, size)
+                })
+            });
+            chunks.prepare(
+                device,
+                uploads,
+                encoder,
+                &self.counts.buffer,
+                regions,
+                super::draw_chunks::chunk_env(),
+            );
+        }
         self.ids = ids;
         self.n_updates = params.updates;
         self.pass_pages = pass_pages;
@@ -1098,6 +1118,11 @@ impl FarCull {
         let mut count = step(group, count, rows);
         let mut scan = step(group, scan, pages);
         let mut scatter = step(group, scatter, rows);
+        let mut chunk = |pass: &mut wgpu::ComputePass<'_>| {
+            if let Some(chunks) = &self.chunks {
+                chunks.dispatch(pass);
+            }
+        };
         compute_parts(
             encoder,
             timing,
@@ -1108,6 +1133,7 @@ impl FarCull {
                 ("count", &mut count),
                 ("scan", &mut scan),
                 ("scatter", &mut scatter),
+                ("chunks", &mut chunk),
             ],
         );
     }
@@ -1128,7 +1154,7 @@ impl FarCull {
             return;
         }
         pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
-        for &(page, first, size) in &self.pages {
+        for (j, &(page, first, size)) in self.pages.iter().enumerate() {
             if let Some(group) = group(page) {
                 pass.set_bind_group(1, group, &[]);
             } else {
@@ -1136,6 +1162,14 @@ impl FarCull {
             }
             if let Some(looks) = looks {
                 pass.set_bind_group(super::looks::GROUP, looks.page(page, false), &[]);
+            }
+            if let Some(chunks) = self.chunks.as_ref() {
+                chunks.draw(
+                    pass,
+                    &self.draws.buffer,
+                    phase as usize * self.pages.len() + j,
+                );
+                continue;
             }
             pass.multi_draw_indexed_indirect_count(
                 &self.draws.buffer,
@@ -1209,6 +1243,11 @@ impl FarCull {
         let mut count = step(group, &phase2.count, rows);
         let mut scan = step(group, &phase2.scan, [self.pass_pages, 1]);
         let mut scatter = step(group, &phase2.scatter, rows);
+        let mut chunk = |pass: &mut wgpu::ComputePass<'_>| {
+            if let Some(chunks) = &self.chunks {
+                chunks.dispatch(pass);
+            }
+        };
         compute_parts(
             encoder,
             timing,
@@ -1218,6 +1257,7 @@ impl FarCull {
                 ("count2", &mut count),
                 ("scan2", &mut scan),
                 ("scatter2", &mut scatter),
+                ("chunks", &mut chunk),
             ],
         );
     }
