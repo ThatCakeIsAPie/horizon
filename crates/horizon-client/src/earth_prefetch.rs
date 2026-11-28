@@ -272,6 +272,35 @@ struct Failure {
     wait: Duration,
 }
 
+/// `ids` sorted by the ground distance from their centre to the nearest player (in blocks, on the copy of the
+/// tile nearest that player on a map that wraps), the coarser zoom first on a tie.
+fn nearest_first(earth: &EarthGenerator, target: &Target, mut ids: Vec<TileId>) -> Vec<TileId> {
+    if ids.len() < 2 || target.centres.is_empty() {
+        return ids;
+    }
+    let projection = earth.field().projection();
+    let distance = |id: &TileId| -> f64 {
+        let n = f64::from(1u32 << id.z.min(30));
+        let lon = (f64::from(id.x) + 0.5) / n * 360.0 - 180.0;
+        let lat = (std::f64::consts::PI * (1.0 - 2.0 * (f64::from(id.y) + 0.5) / n))
+            .sinh()
+            .atan()
+            .to_degrees();
+        target
+            .centres
+            .iter()
+            .map(|&(cx, cz)| {
+                let (px, pz) = (f64::from(cx) * 16.0 + 8.0, f64::from(cz) * 16.0 + 8.0);
+                let (x, z) = projection.from_lat_lon_near(lat, lon, px);
+                (x - px).hypot(z - pz)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut keyed: Vec<(f64, TileId)> = ids.drain(..).map(|id| (distance(&id), id)).collect();
+    keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, id)| id).collect()
+}
+
 fn run(shared: &Shared, generator: &Weak<CustomCubicGenerator>, gap: Duration) {
     let mut failures: HashMap<TileId, Failure> = HashMap::new();
     let mut failing = false;
@@ -456,9 +485,11 @@ fn run(shared: &Shared, generator: &Weak<CustomCubicGenerator>, gap: Duration) {
                     continue;
                 }
             }
-            // What the far view asked for since goes first.
+            // What the far view asked for since goes first, nearest the players first (world map round 2:
+            // with World view distance the far view asks for thousands of tiles over the planet at once, and
+            // in tile order the coarse ones of the whole view starved the detail under the player).
             let now = Instant::now();
-            for id in earth.take_requests().into_iter().rev() {
+            for id in nearest_first(earth, &target, earth.take_requests()).into_iter().rev() {
                 if earth.field().store().cached(id).is_none()
                     && failures.get(&id).is_none_or(|f| f.retry_at <= now)
                 {
