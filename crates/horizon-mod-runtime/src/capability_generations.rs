@@ -21,6 +21,25 @@ pub struct CapabilityGenerations {
     chunks: HashMap<(i32, i32), HashMap<(i32, i32, i32), u64>>,
 }
 
+impl CapabilityGenerations {
+    /// The world map's wrap (`world_wrap`): the positions invalidated in the chunks `moved`
+    /// picks (by chunk key before the move) go `dcx` chunks along x, as invalidated.
+    pub fn shift_columns(&mut self, dcx: i32, moved: impl Fn((i32, i32)) -> bool) {
+        let gone: Vec<(i32, i32)> = self.chunks.keys().filter(|k| moved(**k)).copied().collect();
+        let taken: Vec<_> = gone
+            .into_iter()
+            .filter_map(|key| self.chunks.remove(&key).map(|positions| (key, positions)))
+            .collect();
+        for ((x, z), positions) in taken {
+            let positions = positions
+                .into_iter()
+                .map(|((px, py, pz), generation)| ((px + dcx * 16, py, pz), generation))
+                .collect();
+            self.chunks.insert((x + dcx, z), positions);
+        }
+    }
+}
+
 fn chunk_of((x, _, z): (i32, i32, i32)) -> (i32, i32) {
     (x >> 4, z >> 4)
 }

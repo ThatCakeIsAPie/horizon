@@ -138,6 +138,19 @@ impl Renderer {
         None
     }
 
+    /// Every resident section moved along x (the world map's wrap): the scene keys its parts
+    /// and places their instances by section, so it starts over from the sections resident
+    /// now (their meshes are built into acceleration structures again; the pack keeps what
+    /// it holds). No-op without a scene.
+    pub(in crate::gfx) fn ray_shifted(&mut self) {
+        if let Some(rt) = &mut self.ray_scene {
+            rt.clear();
+            for (key, ..) in self.sections.iter() {
+                rt.mark(key);
+            }
+        }
+    }
+
     /// Every section is gone (a new world, a new dimension): so are the pack's kept resources.
     pub(in crate::gfx) fn ray_clear(&mut self) {
         if let Some(pipeline) = &mut self.external {

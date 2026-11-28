@@ -48,6 +48,17 @@ impl DirtySections {
             !mask.is_empty()
         });
     }
+    /// The world map's wrap (`world_wrap`): the columns `moved` (keys before the move) go
+    /// `dcx` over, their marks as they were.
+    pub fn shift_columns(&mut self, dcx: i32, moved: &FxHashSet<(i32, i32)>) {
+        let taken: Vec<((i32, i32), SectionMask)> = moved
+            .iter()
+            .filter_map(|key| self.columns.remove(key).map(|mask| (*key, mask)))
+            .collect();
+        for ((x, z), mask) in taken {
+            self.columns.insert((x + dcx, z), mask);
+        }
+    }
     /// Remove a single section index, pruning its column entry if empty.
     pub fn remove(&mut self, (x, sy, z): (i32, i32, i32)) -> bool {
         if !(0..SectionMask::CAPACITY as i32).contains(&sy) {
@@ -322,6 +333,17 @@ impl Weather {
         }
     }
 }
+/// Moves the entries of `map` whose key is in `moved` `dcx` columns along x: all leave before
+/// any returns, so sources and destinations may overlap.
+fn rekey_columns<V>(map: &mut FxHashMap<(i32, i32), V>, moved: &FxHashSet<(i32, i32)>, dcx: i32) {
+    let taken: Vec<_> = moved
+        .iter()
+        .filter_map(|key| map.remove(key).map(|value| (*key, value)))
+        .collect();
+    for ((x, z), value) in taken {
+        map.insert((x + dcx, z), value);
+    }
+}
 impl World {
     /// Install loaded instances, retiring an existing column's block entities even
     /// when the new payload omits their positions. Initial loads need no world scan.
@@ -465,6 +487,182 @@ impl World {
         world.revision = 0;
         Ok(world)
     }
+    /// The world map's wrap (`world_wrap`): moves the loaded columns `filter` picks (by their key
+    /// before the move) `dcx` chunks along x, in place, with everything the world holds of them,
+    /// as if they had always been there: nothing is unloaded, saved, reloaded or remeshed for it.
+    /// A column whose destination is loaded and not itself moving stays where it is (so does
+    /// the whole run of picked columns leading to it). Moves within the picked set are
+    /// simultaneous (all leave before any comes back, so sources and destinations may overlap).
+    /// Returns the keys (before the move) of the columns moved.
+    ///
+    /// Moved with them (entries of the moved columns, keys and every block or column position
+    /// inside, by `dcx` chunks / `dcx * 16` blocks): the chunks (`ChunkMap::shift_keys`, which
+    /// is a removal and an insertion for the map's observers; `Chunk::x` and the positions the
+    /// chunk holds, `Chunk::shift_x`); `block_entities` (`BlockEntities::shift_columns`: slots,
+    /// generations, attachment holders, listings, carried ones); `dirty_sections`,
+    /// `immediate_sections`, `dirty_light`, `light_edits`, `light_checks`, `loaded_entities`
+    /// (and each pending entity's `Pos`), `entities_pending`, `loaded_chunks`, `modified`,
+    /// `inhabited`, `block_names`, `watched_writes`, `chest_openers`, `block_log`,
+    /// `block_log_held`, `block_previous`, `path_writes`, `bulk_log`, `light_log`,
+    /// `pois` (the cache by column and
+    /// section index; the sections are the same `Arc`s, so it stays valid), `carrier_fences`
+    /// (locked cells), `attachment_syncs` and `attachment_landings` (block entity and chunk
+    /// holders), `capability_generations`, and `water_tickets` (a ticket moves when all its
+    /// columns do: a loaded column that stays, or a ticket cut by the filter, keeps it where
+    /// it is).
+    ///
+    /// Cleared: the path type cache (keyed by absolute position, so its entries would name other
+    /// blocks now). Untouched, as they hold no position of a column: `attachments` (the level's
+    /// own), `shape`, `random`, `revision`, `health_rules`, the times and weather, `watched`,
+    /// `player_edit_depth`, `infiniburn`, and the carrier flags. Chunk-holder attachments live in
+    /// the chunk map's own columns and follow `ChunkMap::shift_keys`.
+    pub fn shift_columns(
+        &mut self,
+        dcx: i32,
+        filter: &dyn Fn((i32, i32)) -> bool,
+    ) -> Vec<(i32, i32)> {
+        if dcx == 0 {
+            return Vec::new();
+        }
+        let dx = dcx * 16;
+        let picked: FxHashSet<(i32, i32)> =
+            self.chunks.keys().copied().filter(|&k| filter(k)).collect();
+        // A column stays when its destination is loaded and does not move; so does whoever
+        // would move onto a column that stays, until it settles.
+        let mut moving = picked.clone();
+        loop {
+            let stuck: Vec<(i32, i32)> = moving
+                .iter()
+                .copied()
+                .filter(|&(x, z)| {
+                    let to = (x + dcx, z);
+                    self.chunks.contains_key(&to) && !moving.contains(&to)
+                })
+                .collect();
+            if stuck.is_empty() {
+                break;
+            }
+            for key in stuck {
+                moving.remove(&key);
+            }
+        }
+        if moving.is_empty() {
+            return Vec::new();
+        }
+        let mut keys: Vec<(i32, i32)> = moving.iter().copied().collect();
+        keys.sort_unstable();
+        let on = |x: i32, z: i32| moving.contains(&(x, z));
+        let block_on = |(x, _, z): (i32, i32, i32)| on(x >> 4, z >> 4);
+        // The tickets of columns that are not loaded move with the filter's columns.
+        let ticket_on = |[x, z]: [i32; 2]| {
+            moving.contains(&(x, z)) || (!self.chunks.contains_key(&(x, z)) && filter((x, z)))
+        };
+        self.water_tickets.shift_columns(dcx, ticket_on);
+        self.capability_generations
+            .shift_columns(dcx, |(x, z)| moving.contains(&(x, z)));
+
+        self.chunks.shift_keys(dcx, &keys);
+        self.block_entities.shift_columns(dcx, &moving);
+        self.dirty_sections.shift_columns(dcx, &moving);
+        self.immediate_sections.shift_columns(dcx, &moving);
+        self.modified.shift_columns(dcx, &moving);
+        self.pois.shift_columns(dcx, &moving);
+        self.carrier_fences.shift_cells(dx, on);
+        if let Some(cache) = self.path_type_cache.get() {
+            cache.clear();
+        }
+
+        let shift_set = |set: &mut FxHashSet<(i32, i32)>| {
+            let gone: Vec<(i32, i32)> =
+                set.iter().copied().filter(|k| moving.contains(k)).collect();
+            for key in &gone {
+                set.remove(key);
+            }
+            set.extend(gone.into_iter().map(|(x, z)| (x + dcx, z)));
+        };
+        shift_set(&mut self.dirty_light);
+        shift_set(&mut self.entities_pending);
+        shift_set(&mut self.bulk_log);
+        rekey_columns(&mut self.inhabited, &moving, dcx);
+        if let Some(log) = &mut self.light_log {
+            rekey_columns(log, &moving, dcx);
+        }
+        for (key, entities) in &mut self.loaded_entities {
+            if moving.contains(key) {
+                key.0 += dcx;
+                for entity in entities {
+                    entity.shift_x(dx);
+                }
+            }
+        }
+        for (x, z, _) in &mut self.loaded_chunks {
+            if on(*x, *z) {
+                *x += dcx;
+            }
+        }
+        let shift_pos = |pos: &mut (i32, i32, i32)| {
+            if block_on(*pos) {
+                pos.0 += dx;
+            }
+        };
+        for (pos, ..) in &mut self.light_edits {
+            shift_pos(pos);
+        }
+        for (pos, ..) in &mut self.watched_writes {
+            shift_pos(pos);
+        }
+        for pos in self
+            .block_log
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.block_log_held)
+        {
+            shift_pos(pos);
+        }
+        for (pos, ..) in self.path_writes.iter_mut().flatten() {
+            shift_pos(pos);
+        }
+        fn rekey_blocks<V>(
+            map: &mut FxHashMap<(i32, i32, i32), V>,
+            moves: &impl Fn((i32, i32, i32)) -> bool,
+            dx: i32,
+        ) {
+            let taken: Vec<_> = map
+                .keys()
+                .copied()
+                .filter(|p| moves(*p))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter_map(|p| map.remove(&p).map(|v| (p, v)))
+                .collect();
+            for ((x, y, z), v) in taken {
+                map.insert((x + dx, y, z), v);
+            }
+        }
+        rekey_blocks(&mut self.light_checks, &block_on, dx);
+        rekey_blocks(&mut self.chest_openers, &block_on, dx);
+        rekey_blocks(&mut self.block_names, &block_on, dx);
+        if let Some(previous) = &mut self.block_previous {
+            rekey_blocks(previous, &block_on, dx);
+        }
+        let shift_holder = |set: &mut FxHashSet<horizon_mod_runtime::attachments::Holder>| {
+            use horizon_mod_runtime::attachments::Holder;
+            *set = std::mem::take(set)
+                .into_iter()
+                .map(|holder| match holder {
+                    Holder::BlockEntity([x, y, z]) if on(x >> 4, z >> 4) => {
+                        Holder::BlockEntity([x + dx, y, z])
+                    }
+                    Holder::Chunk([x, z]) if on(x, z) => Holder::Chunk([x + dcx, z]),
+                    other => other,
+                })
+                .collect();
+        };
+        shift_holder(&mut self.attachment_syncs);
+        shift_holder(&mut self.attachment_landings);
+        keys
+    }
+
     /// Lays the level out again as `shape`, in place, keeping what the old and the new
     /// layout share (a cubic level's window following the players, docs/cubic-chunks.md).
     /// Every loaded column keeps the `Arc` of each section at an absolute section Y
@@ -1068,6 +1266,125 @@ mod tests {
     use crate::chunk::{Chunk, MIN_Y, SECTIONS};
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
+
+    fn wrap_world(columns: &[(i32, i32)]) -> World {
+        let mut world = World::new(BlockStateId(0), 0);
+        for &(x, z) in columns {
+            world.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
+            let chest = crate::containers::BlockEntity::Chest(vec![]);
+            world
+                .block_entities
+                .insert((x * 16 + 3, 64, z * 16 + 5), chest);
+            world.dirty_sections.insert((x, 2, z));
+            world.immediate_sections.insert((x, 3, z));
+            world.dirty_light.insert((x, z));
+            world.light_edits.push(((x * 16 + 1, 70, z * 16), 1, 2));
+            world.light_checks.insert((x * 16 + 2, 71, z * 16 + 1), 4);
+            world.entities_pending.insert((x, z));
+            world.loaded_chunks.push((x, z, true));
+            world.modified.insert((x, z));
+            world.inhabited.insert((x, z), i64::from(x) * 100);
+            world.block_names.insert(
+                (x * 16 + 3, 64, z * 16 + 5),
+                horizon_core::nbt::Tag::String("n".into()),
+            );
+        }
+        world
+    }
+
+    #[test]
+    fn world_wrap_shift_moves_columns_with_everything_the_world_holds() {
+        let mut world = wrap_world(&[(0, 0), (1, 0), (40, 7)]);
+        let mut moved = world.shift_columns(5, &|(x, _)| x < 2);
+        moved.sort_unstable();
+        assert_eq!(moved, [(0, 0), (1, 0)]);
+        for (old, new) in [(0, 5), (1, 6)] {
+            assert!(!world.chunks.contains_key(&(old, 0)));
+            let chunk = world.chunks.get(&(new, 0)).unwrap();
+            assert_eq!((chunk.x, chunk.z), (new, 0));
+            assert!(world.block_entities.get(&(old * 16 + 3, 64, 5)).is_none());
+            assert!(world.block_entities.get(&(new * 16 + 3, 64, 5)).is_some());
+            assert!(world.dirty_sections.contains(&(new, 2, 0)));
+            assert!(!world.dirty_sections.contains(&(old, 2, 0)));
+            assert!(world.immediate_sections.contains(&(new, 3, 0)));
+            assert!(world.dirty_light.contains(&(new, 0)));
+            assert!(!world.dirty_light.contains(&(old, 0)));
+            assert!(
+                world
+                    .light_edits
+                    .iter()
+                    .any(|e| e.0 == (new * 16 + 1, 70, 0))
+            );
+            assert!(world.light_checks.contains_key(&(new * 16 + 2, 71, 1)));
+            assert!(world.entities_pending.contains(&(new, 0)));
+            assert!(world.loaded_chunks.contains(&(new, 0, true)));
+            assert!(world.modified.mark((new, 0)).dirty);
+            assert!(!world.modified.mark((old, 0)).dirty);
+            assert_eq!(
+                world.inhabited.get(&(new, 0)),
+                Some(&(i64::from(old) * 100))
+            );
+            assert!(world.block_names.contains_key(&(new * 16 + 3, 64, 5)));
+        }
+        // The far column is as it was.
+        let far = world.chunks.get(&(40, 7)).unwrap();
+        assert_eq!((far.x, far.z), (40, 7));
+        assert!(
+            world
+                .block_entities
+                .get(&(40 * 16 + 3, 64, 7 * 16 + 5))
+                .is_some()
+        );
+        assert!(world.dirty_sections.contains(&(40, 2, 7)));
+        assert!(world.modified.mark((40, 7)).dirty);
+        assert_eq!(world.inhabited.get(&(40, 7)), Some(&4000));
+        assert_eq!(world.chunks.len(), 3);
+    }
+
+    #[test]
+    fn world_wrap_shift_keeps_a_column_whose_destination_is_loaded_and_staying() {
+        let mut world = wrap_world(&[(0, 0), (3, 0), (10, 0)]);
+        // (0, 0) and (10, 0) are picked; (3, 0) is not and is in the way of (0, 0).
+        let moved = world.shift_columns(3, &|(x, _)| x != 3);
+        assert_eq!(moved, [(10, 0)]);
+        assert_eq!(world.chunks.get(&(0, 0)).unwrap().x, 0);
+        assert!(world.block_entities.get(&(3, 64, 5)).is_some());
+        assert!(world.dirty_sections.contains(&(0, 2, 0)));
+        assert_eq!(world.chunks.get(&(3, 0)).unwrap().x, 3);
+        assert_eq!(world.chunks.get(&(13, 0)).unwrap().x, 13);
+        assert!(world.block_entities.get(&(13 * 16 + 3, 64, 5)).is_some());
+        assert!(!world.chunks.contains_key(&(10, 0)));
+    }
+
+    #[test]
+    fn world_wrap_shift_of_every_column_works_with_overlapping_sources_and_destinations() {
+        let columns: Vec<(i32, i32)> = (0..5).map(|x| (x, 0)).collect();
+        let mut world = wrap_world(&columns);
+        let mut moved = world.shift_columns(2, &|_| true);
+        moved.sort_unstable();
+        assert_eq!(moved, columns);
+        let mut keys: Vec<_> = world.chunks.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, (2..7).map(|x| (x, 0)).collect::<Vec<_>>());
+        for x in 2..7 {
+            assert_eq!(world.chunks.get(&(x, 0)).unwrap().x, x);
+            assert!(world.block_entities.get(&(x * 16 + 3, 64, 5)).is_some());
+            assert!(world.dirty_sections.contains(&(x, 2, 0)));
+            assert!(world.modified.mark((x, 0)).dirty);
+            assert_eq!(
+                world.inhabited.get(&(x, 0)),
+                Some(&(i64::from(x - 2) * 100))
+            );
+        }
+        assert!(!world.dirty_sections.contains(&(0, 2, 0)));
+        assert!(!world.dirty_sections.contains(&(1, 2, 0)));
+        // And back, the other way.
+        world.shift_columns(-2, &|_| true);
+        for x in 0..5 {
+            assert_eq!(world.chunks.get(&(x, 0)).unwrap().x, x);
+            assert!(world.block_entities.get(&(x * 16 + 3, 64, 5)).is_some());
+        }
+    }
 
     #[test]
     fn block_entity_neighbor_far_read_keeps_chunk_unloaded() {

@@ -746,6 +746,16 @@ impl Records {
             self.mark(id);
         }
     }
+    /// Every section moved `dcx` chunks along x (the world map's wrap): the pass finds a
+    /// section's origin from the key its record holds, so each record's x is changed in
+    /// place, its page, quads and flags kept; the whole table is written again.
+    pub fn shift_x(&mut self, dcx: i32) {
+        for record in self.records.iter_mut().filter(|r| r.page().is_some()) {
+            record.key[0] += dcx;
+        }
+        self.all_dirty = true;
+        self.dirty = Vec::new();
+    }
     /// The section with `id` began to draw faded, or stopped (gfx.rs
     /// `SectionGpu::gpu_fading`): its record is `FADING` when `on`.
     pub fn set_fading(&mut self, id: u32, on: bool) {
@@ -2329,6 +2339,36 @@ mod tests {
             expected.as_slice(),
             "phase 2 must draw front ({front_id}) and sky ({sky_id}) only, not occluded ({occluded_id})"
         );
+    }
+
+    /// A wrap moves every section along x: each record keeps its id, page, quads, box and
+    /// flag and holds the moved key (the pass draws a section where its key says), free ids
+    /// stay free, and the whole table is written again.
+    #[test]
+    fn shift_x_moves_every_records_key_and_keeps_the_rest() {
+        let mut records = Records::default();
+        let a = records.insert(Record::new((100, 2, -5), 1, 256, 12, 77));
+        let b = records.insert(Record::new((-7, 0, 9), 0, 0, 3, 5).fading(true));
+        let gone = records.insert(Record::new((1, 1, 1), 0, 512, 1, 0));
+        records.remove(gone);
+        let (before_a, before_b) = (*records.at(a).unwrap(), *records.at(b).unwrap());
+        records.dirty.clear();
+        records.all_dirty = false;
+        records.shift_x(-2_506_752);
+        let (after_a, after_b) = (*records.at(a).unwrap(), *records.at(b).unwrap());
+        assert_eq!(after_a.key, [100 - 2_506_752, 2, -5, 1]);
+        assert_eq!(after_b.key, [-7 - 2_506_752, 0, 9, 0]);
+        assert_eq!((after_a.a, after_a.ends), (before_a.a, before_a.ends));
+        assert_eq!((after_b.a, after_b.keys), (before_b.a, before_b.keys));
+        assert!(after_b.is_fading());
+        assert_eq!(records.fading(), 1);
+        assert_eq!(records.page_sections(), [1, 1]);
+        assert!(records.at(gone).is_none(), "a free id stays free");
+        assert_eq!(records.live(), 2);
+        assert!(records.all_dirty, "the table is written again");
+        records.shift_x(2_506_752);
+        assert_eq!(*records.at(a).unwrap(), before_a);
+        assert_eq!(*records.at(b).unwrap(), before_b);
     }
 
     /// Ids, page counts, flags and changes against a plain list of what each id

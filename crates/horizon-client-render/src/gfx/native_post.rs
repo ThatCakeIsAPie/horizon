@@ -954,6 +954,14 @@ impl NativeFrame {
         inputs
     }
 
+    /// The world and the camera moved `dx` blocks along x (the world map's wrap): the camera
+    /// of the frame before moves with them, so the step is no motion.
+    pub(super) fn shift_x(&mut self, dx: f64) {
+        if let Some(last) = &mut self.last {
+            last.1.x += dx;
+        }
+    }
+
     /// Forgets the frames before, as a freshly loaded pack: eased values start at their
     /// targets, wetness dry, the frame count at 0.
     pub(super) fn reset_history(&mut self) {

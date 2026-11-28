@@ -162,6 +162,13 @@ fn motion(gpu: &Gpu, position: [f64; 3], velocity: [f64; 3], t: f64) -> ([f64; 3
 }
 
 impl Store {
+    /// The world moved `dx` blocks along x (`ParticleEngine::shift_x`): the spawn points of
+    /// the records still alive go with it.
+    pub(super) fn shift_x(&mut self, dx: f64) {
+        for record in &mut self.records {
+            record.position[0] += dx;
+        }
+    }
     pub(super) fn new(def: &Arc<CustomParticle>) -> Option<Self> {
         let gpu = def.gpu.clone()?;
         Some(Self {

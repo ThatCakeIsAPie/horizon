@@ -51,6 +51,10 @@ impl ExternalPipeline for NativePack {
         }
     }
 
+    fn world_shifted_x(&mut self, dx: f64) {
+        self.frame.shift_x(dx);
+    }
+
     fn reset_history(&mut self) {
         self.frame.reset_history();
         self.post.reset_history();

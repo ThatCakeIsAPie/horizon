@@ -402,17 +402,34 @@ impl<'a> Runner<'a> {
             label: Some("probe"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.b.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.c.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.out.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.a.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.c.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.out.as_entire_binding(),
+                },
             ],
         });
         let bytes = (n * OUT_STRIDE * 8) as u64;
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("probe") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("probe"),
+            });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(entry),
@@ -572,8 +589,7 @@ fn run_set(
                 };
                 check.n += 1;
                 let got = out[i * OUT_STRIDE + check.slot];
-                let same = got == want
-                    || (check.zero_blind && (got | want) << 1 == 0);
+                let same = got == want || (check.zero_blind && (got | want) << 1 == 0);
                 if !same {
                     check.mismatches += 1;
                     if check.examples.len() < 3 {
@@ -660,7 +676,16 @@ fn probe_plain(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, St
         };
         (a.to_bits(), b.to_bits(), 0)
     };
-    let res = run_set(r, "k_plain", n, 0, Operands::Floats, rng, &mut gen_row, &mut checks);
+    let res = run_set(
+        r,
+        "k_plain",
+        n,
+        0,
+        Operands::Floats,
+        rng,
+        &mut gen_row,
+        &mut checks,
+    );
     finish(res, checks)
 }
 
@@ -671,8 +696,16 @@ fn probe_contraction(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
     let mut all = Vec::new();
     // c near -a*b, where fused and separate roundings differ most.
     let gen_madd = |rng: &mut Rng, i: usize| {
-        let a = if i % 2 == 0 { rng.wide(-30, 30) } else { rng.range(-1e4, 1e4) };
-        let b = if i % 2 == 0 { rng.wide(-30, 30) } else { rng.range(-1e4, 1e4) };
+        let a = if i % 2 == 0 {
+            rng.wide(-30, 30)
+        } else {
+            rng.range(-1e4, 1e4)
+        };
+        let b = if i % 2 == 0 {
+            rng.wide(-30, 30)
+        } else {
+            rng.range(-1e4, 1e4)
+        };
         let p = a * b;
         let c = match i % 4 {
             0 | 1 => -p * (1.0 + rng.range(-1e-9, 1e-9)),
@@ -685,9 +718,21 @@ fn probe_contraction(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
         Check::f("2", "mul_nc(a,b)+c", 2, |a, b, c| a * b + c),
         Check::f("2", "mulx_nc(a,b)+c", 4, |a, b, c| a * b + c),
         Check::f("2", "mul_nc(a,b)-c", 7, |a, b, c| a * b - c),
-        Check::f("i", "rust: fused != separate (a*b+c)", 2, |a, b, c| a.mul_add(b, c)).info(),
+        Check::f("i", "rust: fused != separate (a*b+c)", 2, |a, b, c| {
+            a.mul_add(b, c)
+        })
+        .info(),
     ];
-    let res = run_set(r, "k_contract", n, 0, Operands::Floats, rng, &mut { gen_madd }, &mut set);
+    let res = run_set(
+        r,
+        "k_contract",
+        n,
+        0,
+        Operands::Floats,
+        rng,
+        &mut { gen_madd },
+        &mut set,
+    );
     all.extend(finish(res, set)?);
     for (entry, name, op) in [
         ("k_naive_madd", "naive a*b+c (one use)", false),
@@ -695,16 +740,32 @@ fn probe_contraction(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
     ] {
         let mut set = vec![
             // Contraction is expected here: a diagnostic, not a verdict.
-            Check::f("2", name, 0, move |a, b, c| if op { a * b - c } else { a * b + c }).info(),
             Check::f(
-                "i",
-                format!("{name} vs fused"),
+                "2",
+                name,
                 0,
-                move |a, b, c| if op { a.mul_add(b, -c) } else { a.mul_add(b, c) },
+                move |a, b, c| if op { a * b - c } else { a * b + c },
             )
             .info(),
+            Check::f("i", format!("{name} vs fused"), 0, move |a, b, c| {
+                if op {
+                    a.mul_add(b, -c)
+                } else {
+                    a.mul_add(b, c)
+                }
+            })
+            .info(),
         ];
-        let res = run_set(r, entry, n, 0, Operands::Floats, rng, &mut { gen_madd }, &mut set);
+        let res = run_set(
+            r,
+            entry,
+            n,
+            0,
+            Operands::Floats,
+            rng,
+            &mut { gen_madd },
+            &mut set,
+        );
         all.extend(finish(res, set)?);
     }
 
@@ -721,13 +782,37 @@ fn probe_contraction(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
         Check::f("2", "lerp mul_nc", 3, |a, b, u| a + (b - a) * u),
         Check::f("2", "lerp mulx_nc", 5, |a, b, u| a + (b - a) * u),
     ];
-    let res = run_set(r, "k_contract", n, 0, Operands::Floats, rng, &mut { gen_lerp }, &mut set);
+    let res = run_set(
+        r,
+        "k_contract",
+        n,
+        0,
+        Operands::Floats,
+        rng,
+        &mut { gen_lerp },
+        &mut set,
+    );
     all.extend(finish(res, set)?);
     let mut set = vec![
-        Check::f("2", "naive lerp a+(b-a)*u (one use)", 0, |a, b, u| a + (b - a) * u).info(),
-        Check::f("i", "naive lerp (one use) vs fused", 0, |a, b, u| (b - a).mul_add(u, a)).info(),
+        Check::f("2", "naive lerp a+(b-a)*u (one use)", 0, |a, b, u| {
+            a + (b - a) * u
+        })
+        .info(),
+        Check::f("i", "naive lerp (one use) vs fused", 0, |a, b, u| {
+            (b - a).mul_add(u, a)
+        })
+        .info(),
     ];
-    let res = run_set(r, "k_naive_lerp", n, 0, Operands::Floats, rng, &mut { gen_lerp }, &mut set);
+    let res = run_set(
+        r,
+        "k_naive_lerp",
+        n,
+        0,
+        Operands::Floats,
+        rng,
+        &mut { gen_lerp },
+        &mut set,
+    );
     all.extend(finish(res, set)?);
     Ok(all)
 }
@@ -739,28 +824,50 @@ fn probe_expr(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, Str
         Check::f("2", "guarded a*b+c*a", 1, |a, b, c| a * b + c * a),
         Check::f("2", "naive a*b-b*c", 2, |a, b, c| a * b - b * c).info(),
         Check::f("2", "guarded a*b-b*c", 3, |a, b, c| a * b - b * c),
-        Check::f("2", "naive horner ((ab+c)a+b)c+a", 4, |a, b, c| ((a * b + c) * a + b) * c + a).info(),
-        Check::f("2", "guarded horner", 5, |a, b, c| ((a * b + c) * a + b) * c + a),
+        Check::f("2", "naive horner ((ab+c)a+b)c+a", 4, |a, b, c| {
+            ((a * b + c) * a + b) * c + a
+        })
+        .info(),
+        Check::f("2", "guarded horner", 5, |a, b, c| {
+            ((a * b + c) * a + b) * c + a
+        }),
         Check::f("2", "lerp_nc(a,b,c)", 6, |a, b, c| a + (b - a) * c),
         Check::f("2", "muladd_nc(a,b,c)", 7, |a, b, c| a * b + c),
     ];
     let mut gen_row = |rng: &mut Rng, i: usize| {
         let (a, b, c) = if i % 2 == 0 {
-            (rng.range(-180.0, 180.0), rng.range(-90.0, 90.0), rng.range(-1.0, 1.0))
+            (
+                rng.range(-180.0, 180.0),
+                rng.range(-90.0, 90.0),
+                rng.range(-1.0, 1.0),
+            )
         } else {
             (rng.wide(-20, 20), rng.wide(-20, 20), rng.wide(-20, 20))
         };
         (a.to_bits(), b.to_bits(), c.to_bits())
     };
-    let res = run_set(r, "k_expr", n, 0, Operands::Floats, rng, &mut gen_row, &mut checks);
+    let res = run_set(
+        r,
+        "k_expr",
+        n,
+        0,
+        Operands::Floats,
+        rng,
+        &mut gen_row,
+        &mut checks,
+    );
     finish(res, checks)
 }
 
 /// 6. WGSL `fma()` on f64 is a real fused multiply-add.
 fn probe_fma(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, String> {
     let mut checks = vec![
-        Check::f("6", "fma(a,b,c) == f64::mul_add", 0, |a, b, c| a.mul_add(b, c)),
-        Check::f("6", "fma_exact(a,b,c) == f64::mul_add", 1, |a, b, c| a.mul_add(b, c)),
+        Check::f("6", "fma(a,b,c) == f64::mul_add", 0, |a, b, c| {
+            a.mul_add(b, c)
+        }),
+        Check::f("6", "fma_exact(a,b,c) == f64::mul_add", 1, |a, b, c| {
+            a.mul_add(b, c)
+        }),
     ];
     let mut gen_row = |rng: &mut Rng, i: usize| {
         let a = rng.wide(-30, 30);
@@ -772,7 +879,16 @@ fn probe_fma(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, Stri
         };
         (a.to_bits(), b.to_bits(), c.to_bits())
     };
-    let res = run_set(r, "k_fma", n, 0, Operands::Floats, rng, &mut gen_row, &mut checks);
+    let res = run_set(
+        r,
+        "k_fma",
+        n,
+        0,
+        Operands::Floats,
+        rng,
+        &mut gen_row,
+        &mut checks,
+    );
     finish(res, checks)
 }
 
@@ -786,11 +902,31 @@ fn probe_division(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>,
         range: Option<(f64, f64)>,
     }
     let sets = [
-        DivSet { label: "general", fixed: None, range: None },
-        DivSet { label: "|a|<1e7 / 6378137", fixed: Some(6378137.0), range: None },
-        DivSet { label: "|a|<1e7 / 3", fixed: Some(3.0), range: None },
-        DivSet { label: "|a|<1e7 / 92000.12345", fixed: Some(92000.12345), range: None },
-        DivSet { label: "|a|<1e7 / b in 7e4..1.12e5", fixed: None, range: Some((7e4, 1.12e5)) },
+        DivSet {
+            label: "general",
+            fixed: None,
+            range: None,
+        },
+        DivSet {
+            label: "|a|<1e7 / 6378137",
+            fixed: Some(6378137.0),
+            range: None,
+        },
+        DivSet {
+            label: "|a|<1e7 / 3",
+            fixed: Some(3.0),
+            range: None,
+        },
+        DivSet {
+            label: "|a|<1e7 / 92000.12345",
+            fixed: Some(92000.12345),
+            range: None,
+        },
+        DivSet {
+            label: "|a|<1e7 / b in 7e4..1.12e5",
+            fixed: None,
+            range: Some((7e4, 1.12e5)),
+        },
     ];
     for set in sets {
         let general = set.fixed.is_none() && set.range.is_none();
@@ -798,11 +934,23 @@ fn probe_division(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>,
         let mut checks = vec![
             Check::f("3", format!("native a/b [{label}]"), 0, |a, b, _| a / b),
             Check::f("3", format!("div_cr(a,b) [{label}]"), 1, |a, b, _| a / b),
-            Check::f("3", format!("div_by(a,b,1/b) [{label}]"), 2, |a, b, _| a / b),
+            Check::f("3", format!("div_by(a,b,1/b) [{label}]"), 2, |a, b, _| {
+                a / b
+            }),
         ];
         if general || set.range.is_some() {
-            checks.push(Check::f("3", format!("native 1.0/b [{label}]"), 4, |_, b, _| 1.0 / b));
-            checks.push(Check::f("3", format!("recip_newton(b) [{label}]"), 5, |_, b, _| 1.0 / b).info());
+            checks.push(Check::f(
+                "3",
+                format!("native 1.0/b [{label}]"),
+                4,
+                |_, b, _| 1.0 / b,
+            ));
+            checks.push(
+                Check::f("3", format!("recip_newton(b) [{label}]"), 5, |_, b, _| {
+                    1.0 / b
+                })
+                .info(),
+            );
         }
         if general {
             checks.push(Check::f("i", "a*(1/b) vs a/b (naive)", 3, |a, b, _| a / b).info());
@@ -840,7 +988,16 @@ fn probe_division(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>,
             };
             (a.to_bits(), b.to_bits(), (1.0 / b).to_bits())
         };
-        let res = run_set(r, "k_div", rows, 0, Operands::Floats, rng, &mut gen_row, &mut checks);
+        let res = run_set(
+            r,
+            "k_div",
+            rows,
+            0,
+            Operands::Floats,
+            rng,
+            &mut gen_row,
+            &mut checks,
+        );
         all.extend(finish(res, checks)?);
     }
     Ok(all)
@@ -853,18 +1010,24 @@ fn probe_u64(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, Stri
         Check::raw("4", "u64 a*0x9E3779B97F4A7C15 (wrapping)", 0, |a, _, _| {
             Some(a.wrapping_mul(G))
         }),
-        Check::raw("4", "mix64(a) (splitmix finalizer)", 1, |a, _, _| Some(mix64(a))),
+        Check::raw("4", "mix64(a) (splitmix finalizer)", 1, |a, _, _| {
+            Some(mix64(a))
+        }),
         Check::raw("4", "f64(mix64(a)>>11)*2^-53", 2, |a, _, _| {
             Some(((mix64(a) >> 11) as f64 * (1.0 / (1u64 << 53) as f64)).to_bits())
         }),
-        Check::raw("4", "u64 a*b (wrapping)", 3, |a, b, _| Some(a.wrapping_mul(b))),
+        Check::raw("4", "u64 a*b (wrapping)", 3, |a, b, _| {
+            Some(a.wrapping_mul(b))
+        }),
         Check::raw("4", "shifts >>11 >>27 >>30 >>31 and ^", 4, |a, b, _| {
             Some((a >> 11) ^ (b >> 27) ^ (a >> 31) ^ (b >> 30))
         }),
         Check::raw("4", "(a+b wrapping) ^ (a>>11)", 5, |a, b, _| {
             Some(a.wrapping_add(b) ^ (a >> 11))
         }),
-        Check::raw("4", "u64 as f64 (all 64 bits, RNE)", 6, |a, _, _| Some((a as f64).to_bits())),
+        Check::raw("4", "u64 as f64 (all 64 bits, RNE)", 6, |a, _, _| {
+            Some((a as f64).to_bits())
+        }),
         Check::raw("4", "literal 0x1p-53lf", 7, |_, _, _| {
             Some((1.0 / (1u64 << 53) as f64).to_bits())
         }),
@@ -881,11 +1044,24 @@ fn probe_u64(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, Stri
             0x8000_0000_0000_0001,
         ];
         if i < special.len() * 2 {
-            return (special[i % special.len()], special[(i / 2) % special.len()], 0);
+            return (
+                special[i % special.len()],
+                special[(i / 2) % special.len()],
+                0,
+            );
         }
         (rng.next(), rng.next(), 0)
     };
-    let res = run_set(r, "k_u64", n, 0, Operands::Ints, rng, &mut gen_row, &mut checks);
+    let res = run_set(
+        r,
+        "k_u64",
+        n,
+        0,
+        Operands::Ints,
+        rng,
+        &mut gen_row,
+        &mut checks,
+    );
     finish(res, checks)
 }
 
@@ -907,9 +1083,12 @@ fn probe_conversions(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
             let a = f64::from_bits(a);
             (!a.is_nan()).then(|| a.floor().to_bits())
         }),
-        Check::raw("5", "floor_i64 as u64 (saturating, NaN->0)", 1, |a, _, _| {
-            Some((f64::from_bits(a).floor() as i64) as u64)
-        }),
+        Check::raw(
+            "5",
+            "floor_i64 as u64 (saturating, NaN->0)",
+            1,
+            |a, _, _| Some((f64::from_bits(a).floor() as i64) as u64),
+        ),
         Check::raw("5", "clamp_px: (a.max(0) as u32).min(w-1)", 2, |a, _, _| {
             let a = f64::from_bits(a);
             (!a.is_nan()).then(|| u64::from((a.max(0.0) as u32).min(W - 1)))
@@ -923,10 +1102,15 @@ fn probe_conversions(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
             (!a.is_nan() && !b.is_nan()).then(|| compare_mask(a, b))
         }),
         // The GPU does not preserve NaN semantics: a diagnostic.
-        Check::raw("5", "compare ops on NaN rows (NaN unsupported)", 4, |a, b, _| {
-            let (a, b) = (f64::from_bits(a), f64::from_bits(b));
-            (a.is_nan() || b.is_nan()).then(|| compare_mask(a, b))
-        })
+        Check::raw(
+            "5",
+            "compare ops on NaN rows (NaN unsupported)",
+            4,
+            |a, b, _| {
+                let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+                (a.is_nan() || b.is_nan()).then(|| compare_mask(a, b))
+            },
+        )
         .info(),
         Check::raw("5", "plain i64(floor(a)) in range", 5, move |a, _, _| {
             let a = f64::from_bits(a);
@@ -991,7 +1175,16 @@ fn probe_conversions(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
         };
         (a.to_bits(), b.to_bits(), 0)
     };
-    let res = run_set(r, "k_conv", n, W, Operands::Floats, rng, &mut gen_row, &mut checks);
+    let res = run_set(
+        r,
+        "k_conv",
+        n,
+        W,
+        Operands::Floats,
+        rng,
+        &mut gen_row,
+        &mut checks,
+    );
     finish(res, checks)
 }
 
@@ -999,25 +1192,31 @@ fn probe_conversions(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Chec
 fn probe_rem(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, String> {
     let wrap = |l: f64| (l + 180.0).rem_euclid(360.0) - 180.0;
     let mut checks = vec![
-        Check::f("5", "rem_euclid_small(a,360)", 0, |a, _, _| a.rem_euclid(360.0)),
+        Check::f("5", "rem_euclid_small(a,360)", 0, |a, _, _| {
+            a.rem_euclid(360.0)
+        }),
         Check::f("5", "fmod_small(a,360)", 2, |a, _, _| a % 360.0),
         Check::f("5", "wrap_longitude(l)", 3, move |a, _, _| wrap(a)),
         Check::f("5", "native a % 360 (WGSL %)", 1, |a, _, _| a % 360.0).info(),
-        Check::f("5", "native a % 360, +-0 equal", 1, |a, _, _| a % 360.0).zero_blind().info(),
-        Check::f("5", "native rem_euclid via %", 4, |a, _, _| a.rem_euclid(360.0)).info(),
-        Check::f("5", "native rem_euclid via %, +-0 equal", 4, |a, _, _| a.rem_euclid(360.0))
+        Check::f("5", "native a % 360, +-0 equal", 1, |a, _, _| a % 360.0)
             .zero_blind()
             .info(),
+        Check::f("5", "native rem_euclid via %", 4, |a, _, _| {
+            a.rem_euclid(360.0)
+        })
+        .info(),
+        Check::f("5", "native rem_euclid via %, +-0 equal", 4, |a, _, _| {
+            a.rem_euclid(360.0)
+        })
+        .zero_blind()
+        .info(),
         Check::f("5", "native wrap via %", 5, move |a, _, _| wrap(a)).info(),
     ];
     let mut gen_row = |rng: &mut Rng, i: usize| {
         let a = match i % 8 {
             0 | 1 => rng.range(-720.0, 720.0),
             2 => rng.range(-2880.0, 2880.0).round() * 0.25,
-            3 => {
-                rng.range(-2.0, 2.0).round() * 360.0
-                    + [0.0, 0.0, -0.0, 180.0, -180.0][i / 8 % 5]
-            }
+            3 => rng.range(-2.0, 2.0).round() * 360.0 + [0.0, 0.0, -0.0, 180.0, -180.0][i / 8 % 5],
             4 => {
                 let k = rng.range(-2.0, 2.0).round() * 360.0;
                 f64::from_bits(k.to_bits().wrapping_add(rng.next() % 5).wrapping_sub(2))
@@ -1028,6 +1227,15 @@ fn probe_rem(r: &Runner<'_>, n: usize, rng: &mut Rng) -> Result<Vec<Check>, Stri
         };
         (a.to_bits(), 0, 0)
     };
-    let res = run_set(r, "k_rem", n, 0, Operands::Floats, rng, &mut gen_row, &mut checks);
+    let res = run_set(
+        r,
+        "k_rem",
+        n,
+        0,
+        Operands::Floats,
+        rng,
+        &mut gen_row,
+        &mut checks,
+    );
     finish(res, checks)
 }

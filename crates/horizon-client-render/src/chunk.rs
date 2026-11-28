@@ -1099,6 +1099,70 @@ impl Chunk {
     pub fn dynamic_cell(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         Some((self.section_index(y)? as u32) << 12 | index(x, y, z) as u32)
     }
+    /// The world map's wrap (`world_wrap`): the column moves `dcx` chunks along x, in place, as
+    /// if it had always been there. `x` follows and so does every world position the chunk
+    /// holds: the block entities read from a save (and what their values remember), their custom
+    /// names, the postprocessing marks, the container limits, the pending entities' `Pos`, the
+    /// structure references (chunk coordinates) and the saved extras (block entity sources,
+    /// order and attachments, scheduled ticks, unopened loot tables). Sections, heightmaps and
+    /// light are chunk-local and stay as they are. Not moved: the structure starts the chunk made
+    /// (their pieces are opaque generator data) and the saved `structures` compound; a mod's block
+    /// entity keeps its own compound.
+    pub fn shift_x(&mut self, dcx: i32) {
+        let dx = dcx * 16;
+        let shift = |p: &mut (i32, i32, i32)| p.0 += dx;
+        self.x += dcx;
+        for (pos, entity) in &mut self.block_entities {
+            shift(pos);
+            entity.shift_x(dx);
+        }
+        for (pos, _) in &mut self.block_names {
+            shift(pos);
+        }
+        for pos in &mut self.postprocess {
+            pos[0] += dx;
+        }
+        self.container_stack_limits = std::mem::take(&mut self.container_stack_limits)
+            .into_iter()
+            .map(|(mut pos, limit)| {
+                shift(&mut pos);
+                (pos, limit)
+            })
+            .collect();
+        for entity in &mut self.entities {
+            block_entity::shift_entity_tag_x(entity, dx);
+        }
+        for (_, start) in &mut self.structure_refs {
+            start.0 += dcx;
+        }
+        if let Some(saved) = &mut self.saved {
+            let saved = Arc::make_mut(saved);
+            for (pos, _) in &mut saved.block_entity_attachments {
+                shift(pos);
+            }
+            for (pos, source) in &mut saved.block_entity_sources {
+                shift(pos);
+                // The saved compound carries its own copy of the position.
+                shift_saved_x(source, dx);
+            }
+            for unmodelled in &mut saved.block_entities {
+                shift_saved_x(unmodelled, dx);
+            }
+            for pos in &mut saved.block_entity_order {
+                shift(pos);
+            }
+            for tick in saved.block_ticks.iter_mut().chain(&mut saved.fluid_ticks) {
+                tick.pos.x += dx;
+            }
+            saved.pending_loot = std::mem::take(&mut saved.pending_loot)
+                .into_iter()
+                .map(|(mut pos, loot)| {
+                    shift(&mut pos);
+                    (pos, loot)
+                })
+                .collect();
+        }
+    }
     /// The original `structures.starts`, including starts with unknown pieces.
     pub fn saved_structure_starts(&self) -> Option<&horizon_core::nbt::Compound> {
         let structures = self.saved.as_ref()?.root.get(&"structures".into())?;
@@ -1462,6 +1526,13 @@ impl PendingContainerLoot {
             map.insert("LootTableSeed".into(), seed.clone());
         }
         map.remove(&"Items".into());
+    }
+}
+
+/// Moves the `x` of a saved block entity's compound by `dx`.
+fn shift_saved_x(tag: &mut Tag, dx: i32) {
+    if let Some(Tag::Int(x)) = tag.get_mut("x") {
+        *x += dx;
     }
 }
 

@@ -61,6 +61,10 @@ impl ProtoSnapshot<'_> {
 pub trait ChunkGenerator: Send + Sync + 'static {
     type Worker: Send + 'static;
     fn worker(&self) -> Self::Worker;
+    /// The world map's wrap (`world_wrap`): `proto`, made for the column it was keyed by, is
+    /// that column `dcx` chunks along x now. A proto that holds its own chunk coordinates
+    /// moves them here; the default (one that holds none, or a test's) does nothing.
+    fn shift_proto(&self, _proto: &mut Proto, _dcx: i32) {}
     /// The persistent wrapper supplies starts from their owning chunk, in every dimension.
     fn set_saved_starts(
         &self,
@@ -328,6 +332,83 @@ pub enum Done {
     /// A proto chunk back from `Job::LightView`, with its view.
     LightView(i32, i32, Proto, Option<Chunk>),
 }
+impl Done {
+    /// The world map's wrap (`Streaming::shift_columns`): this result is for columns that moved
+    /// `dcx` chunks along x if they are in `moved` (keys in the x it was made in): it is
+    /// relabelled as if its job had been given the moved column. Chunks (`Chunk::shift_x`),
+    /// protos (`proto`, the generator's `shift_proto`), what decoration wrote, and the
+    /// light and meshes of sections (which hold no position) follow their key.
+    fn shift_columns(
+        &mut self,
+        dcx: i32,
+        moved: &FxHashSet<(i32, i32)>,
+        proto: Option<&(dyn Fn(&mut Proto, i32) + Send + Sync)>,
+    ) {
+        let shift_proto = |proto_chunk: &mut Proto| {
+            if let Some(shift) = proto {
+                shift(proto_chunk, dcx);
+            }
+        };
+        match self {
+            Done::Generated(chunk) => {
+                if moved.contains(&(chunk.x, chunk.z)) {
+                    chunk.shift_x(dcx);
+                }
+            }
+            Done::Proto(x, z, held, _) => {
+                if moved.contains(&(*x, *z)) {
+                    shift_proto(held);
+                    *x += dcx;
+                }
+            }
+            Done::Decorated(x, z, region, _, writes) => {
+                for (i, held) in region.iter_mut().enumerate() {
+                    let key = (*x + (i % 3) as i32 - 1, *z + (i / 3) as i32 - 1);
+                    if moved.contains(&key) {
+                        shift_proto(held);
+                    }
+                }
+                let dx = dcx * 16;
+                for ([bx, _, bz], _) in &mut writes.blocks {
+                    if moved.contains(&(*bx >> 4, *bz >> 4)) {
+                        *bx += dx;
+                    }
+                }
+                for ((bx, _, bz), entity) in &mut writes.block_entities {
+                    if moved.contains(&(*bx >> 4, *bz >> 4)) {
+                        *bx += dx;
+                        entity.shift_x(dx);
+                    }
+                }
+                if moved.contains(&(*x, *z)) {
+                    *x += dcx;
+                }
+            }
+            Done::Saved(protos) => {
+                for (key, held) in protos {
+                    if moved.contains(key) {
+                        shift_proto(held);
+                        key.0 += dcx;
+                    }
+                }
+            }
+            Done::LightView(x, z, held, view) => {
+                if moved.contains(&(*x, *z)) {
+                    shift_proto(held);
+                    if let Some(view) = view {
+                        view.shift_x(dcx);
+                    }
+                    *x += dcx;
+                }
+            }
+            Done::Lit(x, z, _, _) | Done::Meshed(x, _, z, _, _) => {
+                if moved.contains(&(*x, *z)) {
+                    *x += dcx;
+                }
+            }
+        }
+    }
+}
 struct Queued {
     priority: i64,
     /// The column the job is for and what it adds to the column's distance
@@ -481,11 +562,66 @@ impl DecorationWait<'_> {
 struct Mailbox {
     done: Mutex<VecDeque<Done>>,
     arrived: Condvar,
+    /// The world map's wraps (`Streaming::shift_columns`), for results of jobs that began
+    /// before one. Locked only with `done` held, after it.
+    shifts: Mutex<Shifts>,
+}
+/// How a proto chunk moves with its column (`ChunkGenerator::shift_proto`).
+type ProtoShift = Arc<dyn Fn(&mut Proto, i32) + Send + Sync>;
+/// The wraps that came late enough to matter to a job still running: the newest
+/// [`Shifts::MOST`] (a job that outlives that many wraps is not relabelled for the older ones).
+#[derive(Default)]
+struct Shifts {
+    records: VecDeque<Shift>,
+    proto: Option<ProtoShift>,
+}
+impl Shifts {
+    const MOST: usize = 256;
+}
+/// One wrap: the jobs submitted up to number `order` made their result in the old x.
+struct Shift {
+    order: u64,
+    dcx: i32,
+    moved: Arc<FxHashSet<(i32, i32)>>,
 }
 impl Mailbox {
+    /// A result that needs no relabelling (a test's).
+    #[cfg(test)]
     fn send(&self, done: Done) {
         self.done.lock().unwrap().push_back(done);
         self.arrived.notify_one();
+    }
+    /// A result of the job submitted as number `order`: relabelled for every wrap since, in
+    /// the order they came, then queued. The mailbox only ever holds results in the current x:
+    /// a wrap relabels what it holds (`Mailbox::shift`), under the same lock.
+    fn send_from(&self, mut done: Done, order: u64) {
+        let mut queue = self.done.lock().unwrap();
+        {
+            let shifts = self.shifts.lock().unwrap();
+            let proto = shifts.proto.as_deref();
+            for shift in shifts.records.iter().filter(|shift| shift.order >= order) {
+                done.shift_columns(shift.dcx, &shift.moved, proto);
+            }
+        }
+        queue.push_back(done);
+        drop(queue);
+        self.arrived.notify_one();
+    }
+    /// The world map's wrap: the results held now move with their columns, and those of the
+    /// jobs submitted up to number `order`, still running or queued, will when they arrive.
+    fn shift(&self, order: u64, dcx: i32, moved: Arc<FxHashSet<(i32, i32)>>) {
+        let mut queue = self.done.lock().unwrap();
+        let mut shifts = self.shifts.lock().unwrap();
+        for done in queue.iter_mut() {
+            done.shift_columns(dcx, &moved, shifts.proto.as_deref());
+        }
+        shifts.records.push_back(Shift { order, dcx, moved });
+        if shifts.records.len() > Shifts::MOST {
+            shifts.records.pop_front();
+        }
+    }
+    fn set_proto_shift(&self, shift: ProtoShift) {
+        self.shifts.lock().unwrap().proto = Some(shift);
     }
     fn try_lock(&self) -> Option<MutexGuard<'_, VecDeque<Done>>> {
         match self.done.try_lock() {
@@ -593,6 +729,8 @@ pub struct Streaming {
     /// next arrive, though read from the save (`World::loaded_chunks`).
     dropped_new: FxHashSet<(i32, i32)>,
     non_air_sections: Arc<dyn Fn(&Proto) -> Option<SectionMask> + Send + Sync>,
+    /// `ChunkGenerator::shift_proto`, for the world map's wrap.
+    shift_proto: ProtoShift,
     /// `ChunkGenerator::spread_loads`.
     spread_loads: bool,
     /// `ChunkGenerator::proto_heap_bytes`, for the memory census.
@@ -1107,6 +1245,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
             Job::Mesh(..) => "stream.mesh",
             _ => "stream.other",
         });
+        let order = job.order;
         let done = self.locals.with(
             worker,
             || {
@@ -1135,7 +1274,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
             job_stats::add(kind, nanos);
         }
         if let Some(done) = done {
-            self.shared.done.send(done);
+            self.shared.done.send_from(done, order);
         }
         true
     }
@@ -1317,7 +1456,13 @@ impl Streaming {
             let generator = generator.clone();
             Arc::new(move || generator.cache_census())
         };
+        let shift_proto: ProtoShift = {
+            let generator = generator.clone();
+            Arc::new(move |proto: &mut Proto, dcx: i32| generator.shift_proto(proto, dcx))
+        };
+        shared.done.set_proto_shift(shift_proto.clone());
         Self {
+            shift_proto,
             shared,
             non_air_sections,
             spread_loads,
@@ -1439,6 +1584,106 @@ impl Streaming {
             }
             world.dirty_sections.insert_column_mask((x, z), mask);
         }
+    }
+    /// The world map's wrap (`world_wrap`): `World::shift_columns` moved the columns `moved`
+    /// (keys before the move) `dcx` chunks along x, and everything streaming knows of them moves
+    /// with them, so nothing is requested, generated, decoded, lit or meshed again for the
+    /// move. With `move_centre` the loading centre moves by `dcx` too (a client that was
+    /// moved whole); a server's centres stay (they follow the players).
+    ///
+    /// Between two `update`s only. Moved with their columns (all by key, simultaneously, so
+    /// sources and destinations may overlap): `lit`, `meshed`, `lighting`,
+    /// `meshing`, `compile_started`, `waiting`, `shifted_dirty`, `shifted_light`, `generating`, `finishing`, `decorated`, `decorating_finals`,
+    /// `viewing`, `written`, `dropped_new`, `protos` (and the proto itself, through
+    /// `ChunkGenerator::shift_proto`), `light_views` (`Chunk::shift_x`), `decoration_order`,
+    /// the column of each queued job (`Queued::at`, and the ranking is made again), and the
+    /// results already received and held back (`deferred`).
+    ///
+    /// Jobs queued or running keep the old x they were given, and their results are relabelled
+    /// when they arrive (`Mailbox::send_from`): the mailbox keeps the last `Shifts::MOST`
+    /// wraps with the number of the newest job each one covers (`Queued::order`), a result is
+    /// shifted by the wraps newer than its job, in order, so several wraps in a row compose;
+    /// results of unmoved columns are not touched, and results of jobs submitted after a wrap
+    /// are not shifted by it. A `Job::Save` in flight writes its protos where they were.
+    ///
+    /// Cleared: the generation scan (it looks again, and finds what it has: nothing is
+    /// missing). With `move_centre`, the centre and the areas derived from it (`scan_area`,
+    /// `order_area`, `waiting_area`) move by `dcx`. Untouched: `forced`, `commanded`,
+    /// `mod_tickets`, `extra` and `band` (tickets and areas that name places, set by their
+    /// owners: the game sets them again after a wrap), the pending ring ranking basis (it
+    /// notices the centre moved by itself), counters, scratch buffers, settings, the face
+    /// cache and the mesh pool.
+    pub fn shift_columns(&mut self, dcx: i32, moved: &[(i32, i32)], move_centre: bool) {
+        if dcx == 0 {
+            return;
+        }
+        if move_centre {
+            self.center.0 += dcx;
+            if self.scan_area.0 != (i32::MIN, i32::MIN) {
+                self.scan_area.0.0 += dcx;
+            }
+            if let Some((centre, _)) = &mut self.order_area {
+                centre.0 += dcx;
+            }
+            self.waiting_area.0.0 += dcx;
+        }
+        if moved.is_empty() {
+            return;
+        }
+        let moved: Arc<FxHashSet<(i32, i32)>> = Arc::new(moved.iter().copied().collect());
+        // Jobs submitted up to now, in the old x: their results are shifted when they arrive;
+        // those held in the mailbox now are shifted here.
+        self.shared.done.shift(self.order, dcx, moved.clone());
+        let column = |&(x, z): &(i32, i32)| moved.contains(&(x, z)).then_some((x + dcx, z));
+        let section =
+            |&(x, sy, z): &(i32, i32, i32)| moved.contains(&(x, z)).then_some((x + dcx, sy, z));
+        for set in [
+            &mut self.dropped_new,
+            &mut self.generating,
+            &mut self.decorated,
+            &mut self.viewing,
+            &mut self.finishing,
+            &mut self.lit,
+            &mut self.meshed,
+            &mut self.written,
+        ] {
+            rekey_set(set, column);
+        }
+        rekey_set(&mut self.decorating_finals, column);
+        rekey_set(&mut self.waiting, section);
+        rekey_map(&mut self.lighting, column, |_| {});
+        rekey_map(&mut self.meshing, section, |_| {});
+        rekey_map(&mut self.compile_started, section, |_| {});
+        let shift_proto = self.shift_proto.clone();
+        rekey_map(&mut self.protos, column, |proto| {
+            if let Some(proto) = proto {
+                shift_proto(proto, dcx);
+            }
+        });
+        rekey_map(&mut self.light_views, column, |view| {
+            Arc::make_mut(view).shift_x(dcx);
+        });
+        for key in &mut self.shifted_dirty {
+            *key = section(key).unwrap_or(*key);
+        }
+        for key in &mut self.shifted_light {
+            *key = column(key).unwrap_or(*key);
+        }
+        self.decoration_order
+            .shift_columns(dcx, |x, z| moved.contains(&(x, z)));
+        for done in &mut self.deferred {
+            done.shift_columns(dcx, &moved, Some(&*self.shift_proto));
+        }
+        self.generation_scan.invalidate();
+        let mut queue = self.shared.queue.lock().unwrap();
+        let mut jobs = std::mem::take(&mut *queue).into_vec();
+        for job in &mut jobs {
+            if let Some(at) = &mut job.at {
+                *at = column(at).unwrap_or(*at);
+            }
+        }
+        *queue = BinaryHeap::from(jobs);
+        rank_again(&mut queue, |x, z| self.distance(x, z));
     }
     /// The level's columns now hold `new` where they held `old` (`World::relayout`, a cubic
     /// window moving in place): the per-section state moves with its sections, by
@@ -2640,8 +2885,7 @@ impl Streaming {
             finishing: &self.finishing,
             decorates: self.decorates,
             remote: self.remote,
-            spread: self.spread_loads
-                && crate::lod::cube::far_knob("HORIZON_NEAR_SPREAD", 1) != 0,
+            spread: self.spread_loads && crate::lod::cube::far_knob("HORIZON_NEAR_SPREAD", 1) != 0,
         };
         if let Some(wanted) = self.generation_scan.candidates(
             input,
@@ -3750,6 +3994,35 @@ impl Drop for Streaming {
 }
 /// The queued jobs' priorities computed again from each one's column
 /// `distance` (`Streaming::submit`).
+/// Takes the entries of `map` that `to` gives a new key, lets `each` change their values, and
+/// puts them back under it: all of them leave before any returns, so a key may move onto a key
+/// that is moving too.
+fn rekey_map<K: Copy + Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    map: &mut std::collections::HashMap<K, V, S>,
+    to: impl Fn(&K) -> Option<K>,
+    mut each: impl FnMut(&mut V),
+) {
+    let gone: Vec<(K, K)> = map.keys().filter_map(|k| Some((*k, to(k)?))).collect();
+    let taken: Vec<(K, V)> = gone
+        .into_iter()
+        .filter_map(|(from, to)| Some((to, map.remove(&from)?)))
+        .collect();
+    for (key, mut value) in taken {
+        each(&mut value);
+        map.insert(key, value);
+    }
+}
+/// [`rekey_map`] for a set.
+fn rekey_set<K: Copy + Eq + std::hash::Hash, S: std::hash::BuildHasher>(
+    set: &mut std::collections::HashSet<K, S>,
+    to: impl Fn(&K) -> Option<K>,
+) {
+    let gone: Vec<(K, K)> = set.iter().filter_map(|k| Some((*k, to(k)?))).collect();
+    for (from, _) in &gone {
+        set.remove(from);
+    }
+    set.extend(gone.into_iter().map(|(_, to)| to));
+}
 fn rank_again(queue: &mut BinaryHeap<Queued>, distance: impl Fn(i32, i32) -> i64) {
     if queue.is_empty() {
         return;
@@ -4129,12 +4402,18 @@ mod tests {
         let cands = [(0, 0, 0), (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0)];
         let none = FxHashSet::default();
         // Nearest first, but no two neighbours at once.
-        let picked: Vec<_> = super::spread_pick(&cands, 2, &none).iter().map(|c| (c.1, c.2)).collect();
+        let picked: Vec<_> = super::spread_pick(&cands, 2, &none)
+            .iter()
+            .map(|c| (c.1, c.2))
+            .collect();
         assert_eq!(picked, [(0, 0), (2, 0)]);
         // A column in flight at (1, 1) crowds 0..=2: 3 first, then the nearest crowded one,
         // so the workers are never left idle.
         let busy: FxHashSet<(i32, i32)> = [(1, 1)].into_iter().collect();
-        let picked: Vec<_> = super::spread_pick(&cands, 2, &busy).iter().map(|c| (c.1, c.2)).collect();
+        let picked: Vec<_> = super::spread_pick(&cands, 2, &busy)
+            .iter()
+            .map(|c| (c.1, c.2))
+            .collect();
         assert_eq!(picked, [(3, 0), (0, 0)]);
     }
     use super::*;
@@ -6136,5 +6415,177 @@ mod reload_tests {
 
         assert_eq!(world.dirty_sections.len(), 1);
         assert!(world.dirty_sections.contains(&(4, 3, 5)));
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+    use crate::{assets::Assets, biome::Biomes, light::LightTables, mesher::MeshTables, models};
+    use horizon_items::blocks::BlockFacts;
+    use std::path::PathBuf;
+
+    /// A generator whose protos remember the column x they were made for.
+    struct Generator;
+    impl ChunkGenerator for Generator {
+        type Worker = ();
+        fn worker(&self) {}
+        fn proto(&self, _: &mut (), x: i32, _: i32) -> Proto {
+            Box::new(x)
+        }
+        fn finish(&self, _: Proto) -> Chunk {
+            Chunk::empty(0, 0)
+        }
+        fn shift_proto(&self, proto: &mut Proto, dcx: i32) {
+            *proto.downcast_mut::<i32>().unwrap() += dcx;
+        }
+    }
+    fn streaming() -> Streaming {
+        let root = PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
+        );
+        let source =
+            || horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf());
+        let assets = Arc::new(Assets::load(&root).unwrap());
+        let render = Arc::new(assets.reload(&source()).unwrap());
+        let facts = BlockFacts::load(&root, assets.registry).unwrap();
+        let visibility = models::load_visibility(&root, assets.registry).unwrap();
+        let context = Arc::new(WorkerContext {
+            tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility, None).unwrap()),
+            light: Arc::new(LightTables::load(&root, assets.registry, &facts).unwrap()),
+            biomes: Arc::new(Biomes::load(&source()).unwrap()),
+            assets,
+            render,
+            hidden_states: Arc::from([]),
+            part_tables: Default::default(),
+        });
+        let mut streaming = Streaming::new(Arc::new(Generator), context, 1);
+        streaming.paused = true;
+        streaming
+    }
+    fn held(streaming: &Streaming) -> Vec<Done> {
+        streaming
+            .shared
+            .done
+            .done
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+    fn lit_at(done: &Done) -> (i32, i32) {
+        match done {
+            Done::Lit(x, z, ..) => (*x, *z),
+            _ => panic!("not a light result"),
+        }
+    }
+    fn proto_of(done: &Done) -> (i32, i32, i32) {
+        match done {
+            Done::Proto(x, z, proto, _) => (*x, *z, *proto.downcast_ref::<i32>().unwrap()),
+            _ => panic!("not a proto"),
+        }
+    }
+
+    #[test]
+    fn world_wrap_shift_moves_the_columns_streaming_knows() {
+        let mut streaming = streaming();
+        let (centre, other) = ((0, 0), (9, 9));
+        streaming.center = centre;
+        for key in [(0, 0), (1, 0), other] {
+            streaming.lit.insert(key);
+            streaming.meshed.insert(key);
+            streaming.generating.insert(key);
+            streaming.lighting.insert(key, 7);
+            streaming.protos.insert(key, Some(Box::new(key.0)));
+            streaming.waiting.insert((key.0, 3, key.1));
+            streaming.meshing.insert((key.0, 3, key.1), 8);
+            streaming.compile_started.insert((key.0, 3, key.1), 9);
+        }
+        streaming.shift_columns(1, &[(0, 0), (1, 0)], false);
+        let columns = |set: &FxHashSet<(i32, i32)>| {
+            let mut keys: Vec<_> = set.iter().copied().collect();
+            keys.sort_unstable();
+            keys
+        };
+        // Moving by one, the sources and destinations overlap.
+        for set in [&streaming.lit, &streaming.meshed, &streaming.generating] {
+            assert_eq!(columns(set), [(1, 0), (2, 0), (9, 9)]);
+        }
+        assert_eq!(streaming.lighting.get(&(2, 0)), Some(&7));
+        assert!(!streaming.lighting.contains_key(&(0, 0)));
+        assert_eq!(streaming.protos.len(), 3);
+        for key in [(1, 0), (2, 0), (9, 9)] {
+            let proto = streaming.protos[&key].as_ref().unwrap();
+            assert_eq!(*proto.downcast_ref::<i32>().unwrap(), key.0);
+        }
+        assert!(streaming.waiting.contains(&(2, 3, 0)));
+        assert!(!streaming.waiting.contains(&(0, 3, 0)));
+        assert!(streaming.waiting.contains(&(9, 3, 9)));
+        assert_eq!(streaming.meshing.get(&(2, 3, 0)), Some(&8));
+        assert_eq!(streaming.compile_started.get(&(2, 3, 0)), Some(&9));
+        assert_eq!(streaming.center, centre);
+    }
+
+    #[test]
+    fn world_wrap_shift_moves_the_centre_only_when_asked() {
+        let mut streaming = streaming();
+        streaming.center = (4, 5);
+        streaming.shift_columns(3, &[], false);
+        assert_eq!(streaming.center, (4, 5));
+        streaming.shift_columns(3, &[(1, 1)], false);
+        assert_eq!(streaming.center, (4, 5));
+        streaming.shift_columns(3, &[(1, 1)], true);
+        assert_eq!(streaming.center, (7, 5));
+    }
+
+    #[test]
+    fn world_wrap_shift_relabels_results_of_jobs_in_flight_across_several_shifts() {
+        let mut streaming = streaming();
+        let mailbox = &streaming.shared.done;
+        let light = |x, z| Done::Lit(x, z, Vec::new(), 1);
+        // Jobs 5 and 6 are in flight, one for a column that moves, one that does not; job 7
+        // is submitted after the first shift.
+        streaming.order = 5;
+        mailbox.send(light(0, 0));
+        streaming.shift_columns(3, &[(0, 0)], false);
+        // A result already held was relabelled by the shift.
+        assert_eq!(
+            held(&streaming).iter().map(lit_at).collect::<Vec<_>>(),
+            [(3, 0)]
+        );
+        streaming.order = 6;
+        streaming.shift_columns(2, &[(3, 0)], false);
+        streaming.order = 7;
+        let mailbox = &streaming.shared.done;
+        mailbox.send_from(light(0, 0), 5); // before both: 0 -> 3 -> 5
+        mailbox.send_from(light(3, 0), 6); // before the second only: 3 -> 5
+        mailbox.send_from(light(3, 0), 7); // after both: left
+        mailbox.send_from(light(9, 9), 5); // never moved
+        mailbox.send_from(Done::Proto(0, 0, Box::new(0i32), false), 5); // protos are shifted by the generator
+        let got = held(&streaming);
+        assert_eq!(
+            got[..4].iter().map(lit_at).collect::<Vec<_>>(),
+            [(5, 0), (5, 0), (3, 0), (9, 9)]
+        );
+        assert_eq!(proto_of(&got[4]), (5, 0, 5));
+    }
+
+    #[test]
+    fn world_wrap_shift_does_not_ask_again_for_a_column_in_flight() {
+        let mut streaming = streaming();
+        streaming.generating.insert((0, 0));
+        streaming.generating.insert((1, 0));
+        streaming.order = 2;
+        streaming.shift_columns(1, &[(0, 0), (1, 0)], false);
+        // Both are still in flight, under their new keys; none is free to be asked for.
+        assert!(!streaming.generating.contains(&(0, 0)));
+        assert!(streaming.generating.contains(&(1, 0)));
+        assert!(streaming.generating.contains(&(2, 0)));
+        // Their results arrive in the old x, and come out in the new one.
+        let mailbox = &streaming.shared.done;
+        mailbox.send_from(Done::Proto(0, 0, Box::new(0i32), false), 2);
+        mailbox.send_from(Done::Proto(1, 0, Box::new(1i32), false), 2);
+        let got: Vec<_> = held(&streaming).iter().map(proto_of).collect();
+        assert_eq!(got, [(1, 0, 1), (2, 0, 2)]);
     }
 }

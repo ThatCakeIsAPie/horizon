@@ -47,6 +47,22 @@ impl Fences {
     }
 
     /// Locks one carrier.
+    /// The world map's wrap (`world_wrap`): the locked cells in the columns `moved` picks go
+    /// `dx` blocks along x. Carriers are not places.
+    pub fn shift_cells(&mut self, dx: i32, moved: impl Fn(i32, i32) -> bool) {
+        let gone: Vec<[i32; 3]> = self
+            .cells
+            .iter()
+            .filter(|c| moved(c[0] >> 4, c[2] >> 4))
+            .copied()
+            .collect();
+        for cell in &gone {
+            self.cells.remove(cell);
+        }
+        self.cells
+            .extend(gone.into_iter().map(|[x, y, z]| [x + dx, y, z]));
+    }
+
     pub fn lock_carrier(&mut self, uuid: u128) {
         self.carriers.insert(uuid);
     }

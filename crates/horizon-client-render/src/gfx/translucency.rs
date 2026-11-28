@@ -47,6 +47,15 @@ impl SortState {
         self.last.is_some()
     }
 
+    /// The world moved `dx` blocks along x (the world map's wrap, with the camera and the
+    /// section's origin): the camera block the last order was made for moves with it, so a
+    /// camera that stood still in the world does not sort again.
+    pub fn shift_x(&mut self, dx: i32) {
+        if let Some((block, _)) = &mut self.last {
+            block[0] += dx;
+        }
+    }
+
     /// Sorted again when next drawn: a frame given up (#13624) dropped the last order's upload.
     pub fn forget(&mut self) {
         self.last = None;
@@ -139,6 +148,22 @@ mod tests {
                 .update([-29_999_998.9, -63.1, 30_000_000.9], origin, &mut sorter)
                 .is_some()
         );
+    }
+    #[test]
+    fn a_wrap_keeps_the_last_order_for_a_camera_that_moved_with_the_world() {
+        let dx = -40_108_032;
+        let mut state = SortState::new(vec![[0.5; 3]]);
+        let mut sorter = Sorter::default();
+        // Aligned with the section along y and z, where a block step sorts again.
+        let (origin, camera) = ([48, 0, 0], [48.5, 0.5, 0.5]);
+        assert!(state.update(camera, origin, &mut sorter).is_some());
+        state.shift_x(dx);
+        let moved = [camera[0] + f64::from(dx), camera[1], camera[2]];
+        let origin = [origin[0] + dx, origin[1], origin[2]];
+        assert!(state.update(moved, origin, &mut sorter).is_none());
+        // A step of a block still sorts again.
+        let step = [moved[0] + 1.0, moved[1], moved[2]];
+        assert!(state.update(step, origin, &mut sorter).is_some());
     }
     #[test]
     fn large_tiles_resort_inside_the_same_section_viewpoint() {

@@ -34,6 +34,7 @@ use std::sync::{
 
 mod carry;
 pub use carry::Carried;
+mod shift;
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_SIGN_REVISION: AtomicU64 = AtomicU64::new(1);

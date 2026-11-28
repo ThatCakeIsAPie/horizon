@@ -384,6 +384,21 @@ impl<T> Resident<T> {
         }
         removed
     }
+    /// Every section moves `dcx` chunks along x (the world map's wrap): each keeps its value,
+    /// bounds, mark and slot, and its column the others it shared it with. Nothing is removed.
+    pub fn shift_x(&mut self, dcx: i32) {
+        let items = std::mem::take(&mut self.items);
+        let bounds = std::mem::take(&mut self.bounds);
+        let marked = std::mem::take(&mut self.marked);
+        self.slots.clear();
+        self.column_headers.clear();
+        self.column_marked_bits.clear();
+        self.columns.clear();
+        self.column_index.clear();
+        for (((key, value), bounds), marked) in items.into_iter().zip(bounds).zip(marked) {
+            self.insert_marked((key.0 + dcx, key.1, key.2), value, bounds, marked);
+        }
+    }
     pub fn remove(&mut self, key: SectionKey) -> Option<T> {
         let slot = self.slots.remove(&key)?;
         self.removals += 1;
@@ -1413,5 +1428,33 @@ mod tests {
         assert_eq!(r.len(), 2);
         // One header per column after the moves: the walk reads a column for each.
         assert_eq!(r.column_headers.len(), r.columns.len());
+    }
+
+    /// A wrap moves every section along x with its value, bounds, mark and slot; the walk
+    /// still reaches each through its column.
+    #[test]
+    fn shift_x_moves_every_section_and_keeps_values_marks_bounds_and_slots() {
+        let mut r = Resident::default();
+        let bounds = Some([Vec3::ZERO, Vec3::new(16.0, 3.0, 16.0)]);
+        let keys = [(10, 0, 4), (10, 1, 4), (11, 5, 4), (-3, 2, -8)];
+        for (i, key) in keys.into_iter().enumerate() {
+            r.insert_marked(key, i as u32 * 10, bounds, i % 2 == 0);
+        }
+        let slots: Vec<u32> = keys.iter().map(|k| r.slots[k]).collect();
+        r.shift_x(-2_506_752);
+        assert_eq!(r.len(), 4);
+        for (i, key) in keys.into_iter().enumerate() {
+            let moved = (key.0 - 2_506_752, key.1, key.2);
+            assert!(!r.contains(key));
+            assert_eq!(r.find(moved), Some(&(i as u32 * 10)));
+            assert_eq!(r.is_marked(moved), i % 2 == 0);
+            assert_eq!(r.slots[&moved], slots[i], "its slot stays");
+            assert_eq!(r.bounds(slots[i]), bounds);
+        }
+        // Two columns share x 10 and 11: three columns remain, one header each.
+        assert_eq!(r.columns.len(), 3);
+        assert_eq!(r.column_headers.len(), r.columns.len());
+        assert_eq!(r.remove((10 - 2_506_752, 0, 4)), Some(0));
+        assert_eq!(r.len(), 3);
     }
 }

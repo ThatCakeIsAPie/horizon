@@ -1723,7 +1723,10 @@ pub(in crate::gfx) mod tests {
     }
 
     /// Reference CPU implementation of the full Hi-Z mip pyramid.
-    pub(in crate::gfx) fn cpu_build_hiz(depth: &[f32], depth_size: [usize; 2]) -> Vec<(Vec<f32>, [usize; 2])> {
+    pub(in crate::gfx) fn cpu_build_hiz(
+        depth: &[f32],
+        depth_size: [usize; 2],
+    ) -> Vec<(Vec<f32>, [usize; 2])> {
         let mut pyramid = Vec::new();
         let (mut cur, mut size) = cpu_hiz_downsample(depth, depth_size);
         loop {

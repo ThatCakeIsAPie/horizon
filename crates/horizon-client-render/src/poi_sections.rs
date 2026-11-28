@@ -133,6 +133,21 @@ impl<T: Copy> PoiSections<T> {
     /// `min_y`, as [`Self::get`] gives them: each section that has any, with
     /// the Y of its lowest blocks, in order, put in `out`. One lookup of the
     /// column.
+    /// The world map's wrap (`world_wrap`): the cached lists of the columns `moved` (keys
+    /// before the move) go `dcx` over. They are by section index and hold the sections weakly:
+    /// a moved column keeps its sections, so they stay as valid as they were. Overlapping
+    /// sources and destinations are fine (all leave before any returns).
+    pub fn shift_columns(&self, dcx: i32, moved: &crate::fast_hash::FxHashSet<(i32, i32)>) {
+        let mut lists = self.sections.lock().unwrap_or_else(|e| e.into_inner());
+        let taken: Vec<_> = moved
+            .iter()
+            .filter_map(|key| lists.by_column.remove(key).map(|column| (*key, column)))
+            .collect();
+        for ((x, z), column) in taken {
+            lists.by_column.insert((x + dcx, z), column);
+        }
+    }
+
     pub fn column(
         &self,
         chunk: &Chunk,

@@ -31,6 +31,11 @@ impl PendingEntity {
         }
     }
 
+    /// The world map's wrap (`world_wrap`): the entity's `Pos` goes `dx` blocks along x.
+    pub fn shift_x(&mut self, dx: i32) {
+        crate::chunk::block_entity::shift_entity_tag_x(&mut self.tag, dx);
+    }
+
     pub fn into_parts(self) -> (Tag, EntityLoadReason) {
         (self.tag, self.reason)
     }

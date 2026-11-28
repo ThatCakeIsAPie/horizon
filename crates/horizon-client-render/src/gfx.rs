@@ -532,9 +532,9 @@ pub mod cube_descent;
 pub mod cube_far;
 pub mod cube_gen;
 pub mod cube_mesh;
-pub mod earth_class;
 mod cull;
 mod dx12_compiler;
+pub mod earth_class;
 pub mod earth_window;
 mod end_sky;
 pub mod entity_skin;
@@ -543,9 +543,9 @@ mod flat;
 mod frame_export;
 mod frame_gen;
 pub use frame_export::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT};
+mod far_cull;
 pub(crate) mod frame_targets;
 mod frustum;
-mod far_cull;
 mod gpu_culling;
 mod hdr;
 mod hdr_icc;
@@ -637,6 +637,7 @@ mod world_handover;
 mod world_post;
 pub mod world_primitives;
 mod world_views;
+mod wrap_shift;
 
 /// A section's instance: its camera-relative origin and, in `w`, the step of
 /// its fixed-point UVs (`terrain.wgsl`'s `terrain_uv`).
@@ -1926,6 +1927,11 @@ pub struct Renderer {
     /// Height-map tiles for a Custom cubic world's coarsest far terrain, beside
     /// `cube_far` (`lod::cube::CubeLod` plans them: `queue_surface_tiles`).
     surface_tiles: Option<surface_tile::SurfaceTiles>,
+    // world map wrap hook (earth/worldmap): the far view's east-west frame (`world_wrap::FarFrame::x`):
+    /// blocks added to the camera's x for the cubic far view (far cube tiles, `cube_far`,
+    /// surface tiles, far culling); the 2D far tiles (`lods`) stay in the near frame. 0 until a
+    /// world-map level wrapped.
+    far_frame_x: i64,
     /// `use_surface_tiles` tried and could not build them: not again.
     surface_tiles_failed: bool,
     /// Far tiles' occlusion culling slots (`lod::Tile::cull_slot`): those
@@ -5025,6 +5031,7 @@ impl Renderer {
             cube_overlap: Default::default(),
             cube_far: None,
             surface_tiles: None,
+            far_frame_x: 0,
             surface_tiles_failed: false,
             lod_cull_free: Vec::new(),
             lod_cull_next: 0,
@@ -5159,6 +5166,12 @@ impl Renderer {
     }
     /// The shared atlas's LabPBR maps (`HudAtlas::material_maps`), uploaded for the shader packs
     /// loaded from now on; a map too large for this GPU is left out.
+    // world map wrap hook (earth/worldmap): sets the far view's east-west frame offset
+    /// (`world_wrap::FarFrame::x`, blocks): far tiles stay in the far frame while a wrap moves
+    /// the near world, so the far camera is the camera plus this along x.
+    pub fn set_far_frame_x(&mut self, x: i64) {
+        self.far_frame_x = x;
+    }
     pub fn set_shared_material_maps(&mut self, maps: &[Option<crate::paged_maps::PagedMap>; 2]) {
         let limit = self.device.limits().max_texture_dimension_2d;
         let sizes: Vec<String> = (maps.iter().zip(["normals", "specular"]))
@@ -5569,15 +5582,12 @@ impl Renderer {
     /// walk's cost).
     pub fn far_cull_status(&self) -> FarCullStatus {
         let stats = self.far_stats.unwrap_or_default();
-        let (records, cpu_listed) = self
-            .far_cull
-            .as_ref()
-            .map_or((0, 0), |f| {
-                (
-                    f.records.records(),
-                    f.records.cpu_len() + f.records.water_len(),
-                )
-            });
+        let (records, cpu_listed) = self.far_cull.as_ref().map_or((0, 0), |f| {
+            (
+                f.records.records(),
+                f.records.cpu_len() + f.records.water_len(),
+            )
+        });
         let draw_calls = self
             .far_cull
             .as_ref()
@@ -6530,6 +6540,74 @@ impl Renderer {
             self.occlusion = occlusion::Occlusion::new(layout.min_y(), layout.sections() as i32);
             self.sections.set_min_y(layout.min_y());
         }
+    }
+    /// The world map's wrap on a client (`world_wrap`): every resident section and everything
+    /// keyed by section or column moves `dcx` chunks along x, with its GPU allocation, GPU culling
+    /// record (and the origin it draws at), fade state and `section_uploaded`, as
+    /// `shift_layout` moves them vertically: nothing is released, remeshed or faded in again.
+    /// Far tiles and cube tiles stay (they are in the far frame, `world_wrap::FarFrame`).
+    ///
+    /// A section's origin reaches the GPU as its key: the CPU draws compute each frame's
+    /// camera-relative origin from the key (`origins`), and GPU culling's record holds the key
+    /// (`gpu_culling::Record::key`) the pass places the section by, so moving the keys (and
+    /// writing the records' table again) moves what is drawn; no vertex data changes.
+    /// Also moved: block entities and light sources (their listed block positions are
+    /// absolute), the cave culling graph, the translucent sort's camera block, the static
+    /// block-entity cache (rebuilt by revision), TAA's and the shader packs' previous camera
+    /// (the step is no motion), the ray scene (built again from the resident sections).
+    /// Left: far tiles, cube tiles and what they key (`lods`, `lod_cubes`, `cube_far`,
+    /// `lod_tracker`, the pending far job), and what the game passes in every frame (the
+    /// camera, outlines, cracks, beams, dynamic lights): the caller shifts those.
+    pub fn shift_columns(&mut self, dcx: i32) {
+        use wrap_shift as shift;
+        if dcx == 0 {
+            return;
+        }
+        let dx = shift::blocks(dcx);
+        if let Some(copies) = &mut self.capture_copies {
+            copies.shift_x(dcx);
+        }
+        self.sections.shift_x(dcx);
+        for section in self.sections.values_mut() {
+            section.sort.shift_x(dx);
+        }
+        if let Some(gpu) = &mut self.gpu_culling {
+            gpu.records.shift_x(dcx);
+            gpu.fades.rekey(|key| Some(shift::section(key, dcx)));
+        }
+        shift::rekey_block_entities(&mut self.block_entities, dcx);
+        shift::rekey_sections(&mut self.block_entity_section_revisions, dcx);
+        shift::rekey_sections(&mut self.block_entity_membership_revisions, dcx);
+        shift::rekey_sections(&mut self.block_entity_marks.borrow_mut().sections, dcx);
+        // The static block-entity cache reconciles by revision: it rebuilds what moved, and
+        // the GPU copies of its sections are made again under their new keys.
+        self.block_entity_revision = next_block_entity_revision();
+        self.static_entity_catalog_revision = 0;
+        self.static_entity_camera = None;
+        shift::rekey_lights(&mut self.light_blocks, dcx);
+        self.light_revision += 1;
+        shift::rekey_sections(&mut self.section_uploaded, dcx);
+        shift::rekey_section_set(&mut self.lod_retiring, dcx);
+        shift::rekey_timed(&mut self.lod_leaving, dcx);
+        shift::rekey_columns(&mut self.detail_columns, dcx);
+        self.detail_revision += 1;
+        // The columns the far tiles leave out are compared with near columns (`walk`,
+        // `set_lod_cutout`), so they are in the near frame as `lod_retiring` is.
+        shift::rekey_column_set(&mut self.lod_cutout, dcx);
+        self.upload_retries.shift_x(dcx);
+        self.occlusion.shift_columns(dcx);
+        // The camera moves by the same dx in the same frame: what compares it with the
+        // frame before is told.
+        let dx = f64::from(dx);
+        self.world_post.shift_x(dx);
+        self.frame_gen.shift_x(dx);
+        if let Some(external) = &mut self.external {
+            external.world_shifted_x(dx);
+        }
+        if let Some((_, Some(post))) = &mut self.pack_post {
+            post.shift_x(dx);
+        }
+        self.ray_shifted();
     }
     /// The level's chunks now hold `layout` where they held the renderer's (a cubic window
     /// moved in place, `World::relayout`): the resident sections whose absolute section Y
@@ -8709,6 +8787,8 @@ impl Renderer {
             planes: frustum(cull_proj),
         };
         let camera = frame.camera;
+        // world map wrap hook (earth/worldmap): far tiles are drawn and culled from the camera in the far frame.
+        let far_camera = camera + DVec3::new(self.far_frame_x as f64, 0.0, 0.0);
         let camera_section = camera_section(camera, self.layout.min_y());
         // The water mirror draws the same lists: they take in what its camera sees too
         // (above the screen's top, the far shore, the trees against the sky).
@@ -8918,7 +8998,7 @@ impl Renderer {
                         .gpu_culling
                         .as_ref()
                         .is_some_and(|g| g.occluding() && !g.uses_hiz()));
-            let input = far_cull::FarInputs::new(camera, &view, eye, jittered, occlude);
+            let input = far_cull::FarInputs::new(far_camera, &view, eye, jittered, occlude);
             far_gpu_frame = crate::spans::time("far culling", || {
                 far.prepare(
                     &self.device,
@@ -8930,18 +9010,22 @@ impl Renderer {
             });
         }
         self.far_gpu_frame = far_gpu_frame;
-        self.far_block = if far_block.is_empty() && !far_gpu_frame { "prepare" } else { far_block };
+        self.far_block = if far_block.is_empty() && !far_gpu_frame {
+            "prepare"
+        } else {
+            far_block
+        };
         self.far_phases = 0;
         if !frame.title
             && let Some(far) = &mut self.cube_far
         {
-            far.prepare(&mut encoder, camera, view.planes);
+            far.prepare(&mut encoder, far_camera, view.planes);
         }
         if !frame.title
             && let Some(tiles) = &mut self.surface_tiles
         {
             tiles.update();
-            tiles.prepare(&mut encoder, camera, view.planes);
+            tiles.prepare(&mut encoder, far_camera, view.planes);
         }
         let reachable = &self.occlusion;
         let cutout = &self.lod_cutout;
@@ -8989,14 +9073,14 @@ impl Renderer {
                 Some(far) if far_gpu_frame => {
                     visible_lods.extend(far.records.cpu_keys().filter_map(|(key, solid)| {
                         let tile = self.lod_cubes.get(&key)?;
-                        let mut v = tile.visible(lod::FarKey::Cube(key), camera, &view, now)?;
+                        let mut v = tile.visible(lod::FarKey::Cube(key), far_camera, &view, now)?;
                         v.gpu_solid = !solid;
                         Some(v)
                     }));
                 }
                 _ => {
                     visible_lods.extend(self.lod_cubes.iter().filter_map(|(&key, tile)| {
-                        tile.visible(lod::FarKey::Cube(key), camera, &view, now)
+                        tile.visible(lod::FarKey::Cube(key), far_camera, &view, now)
                     }));
                 }
             }
@@ -9113,7 +9197,8 @@ impl Renderer {
                     }
                     // The far tiles the GPU draws are not in the walk's list.
                     if far_gpu_frame && let Some(far) = &self.far_cull {
-                        far.records.animated_layers(&mut self.active_animated_layers);
+                        far.records
+                            .animated_layers(&mut self.active_animated_layers);
                     }
                     // Visibility is collected before terrain draw commands are recorded,
                     // so upload the current mask here and keep animation updates ahead
@@ -10688,7 +10773,11 @@ impl Renderer {
         // GPU culling's occlusion test splits the world pass and shares `cull`'s Hi-Z pyramid.
         let gpu_occluding = gpu_frame && self.gpu_culling.as_ref().is_some_and(|g| g.occluding());
         let far_occluding = far_gpu_frame && self.far_cull.as_ref().is_some_and(|f| f.occluding());
-        self.far_phases = if far_gpu_frame { 1 + usize::from(far_occluding) } else { 0 };
+        self.far_phases = if far_gpu_frame {
+            1 + usize::from(far_occluding)
+        } else {
+            0
+        };
         if (culling || gpu_occluding || far_occluding)
             && let Some(cull) = &mut self.cull
         {
@@ -11053,7 +11142,11 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(0.0),
                         // The visibility buffer's passes, and those after an occlusion test,
                         // draw on after it.
-                        store: if cull.is_some() || gpu_occluding || far_occluding || keep_depth || vis_frame
+                        store: if cull.is_some()
+                            || gpu_occluding
+                            || far_occluding
+                            || keep_depth
+                            || vis_frame
                         {
                             wgpu::StoreOp::Store
                         } else {
@@ -11652,7 +11745,11 @@ impl Renderer {
                                                 self.own_timing.as_mut(),
                                             );
                                             if let Some(far) = far_test {
-                                                far.test(&mut encoder, hiz, self.own_timing.as_mut());
+                                                far.test(
+                                                    &mut encoder,
+                                                    hiz,
+                                                    self.own_timing.as_mut(),
+                                                );
                                             }
                                         }
                                     }

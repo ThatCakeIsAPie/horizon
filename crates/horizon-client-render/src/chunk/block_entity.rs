@@ -601,3 +601,50 @@ pub struct CommandBlock {
     pub auto: bool,
     pub condition_met: bool,
 }
+
+impl BlockEntity {
+    /// The world map's wrap (`world_wrap`): moves the world positions this block entity
+    /// remembers by `dx` blocks along x, as if it had always been `dx` blocks over: an end
+    /// gateway's exit portal, a beehive's flower, the positions of the vibration a sculk sensor
+    /// is carrying and the cursors of a catalyst's spreader. Everything else a block entity
+    /// holds is relative or position-free. A mod block entity's own compound is not looked into.
+    pub fn shift_x(&mut self, dx: i32) {
+        fn shift_info(info: &mut Info, dx: i32) {
+            info.pos[0] += f64::from(dx);
+        }
+        match self {
+            Self::EndGateway(gateway) => {
+                if let Some(portal) = &mut gateway.exit_portal {
+                    portal[0] += dx;
+                }
+            }
+            Self::Beehive(hive) => {
+                if let Some(flower) = &mut hive.flower {
+                    flower[0] += dx;
+                }
+            }
+            Self::Sculk(sculk) => {
+                if let Some(info) = &mut sculk.vibration.current {
+                    shift_info(info, dx);
+                }
+                if let Some((info, _)) = &mut sculk.vibration.selector.current {
+                    shift_info(info, dx);
+                }
+                for cursor in &mut sculk.spreader.cursors {
+                    cursor.pos.x += dx;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Moves the `Pos` of a saved entity (a list of three doubles) by `dx` blocks along x: the
+/// entity's place after a world-map wrap. A tag without a well-formed `Pos` is left as it is.
+pub fn shift_entity_tag_x(tag: &mut Tag, dx: i32) {
+    if let Some(Tag::List(pos)) = tag.get_mut("Pos")
+        && let Some(Tag::Double(x)) = pos.first_mut()
+    {
+        *x = (f64::from_bits(*x) + f64::from(dx)).to_bits();
+    }
+}

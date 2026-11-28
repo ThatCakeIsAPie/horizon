@@ -13,7 +13,7 @@ const COOLDOWN: Duration = Duration::from_millis(10_000);
 /// keeps to put the mark back if it aborts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkMark {
-    dirty: bool,
+    pub(super) dirty: bool,
     queued: Option<u64>,
 }
 
@@ -49,6 +49,45 @@ impl ModifiedChunks {
             self.queued.insert(key, self.sequence);
         }
         changed
+    }
+    /// The world map's wrap (`world_wrap`): the chunks `moved` (keys before the move) go `dcx`
+    /// over, with their dirty flag, their place in the eager queue and their save cooldown.
+    pub fn shift_columns(&mut self, dcx: i32, moved: &FxHashSet<Key>) {
+        let to = |(x, z): Key| (x + dcx, z);
+        let dirty: Vec<Key> = self
+            .dirty
+            .iter()
+            .filter(|k| moved.contains(k))
+            .copied()
+            .collect();
+        for key in &dirty {
+            self.dirty.remove(key);
+        }
+        self.dirty.extend(dirty.into_iter().map(to));
+        let queued: Vec<(Key, u64)> = self
+            .queued
+            .iter()
+            .filter(|(k, _)| moved.contains(k))
+            .map(|(k, s)| (*k, *s))
+            .collect();
+        for (key, _) in &queued {
+            self.queued.remove(key);
+        }
+        for (key, sequence) in queued {
+            self.queued.insert(to(key), sequence);
+            self.order.insert(sequence, to(key));
+        }
+        let saves: Vec<(Key, Instant)> = self
+            .next_save
+            .iter()
+            .filter(|(k, _)| moved.contains(k))
+            .map(|(k, t)| (*k, *t))
+            .collect();
+        for (key, _) in &saves {
+            self.next_save.remove(key);
+        }
+        self.next_save
+            .extend(saves.into_iter().map(|(key, at)| (to(key), at)));
     }
     pub fn extend(&mut self, keys: impl IntoIterator<Item = Key>) {
         for key in keys {

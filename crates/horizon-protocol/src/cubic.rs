@@ -30,6 +30,8 @@ pub const WINDOW_CHANNEL: &str = "horizon:cubic_window";
 pub const VIEW_CHANNEL: &str = "horizon:cubic_view";
 /// Cubes of a column the client holds (clientbound).
 pub const CUBES_CHANNEL: &str = "horizon:cubes";
+/// The world-map wrap (clientbound, play; branch `earth/worldmap`): see [`Wrap`].
+pub const WRAP_CHANNEL: &str = "horizon:cubic_wrap";
 /// Most cubes one [`Cubes`] payload holds (a window is at most 99 cubes tall).
 pub const MAX_CUBES: usize = 128;
 /// Most block entities one cube holds.
@@ -196,9 +198,75 @@ impl Window {
     }
 }
 
+/// The world map wraps east-west (branch `earth/worldmap`, `docs/earth.md` "World map"): when a player crosses
+/// `x = +-period / 2` the server moves the player, and everything it holds around them, by `dx` blocks
+/// (`-+period`, a multiple of 16), and sends this. The client shifts everything it holds (columns, cubes,
+/// meshes, entities, its own player) by the same `dx` in one frame, without reloading, and answers with the
+/// vanilla `AcceptTeleportation` for `teleport_id`; until that answer the server ignores the player's
+/// movement, as after any teleport. The far view keeps its own continuous frame: the client counts laps
+/// (+1 for each eastward crossing, whose `dx` is negative) and adds `laps * period` to the far view's x.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wrap {
+    /// Blocks to add to every x the client holds.
+    pub dx: i32,
+    /// The teleport id the client confirms with `AcceptTeleportation`.
+    pub teleport_id: i32,
+}
+
+impl Wrap {
+    pub fn encode(self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.i32(self.dx);
+        w.i32(self.teleport_id);
+        w.data
+    }
+    /// The wrap a payload names; an error unless it is exactly 8 bytes with `dx` a non-zero multiple of 16.
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let wrap = Self {
+            dx: r.i32()?,
+            teleport_id: r.i32()?,
+        };
+        if r.remaining() != 0 || wrap.dx == 0 || wrap.dx % 16 != 0 {
+            return Err(Error::new("cubic wrap: bad payload"));
+        }
+        Ok(wrap)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrap_survives_the_wire_and_refuses_nonsense() {
+        let w = Wrap {
+            dx: -40_108_032,
+            teleport_id: 7,
+        };
+        assert_eq!(Wrap::decode(&w.encode()).unwrap(), w);
+        assert!(
+            Wrap::decode(
+                &Wrap {
+                    dx: 5,
+                    teleport_id: 1
+                }
+                .encode()
+            )
+            .is_err()
+        );
+        assert!(
+            Wrap::decode(
+                &Wrap {
+                    dx: 0,
+                    teleport_id: 1
+                }
+                .encode()
+            )
+            .is_err()
+        );
+        assert!(Wrap::decode(&[0u8; 4]).is_err());
+    }
 
     #[test]
     fn a_window_round_trips_and_bad_payloads_are_refused() {

@@ -226,6 +226,20 @@ enum Behaviour {
         colors: [u32; 2],
     },
 }
+impl Behaviour {
+    /// The world moved `dx` blocks along x (`ParticleEngine::shift_x`): the points a
+    /// behaviour aims at or started from move with it.
+    fn shift_x(&mut self, dx: f64) {
+        match self {
+            Self::Portal { start }
+            | Self::FlyTowards { start, .. }
+            | Self::FlyStraight { start, .. } => start[0] += dx,
+            Self::Vibration { dest, .. } => dest[0] += dx,
+            Self::Trail { target } => target[0] += dx,
+            _ => {}
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DripStage {
     Hang,
@@ -777,6 +791,15 @@ impl Particle {
                 Vec3::new(nx + f64::from(w), min.y + f64::from(h), nz + f64::from(w)),
             );
         }
+    }
+    /// The world moved `dx` blocks along x (`ParticleEngine::shift_x`): the particle goes
+    /// with it, its previous position (the render's interpolation) and box too, so it
+    /// neither jumps nor collides differently; velocity and age stay.
+    pub fn shift_x(&mut self, dx: f64) {
+        self.position[0] += dx;
+        self.previous[0] += dx;
+        self.bb = self.bb.move_by(Vec3::new(dx, 0.0, 0.0));
+        self.behaviour.shift_x(dx);
     }
     fn set_pos(&mut self, p: [f64; 3]) {
         self.position = p;
@@ -1590,6 +1613,56 @@ impl ParticleEngine {
         self.starters.clear();
         self.elder_guardians.clear();
         self.pending.clear();
+    }
+    /// The world moved `dx` blocks along x (the world map's wrap, `Renderer::shift_columns`):
+    /// every position the engine holds goes with it, so nothing jumps or leaves the camera's
+    /// 32-block spawn range: live particles of every group (position, previous position, box,
+    /// the points their behaviour aims at), queued and deferred spawns, firework starters,
+    /// tracking emitters, tracked explosions, GPU particle records, the scope eye, the camera
+    /// the spawn limiter uses and the sounds waiting to play.
+    pub fn shift_x(&mut self, dx: f64) {
+        for particle in self.live_mut() {
+            particle.shift_x(dx);
+        }
+        for pending in &mut self.pending {
+            match pending {
+                PendingParticle::Ordinary(particle) => particle.shift_x(dx),
+                PendingParticle::Starter(starter) => starter.at[0] += dx,
+                PendingParticle::ElderGuardian => {}
+            }
+        }
+        if let Some(spawns) = &mut self.spawned_in_tick {
+            for (options, at, _) in spawns {
+                options.shift_x(dx);
+                at[0] += dx;
+            }
+        }
+        for starter in &mut self.starters {
+            starter.at[0] += dx;
+        }
+        for emitter in &mut self.emitters {
+            emitter.options.shift_x(dx);
+            emitter.body.feet[0] += dx;
+        }
+        for explosion in &mut self.tracked_explosions {
+            explosion.center[0] += dx;
+        }
+        for store in &mut self.polytone_gpu {
+            store.shift_x(dx);
+        }
+        if let Some(eye) = &mut self.scope_eye {
+            eye[0] += dx;
+        }
+        self.camera[0] += dx;
+        for (_, at, ..) in &mut self.sounds {
+            at[0] += dx;
+        }
+    }
+    /// The live particles `len` counts, to change.
+    fn live_mut(&mut self) -> impl Iterator<Item = &mut Particle> {
+        self.particles
+            .iter_mut()
+            .chain(self.groups.iter_mut().flat_map(|g| g.particles.iter_mut()))
     }
     /// `VibrationSignalParticle`'s body: the signal leaves `from` aimed at the
     /// listener at `to` and lands there in `ticks`.

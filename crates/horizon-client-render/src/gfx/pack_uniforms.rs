@@ -774,6 +774,14 @@ fn smooth(value: f32, target: f32, half_life: f32, dt: f32) -> f32 {
 }
 
 impl FrameUniforms {
+    /// The world and the camera moved `dx` blocks along x (the world map's wrap): the previous
+    /// camera moves with them, so the step is no motion.
+    pub(super) fn shift_x(&mut self, dx: f64) {
+        if let Some((camera, ..)) = &mut self.previous {
+            camera.x += dx;
+        }
+    }
+
     /// Forgets the frames before (the previous camera, smoothed values, the clock and the
     /// centre depth), keeping the pack's atlas size and shadow settings.
     pub(super) fn reset_history(&mut self) {

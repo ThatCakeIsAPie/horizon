@@ -44,6 +44,12 @@ impl PathTypeCache {
         };
         kind
     }
+    /// Forgets every entry: the world map's wrap moved blocks under the positions it is keyed by.
+    pub(super) fn clear(&self) {
+        for cell in self.slots.iter() {
+            *cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Entry::default();
+        }
+    }
     fn invalidate(&self, pos: BlockPos) {
         let packed = pos.pack() as u64;
         let mut entry = self.slots[slot(packed)]

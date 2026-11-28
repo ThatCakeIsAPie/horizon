@@ -44,6 +44,16 @@ pub struct ParticleOptions {
     pub polytone_seed: Option<std::sync::Arc<super::polytone::Seed>>,
 }
 impl ParticleOptions {
+    /// The world moved `dx` blocks along x (`ParticleEngine::shift_x`): the points the
+    /// options fly to move with it.
+    pub fn shift_x(&mut self, dx: f64) {
+        if let Some((target, _)) = &mut self.trail {
+            target[0] += dx;
+        }
+        if let Some((_, dest, _)) = &mut self.vibration {
+            dest[0] += dx;
+        }
+    }
     pub fn simple(ty: ParticleType) -> Self {
         Self {
             ty,

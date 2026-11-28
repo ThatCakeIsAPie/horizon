@@ -229,6 +229,23 @@ impl ChunkTicks {
         saved.extend(queued.into_iter().map(|t| t.saved(game_time)));
         saved
     }
+    /// Every tick (queued, waiting to be unpacked, and the position set) `dx` blocks along x:
+    /// the heap's order does not look at positions, so it stays as it is.
+    fn shift_x(&mut self, dx: i32) {
+        for tick in &mut self.queue.values {
+            tick.pos = tick.pos.offset(dx, 0, 0);
+        }
+        if let Some(pending) = &mut self.pending {
+            for tick in pending {
+                tick.pos = tick.pos.offset(dx, 0, 0);
+            }
+        }
+        self.positions = self
+            .positions
+            .drain()
+            .map(|(kind, pos)| (kind, pos.offset(dx, 0, 0)))
+            .collect();
+    }
     pub fn unpack(&mut self, game_time: i64) {
         if let Some(pending) = self.pending.take() {
             let mut order = (pending.len() as i32).wrapping_neg() as i64;
@@ -722,6 +739,43 @@ impl LevelTicks {
         }
         self.chunks.insert(key, ticks);
         Ok(())
+    }
+    /// The world map's wrap: the chunks `moved` (keys before the move) go `dcx` chunks along
+    /// x, with every tick in them (and the ones already collected for this tick) as they
+    /// were: the same delays, priorities and order, only the positions are `dcx * 16` blocks
+    /// over. A chunk whose destination is held by one that does not move is not moved by the
+    /// caller (`World::shift_columns` leaves it out of `moved`).
+    pub fn shift_columns<S: std::hash::BuildHasher>(
+        &mut self,
+        dcx: i32,
+        moved: &std::collections::HashSet<(i32, i32), S>,
+    ) {
+        if dcx == 0 || moved.is_empty() {
+            return;
+        }
+        let dx = dcx.wrapping_mul(16);
+        let taken: Vec<(ChunkPos, ChunkTicks)> = moved
+            .iter()
+            .filter_map(|&(x, z)| {
+                let mut ticks = self.remove_chunk(ChunkPos::new(x, z))?;
+                ticks.shift_x(dx);
+                Some((ChunkPos::new(x.wrapping_add(dcx), z), ticks))
+            })
+            .collect();
+        for (pos, ticks) in taken {
+            if let Some(tick) = ticks.peek() {
+                self.deadlines.put(pos.pack(), tick.trigger_tick);
+            }
+            self.chunks.insert(pos.pack(), ticks);
+        }
+        let moves = |pos: BlockPos| moved.contains(&(pos.x >> 4, pos.z >> 4));
+        for tick in self.to_run.iter_mut().chain(self.already_run.iter_mut()) {
+            if moves(tick.pos) {
+                tick.pos = tick.pos.offset(dx, 0, 0);
+            }
+        }
+        // A cache of `to_run`'s keys, built again when it is next asked.
+        self.to_run_set.clear();
     }
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<ChunkTicks> {
         self.deadlines.remove(pos.pack());

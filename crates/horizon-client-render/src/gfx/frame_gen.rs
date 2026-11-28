@@ -226,6 +226,13 @@ impl FrameGen {
 
     /// This frame's unjittered clip space to the last frame's, from their `view_proj`s
     /// (relative to `camera`); `None` on the first frame.
+    /// The world and the camera moved `dx` blocks along x (the world map's wrap): the camera
+    /// the last frame was drawn from moves with them, so the step is no motion.
+    pub fn shift_x(&mut self, dx: f64) {
+        if let Some((_, camera)) = &mut self.previous {
+            camera.x += dx;
+        }
+    }
     pub fn camera_motion(&mut self, view_proj: Mat4, camera: DVec3) -> Option<Mat4> {
         let current = view_proj.as_dmat4();
         let previous = self.previous.replace((current, camera));

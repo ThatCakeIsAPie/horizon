@@ -67,6 +67,18 @@ impl Copies {
             })
             .collect();
     }
+    /// Every section's copy moved `dcx` chunks along x (`Renderer::shift_columns`): the block
+    /// entity and light positions a copy lists with it are absolute, so they move too. Tiles
+    /// stay (they are far terrain).
+    pub(super) fn shift_x(&mut self, dcx: i32) {
+        super::wrap_shift::rekey_sections(&mut self.sections, dcx);
+        let dx = super::wrap_shift::blocks(dcx);
+        for mesh in self.sections.values_mut() {
+            for (at, _) in mesh.block_entities.iter_mut().chain(mesh.lights.iter_mut()) {
+                at[0] += dx;
+            }
+        }
+    }
     pub(super) fn tile(&mut self, key: TileKey, mesh: &SectionMesh) {
         self.tiles.insert(key, copy(mesh));
     }

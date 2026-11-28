@@ -115,6 +115,49 @@ impl WaterTickets {
     }
 
     /// Test only the position's indexed column, without allocating or invoking a mod callback.
+    /// The world map's wrap (`world_wrap`): every ticket whose columns `moves` all picks (by
+    /// chunk x, z before the move) goes `dcx` chunks along x, its box and its chunk index
+    /// with it. A ticket only some of whose columns move stays where it is: a box cannot be
+    /// cut. Returns how many tickets stayed although some of their columns moved.
+    pub fn shift_columns(&mut self, dcx: i32, moves: impl Fn([i32; 2]) -> bool) -> usize {
+        let Some(shared) = &self.shared else {
+            return 0;
+        };
+        let mut index = shared.index.lock().unwrap();
+        let dx = dcx * 16;
+        let mut split = 0;
+        let mut any = false;
+        for ticket in index.tickets.values_mut() {
+            let (from, to) = (ticket.min[0] >> 4, (ticket.max[0] - 1) >> 4);
+            let (z0, z1) = (ticket.min[2] >> 4, (ticket.max[2] - 1) >> 4);
+            let columns = |x: i32| (z0..=z1).map(move |z| [x, z]);
+            let moving = (from..=to).flat_map(columns).filter(|c| moves(*c)).count();
+            let total = ((to - from + 1) as usize) * ((z1 - z0 + 1) as usize);
+            if moving == total {
+                ticket.min[0] += dx;
+                ticket.max[0] += dx;
+                any = true;
+            } else if moving > 0 {
+                split += 1;
+            }
+        }
+        if any {
+            let mut chunks: HashMap<[i32; 2], Vec<u64>> = HashMap::new();
+            let mut ids: Vec<_> = index.tickets.keys().copied().collect();
+            ids.sort_unstable();
+            for id in ids {
+                let ticket = &index.tickets[&id];
+                for x in (ticket.min[0] >> 4)..=((ticket.max[0] - 1) >> 4) {
+                    for z in (ticket.min[2] >> 4)..=((ticket.max[2] - 1) >> 4) {
+                        chunks.entry([x, z]).or_default().push(id);
+                    }
+                }
+            }
+            index.chunks = chunks;
+        }
+        split
+    }
+
     pub fn contains(&self, pos: [i32; 3]) -> bool {
         let Some(shared) = &self.shared else {
             return false;

@@ -4045,8 +4045,7 @@ impl CubeLod {
     }
 
     fn is_complete(&self) -> bool {
-        self.handed_out()
-            && self.shown()
+        self.handed_out() && self.shown()
     }
 
     fn track_completion(&mut self, now: Instant) {

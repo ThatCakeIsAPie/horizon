@@ -85,6 +85,11 @@ impl UploadRetries {
             self.refused.retain(|&(x, _, z), _| keep(x, z));
         }
     }
+    /// Every refused section moved `dcx` chunks along x (`Renderer::shift_columns`), with its
+    /// attempts and due time.
+    pub fn shift_x(&mut self, dcx: i32) {
+        super::wrap_shift::rekey_sections(&mut self.refused, dcx);
+    }
     pub fn clear(&mut self) {
         self.refused.clear();
     }

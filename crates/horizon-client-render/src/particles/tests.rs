@@ -1722,3 +1722,85 @@ fn lights_skips_empty_and_filters_by_particle_type_bitmask() {
     assert_eq!(lights[0], ([3.0, 5.0, 6.0], 0x00FF_7F00, 8.0, 0.5));
     assert_eq!(lights[1], ([7.0, 8.0, 9.0], 0x00FF_7F00, 8.0, 1.0));
 }
+
+#[test]
+fn shifting_the_world_moves_every_live_particle_and_what_it_holds_along_x() {
+    let mut engine = ParticleEngine::new(
+        &ResourceSource::indexed(Default::default()),
+        &HashMap::new(),
+        &HashSet::new(),
+    );
+    let mut smoke = engine
+        .make(
+            &ParticleOptions::simple(ParticleType::Smoke),
+            [10.5, 64.0, -3.0],
+            [0.1, 0.2, 0.3],
+            7,
+        )
+        .unwrap();
+    smoke.previous = [10.25, 63.75, -3.0];
+    smoke.age = 4;
+    let (velocity, before_box) = (smoke.velocity, smoke.bb.min_position());
+    engine.particles.push(smoke);
+    engine.particles.push(ParticleEngine::vibration_particle(
+        [1.0, 2.0, 3.0],
+        [5.0, 6.0, 7.0],
+        20,
+    ));
+    engine.pending.push(PendingParticle::Starter(Starter {
+        at: [100.0, 70.0, 100.0],
+        v: [0.0; 3],
+        explosions: Vec::new(),
+        life: 0,
+        lifetime: 10,
+        twinkle_delay: false,
+        sound: None,
+    }));
+    engine.starters.push(Starter {
+        at: [-40.0, 70.0, 8.0],
+        v: [0.0; 3],
+        explosions: Vec::new(),
+        life: 0,
+        lifetime: 10,
+        twinkle_delay: false,
+        sound: None,
+    });
+    engine.camera = [12.0, 64.0, -3.0];
+    engine.scope_eye = Some([1.0, 2.0, 3.0]);
+    engine
+        .sounds
+        .push(("test", [9.0, 1.0, 2.0], 1.0, 1.0, false));
+
+    let dx = -40_108_032.0;
+    engine.shift_x(dx);
+
+    let smoke = &engine.particles[0];
+    assert_eq!(smoke.position, [10.5 + dx, 64.0, -3.0]);
+    assert_eq!(smoke.previous, [10.25 + dx, 63.75, -3.0]);
+    assert_eq!(smoke.velocity, velocity, "its motion stays");
+    assert_eq!(smoke.age, 4);
+    let moved_box = smoke.bb.min_position();
+    assert_eq!(moved_box.x, before_box.x + dx);
+    assert_eq!((moved_box.y, moved_box.z), (before_box.y, before_box.z));
+    let Behaviour::Vibration { dest, .. } = engine.particles[1].behaviour else {
+        panic!("a vibration signal");
+    };
+    assert_eq!(dest, [5.0 + dx, 6.0, 7.0]);
+    assert_eq!(engine.particles[1].position, [1.0 + dx, 2.0, 3.0]);
+    let PendingParticle::Starter(queued) = &engine.pending[0] else {
+        panic!("a queued starter");
+    };
+    assert_eq!(queued.at, [100.0 + dx, 70.0, 100.0]);
+    assert_eq!(engine.starters[0].at, [-40.0 + dx, 70.0, 8.0]);
+    assert_eq!(engine.camera, [12.0 + dx, 64.0, -3.0]);
+    assert_eq!(engine.scope_eye, Some([1.0 + dx, 2.0, 3.0]));
+    assert_eq!(engine.sounds[0].1, [9.0 + dx, 1.0, 2.0]);
+    assert_eq!(engine.len(), 2, "none is added or dropped");
+}
+
+#[test]
+fn shifting_options_moves_the_points_a_trail_or_a_signal_flies_to() {
+    let mut trail = ParticleOptions::trail([4.0, 5.0, 6.0], 0xff00ff, 20);
+    trail.shift_x(1000.0);
+    assert_eq!(trail.trail.map(|t| t.0), Some([1004.0, 5.0, 6.0]));
+}

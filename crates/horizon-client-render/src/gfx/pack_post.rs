@@ -2419,6 +2419,10 @@ impl Refused {
 }
 
 impl PackPost {
+    /// The world and the camera moved `dx` blocks along x (`Renderer::shift_columns`).
+    pub(super) fn shift_x(&mut self, dx: f64) {
+        self.uniforms.shift_x(dx);
+    }
     /// The shared atlas's normal and specular paged maps (`paged_maps.rs`), which the programs
     /// drawing its geometry read as `normals` and `specular`; set before the first frame (a pass's
     /// bind groups are kept once made). A missing one reads as the dummy (flat, no specular).

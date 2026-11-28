@@ -793,6 +793,19 @@ impl Occlusion {
             }
         }
     }
+    /// The same connectivity with every column `dcx` chunks along x (the world map's wrap).
+    /// The search starts over, as for any change (`relayout`).
+    pub fn shift_columns(&mut self, dcx: i32) {
+        let (min_y, sections) = (self.columns.min_y, self.columns.sections);
+        let old = std::mem::replace(self, Self::new(min_y, sections));
+        for (&(x, z), column) in &old.columns.map {
+            for (y, &vis) in column.iter().enumerate() {
+                if vis != ALL_VISIBLE {
+                    self.set((x + dcx, y as i32, z), vis);
+                }
+            }
+        }
+    }
     pub fn set(&mut self, key: SectionKey, vis: u64) {
         if self.columns.set(key, vis) {
             self.changed(key, vis);
@@ -1109,6 +1122,38 @@ mod tests {
         o.set((1, 1, 0), ALL_VISIBLE);
         o.settle(at((0, 1, 0)), 3);
         assert!(o.contains((2, 1, 0)));
+    }
+
+    /// A wrap moves every column along x: with the same walls at the moved keys and a camera
+    /// moved with them, the same sections are seen (a pattern of walls in a window, against the
+    /// graph never moved).
+    #[test]
+    fn shift_columns_keeps_the_connectivity_at_the_moved_keys() {
+        const WRAP: i32 = -2_506_752;
+        let window =
+            || (8..14).flat_map(|x| (0..4).flat_map(move |y| (-3..4).map(move |z| (x, y, z))));
+        let walls =
+            |(x, y, z): SectionKey| (x + 2 * y + z).rem_euclid(3) == 0 && (x, y, z) != (10, 1, 0);
+        let mut still = Occlusion::new(0, 4);
+        let mut moved = Occlusion::new(0, 4);
+        for key in window().filter(|&k| walls(k)) {
+            still.set(key, 0);
+            moved.set(key, 0);
+        }
+        let before = moved.generation();
+        moved.shift_columns(WRAP);
+        assert_ne!(moved.generation(), before, "the graph is searched again");
+        still.settle(at((10, 1, 0)), 3);
+        moved.settle(at((10 + WRAP, 1, 0)), 3);
+        let seen: Vec<bool> = window().map(|k| still.contains(k)).collect();
+        assert!(
+            seen.contains(&true) && seen.contains(&false),
+            "the walls matter"
+        );
+        let seen_moved: Vec<bool> = window()
+            .map(|(x, y, z)| moved.contains((x + WRAP, y, z)))
+            .collect();
+        assert_eq!(seen, seen_moved);
     }
 
     /// `visible_for_camera` answers only for the box of the graph it holds, and

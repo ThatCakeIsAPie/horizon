@@ -555,6 +555,20 @@ impl ChunkMap {
             self.min_valid_revision = self.revision;
         }
     }
+    /// The world map's wrap (`world_wrap`): the resident columns `keys` move `dcx` chunks along x
+    /// (`Chunk::shift_x`: `x` and every world position the chunk holds), each keeping its chunk
+    /// data, sections and all. All of them leave before any comes back, so sources and
+    /// destinations may overlap; a destination held by a column that is not moving is the
+    /// caller's to rule out. For the map's consumers each is a removal at the old key and an
+    /// addition at the new one (membership revision and deltas, `touched_since`, `near`,
+    /// `fresh`), and the attachment observer retires the old holder and binds the new one.
+    pub fn shift_keys(&mut self, dcx: i32, keys: &[Key]) {
+        let taken: Vec<Arc<Chunk>> = keys.iter().filter_map(|key| self.remove(key)).collect();
+        for mut chunk in taken {
+            Arc::make_mut(&mut chunk).shift_x(dcx);
+            self.insert((chunk.x, chunk.z), chunk);
+        }
+    }
     /// Whether the column at `key` and its eight neighbours are all resident.
     #[inline]
     pub fn surrounded(&self, key: Key) -> bool {

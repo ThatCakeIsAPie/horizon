@@ -389,6 +389,14 @@ impl Post {
         }
     }
 
+    /// The world and the camera moved `dx` blocks along x (the world map's wrap): the
+    /// camera TAA reprojects from moves with them, so the history stays valid.
+    pub(super) fn shift_x(&mut self, dx: f64) {
+        if let Some((_, camera)) = &mut self.taa_previous {
+            camera.x += dx;
+        }
+    }
+
     /// TAA's next frame starts without history: what it kept was drawn by another pipeline.
     pub(super) fn forget_history(&mut self) {
         self.taa_previous = None;

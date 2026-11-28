@@ -64,6 +64,10 @@ pub trait ExternalPipeline: Send + std::any::Any {
     }
     /// Every section is gone (a new world, a new dimension).
     fn world_cleared(&mut self) {}
+    /// The world and the camera moved `dx` blocks along x at once (the world map's wrap,
+    /// `Renderer::shift_columns`): the camera of the frame before moves with them, so
+    /// nothing reads the step as motion.
+    fn world_shifted_x(&mut self, _dx: f64) {}
     /// Forget what was kept from earlier frames: the next is drawn as a fresh pipeline's first.
     fn reset_history(&mut self) {}
     /// The window's drawable size changed.
