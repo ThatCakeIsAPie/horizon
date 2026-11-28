@@ -422,6 +422,9 @@ pub struct SectionLists<'a> {
     multi_draw: bool,
     /// The pages' quad looks, bound beside them while the pack's pipelines take them.
     looks: Option<&'a looks::LookGroups>,
+    /// Occlusion culling's phase 2 list compacted after its test (`draw_compact`): the draws
+    /// that would read its source read it instead.
+    compact: Option<draw_compact::Compacted<'a>>,
 }
 
 impl<'a> SectionLists<'a> {
@@ -483,7 +486,14 @@ impl<'a> SectionLists<'a> {
                 pass.set_bind_group(1, group, &[]);
             }
             pass.set_index_buffer(indices, wgpu::IndexFormat::Uint32);
-            if self.multi_draw {
+            let compacted = self
+                .compact
+                .filter(|c| self.multi_draw && c.source == indirect);
+            let segments =
+                compacted.and_then(|c| Some((c, c.covering(i as u32 - base, run as u32)?)));
+            if let Some((compacted, segments)) = segments {
+                compacted.draw(pass, segments);
+            } else if self.multi_draw {
                 let offset = (i - base as usize) as u64 * 20;
                 pass.multi_draw_indexed_indirect(indirect, offset, run as u32);
             } else {
@@ -550,6 +560,7 @@ pub mod cube_gen;
 pub mod cube_mesh;
 pub mod earth_class;
 mod cull;
+mod draw_compact;
 mod dx12_compiler;
 pub mod earth_window;
 mod end_sky;
@@ -1699,6 +1710,8 @@ pub struct Renderer {
     /// same-session A/B knob.
     vis_terrain: Option<vis_terrain::VisTerrain>,
     vis_toggle: vis_terrain::Toggle,
+    /// Whether phase 2's list is compacted when the toggle file does not say (`draw_compact`).
+    compact_default: bool,
     /// The terrain visibility buffer's default (`vis_terrain::env_default`).
     vis_default: bool,
     /// Part C's compute raster's default (`far_raster::env_default`).
@@ -4811,6 +4824,15 @@ impl Renderer {
             .and_then(|depth_test| {
                 let mut cull = cull::Cull::pick(&adapter, &device, frame_format, depth_test)?;
                 cull.always = cull_env.as_deref() == Ok("all");
+                if multi_draw
+                    && draw_compact::supported(
+                        &adapter_info,
+                        device.features(),
+                        adapter.get_downlevel_capabilities().flags,
+                    )
+                {
+                    cull.enable_compaction(&device);
+                }
                 if !cull.always && tiled_solid_gpu(&adapter_info) {
                     cull.min_sections = cull::TILED_MIN_SECTIONS;
                 }
@@ -4936,6 +4958,7 @@ impl Renderer {
             visbuf,
             vis_terrain,
             vis_toggle: vis_terrain::Toggle::from_env(),
+            compact_default: draw_compact::env_on(),
             vis_default: vis_terrain::env_default(),
             raster_default: far_raster::env_default(),
             far_raster,
@@ -6210,6 +6233,7 @@ impl Renderer {
             flat: self.flat.as_ref(),
             multi_draw: self.multi_draw,
             looks: self.look_groups.as_ref(),
+            compact: self.cull.as_ref().and_then(|c| c.phase2_compacted()),
         }
     }
     fn draw_sections_from(
@@ -6231,6 +6255,7 @@ impl Renderer {
             flat: self.flat.as_ref(),
             multi_draw: self.multi_draw,
             looks: self.look_groups.as_ref(),
+            compact: self.cull.as_ref().and_then(|c| c.phase2_compacted()),
         };
         lists.draw(pass, indirect, base, first, count, pulled);
     }
@@ -10588,6 +10613,16 @@ impl Renderer {
                 &self.instances,
                 &self.globals,
             );
+            // Phase 2's list compacted after the test, unless the toggle file or
+            // HORIZON_PHASE2_COMPACT=0 says not (`draw_compact`).
+            cull.compact_phase2(
+                &self.device,
+                &mut self.uploads,
+                &mut encoder,
+                &self.draw_pages[phase1_draws as usize..solid_draws as usize],
+                (phase2_cutout - phase1_draws) as usize,
+                self.vis_toggle.compact().unwrap_or(self.compact_default),
+            );
         }
         let flat_frame = match &mut self.flat {
             Some(flat)
@@ -10922,6 +10957,7 @@ impl Renderer {
                     flat: self.flat.as_ref(),
                     multi_draw: self.multi_draw,
                     looks: self.look_groups.as_ref(),
+                    compact: None,
                 },
                 flat_frame,
                 instances: &self.instances,

@@ -206,13 +206,15 @@ pub fn env_default() -> bool {
 
 /// The dev knob for same-session A/B checks: `HORIZON_VISBUFFER_TOGGLE=<file>`, read again
 /// about once a second ([`TOGGLE_INTERVAL`]). Its words: `0`/`1` (or `vis=0`/`vis=1`) the old
-/// path or this one, `raster=0`/`raster=1` part C's compute raster. No file, or a word
-/// missing, leaves that choice to its default.
+/// path or this one, `raster=0`/`raster=1` part C's compute raster, `compact=0`/`compact=1`
+/// occlusion culling's compacted phase 2 list (`draw_compact`). No file, or a word missing,
+/// leaves that choice to its default.
 pub struct Toggle {
     path: Option<PathBuf>,
     next: Option<Instant>,
     vis: Option<bool>,
     raster: Option<bool>,
+    compact: Option<bool>,
 }
 
 impl Toggle {
@@ -224,6 +226,7 @@ impl Toggle {
             next: None,
             vis: None,
             raster: None,
+            compact: None,
         }
     }
 
@@ -236,14 +239,17 @@ impl Toggle {
             return;
         }
         self.next = Some(now + TOGGLE_INTERVAL);
-        let (vis, raster) = std::fs::read_to_string(path)
-            .map(|text| parse_toggle(&text))
-            .unwrap_or((None, None));
-        if vis != self.vis || raster != self.raster {
-            log::info!("Horizon: {TOGGLE_ENV}: vis {vis:?}, raster {raster:?}");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let (vis, raster) = parse_toggle(&text);
+        let compact = parse_word(&text, "compact");
+        if vis != self.vis || raster != self.raster || compact != self.compact {
+            log::info!(
+                "Horizon: {TOGGLE_ENV}: vis {vis:?}, raster {raster:?}, compact {compact:?}"
+            );
         }
         self.vis = vis;
         self.raster = raster;
+        self.compact = compact;
     }
 
     /// The file's choice of the visibility buffer, if it makes one.
@@ -255,6 +261,22 @@ impl Toggle {
     pub fn raster(&self) -> Option<bool> {
         self.raster
     }
+
+    /// The file's choice of the compacted phase 2 list (`draw_compact`), if it makes one.
+    pub fn compact(&self) -> Option<bool> {
+        self.compact
+    }
+}
+
+/// A toggle file's `name=0`/`name=1` choice, the last one written.
+pub fn parse_word(text: &str, name: &str) -> Option<bool> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter_map(|word| match word.split_once('=')? {
+            (n, "0" | "off" | "false") if n == name => Some(false),
+            (n, "1" | "on" | "true") if n == name => Some(true),
+            _ => None,
+        })
+        .last()
 }
 
 /// A toggle file's (vis, raster) choices.

@@ -717,6 +717,10 @@ pub struct Cull {
     pub always: bool,
     /// Frames with fewer sections in view than this do not cull.
     pub min_sections: usize,
+    /// Phase 2's list compacted after the test (`draw_compact`), where count draws exist.
+    compact: Option<super::draw_compact::DrawCompact>,
+    /// Whether this frame's phase 2 draws the compacted list.
+    compact_frame: bool,
 }
 
 fn buffer(
@@ -1171,6 +1175,8 @@ impl Cull {
             hidden: ([0; 2], 1.0),
             always: false,
             min_sections: 0,
+            compact: None,
+            compact_frame: false,
         };
         let memory = pollster::block_on(memory.pop());
         let validation = pollster::block_on(validation.pop());
@@ -1357,6 +1363,58 @@ impl Cull {
         }
     }
 
+    /// Builds the compaction of phase 2's list (`draw_compact`), on devices it
+    /// `supported`.
+    pub fn enable_compaction(&mut self, device: &wgpu::Device) {
+        self.compact = Some(super::draw_compact::DrawCompact::new(device));
+    }
+
+    /// After `upload`: whether this frame compacts phase 2's list (`on`, and built), and its
+    /// segments, the runs of one page in phase 2's `pages` cut at `cut` (the split between
+    /// opaque and cutout draws), as the phase 2 draws make their calls.
+    pub fn compact_phase2(
+        &mut self,
+        device: &wgpu::Device,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
+        pages: &[(u32, Option<u32>)],
+        cut: usize,
+        on: bool,
+    ) {
+        self.compact_frame = false;
+        let segments = super::draw_compact::segments(pages, cut);
+        if super::draw_compact::log_due() {
+            log::info!(
+                "Horizon: phase 2: {} draws in {} segments (compacted: {}), last test hid {} of {} boxes",
+                pages.len(),
+                segments.len(),
+                on && self.compact.is_some(),
+                self.hidden.0[0],
+                self.hidden.0[1],
+            );
+        }
+        let Some(compact) = self.compact.as_mut().filter(|_| on && !pages.is_empty()) else {
+            return;
+        };
+        compact.prepare(
+            device,
+            uploads,
+            encoder,
+            &self.phase2,
+            pages.len(),
+            segments,
+        );
+        self.compact_frame = true;
+    }
+
+    /// This frame's compacted phase 2 list, when `compact_phase2` made one.
+    pub fn phase2_compacted(&self) -> Option<super::draw_compact::Compacted<'_>> {
+        self.compact
+            .as_ref()
+            .filter(|_| self.compact_frame)
+            .map(|c| c.lists(&self.phase2))
+    }
+
     /// In the world pass after phase 1 (`Early`): draw the tested boxes
     /// against its depth. Leaves the pass's pipeline and group 0 changed.
     pub fn test(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -1405,14 +1463,38 @@ impl Cull {
     }
 
     /// Between the phases (`Compute` and `InShader`): test the boxes against
-    /// phase 1's depth, bound by `bind_depth`.
+    /// phase 1's depth, bound by `bind_depth`. Then, on every path, compact phase 2's
+    /// list where `compact_phase2` staged it.
     pub fn test_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
+        let mut timing = timing;
+        let compute_test = self.boxes_pass(encoder, timing.as_mut().map(|t| &mut **t));
+        if let Some(compact) = self
+            .compact
+            .as_ref()
+            .filter(|_| self.compact_frame && !compute_test)
+        {
+            let mut run = |pass: &mut wgpu::ComputePass<'_>| compact.dispatch(pass);
+            super::pack_timing::compute_parts(
+                encoder,
+                timing,
+                "Phase 2 compaction",
+                &mut [("compact", &mut run)],
+            );
+        }
+    }
+
+    /// `test_pass`'s test; whether it ran in compute, with the compaction in its pass.
+    fn boxes_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        timing: Option<&mut super::pack_timing::PassTiming>,
+    ) -> bool {
         if self.test_data.is_empty() {
-            return;
+            return false;
         }
         if let (Some(Group { group, .. }), Some(compute_pipeline), Some(hiz)) =
             (&self.group, &self.compute_pipeline, &self.hiz)
@@ -1428,18 +1510,33 @@ impl Cull {
                 pass.set_bind_group(1, hiz.read_group(), &[]);
                 pass.dispatch_workgroups(x, y, 1);
             };
-            super::pack_timing::compute_parts(
-                encoder,
-                timing,
-                "Occlusion test",
-                &mut [("hiz pyramid", &mut build), ("occlusion boxes", &mut boxes)],
-            );
-            return;
+            match self.compact.as_ref().filter(|_| self.compact_frame) {
+                Some(compact) => {
+                    let mut run = |pass: &mut wgpu::ComputePass<'_>| compact.dispatch(pass);
+                    super::pack_timing::compute_parts(
+                        encoder,
+                        timing,
+                        "Occlusion test",
+                        &mut [
+                            ("hiz pyramid", &mut build),
+                            ("occlusion boxes", &mut boxes),
+                            ("phase 2 compaction", &mut run),
+                        ],
+                    );
+                }
+                None => super::pack_timing::compute_parts(
+                    encoder,
+                    timing,
+                    "Occlusion test",
+                    &mut [("hiz pyramid", &mut build), ("occlusion boxes", &mut boxes)],
+                ),
+            }
+            return true;
         }
         let (Some(pipeline), Some(Group { group, .. }), Some(DepthGroup { view, group: depth })) =
             (&self.pipeline, &self.group, &self.depth_group)
         else {
-            return;
+            return false;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Section culling"),
@@ -1456,6 +1553,7 @@ impl Cull {
         pass.set_bind_group(0, group, &[]);
         pass.set_bind_group(1, depth, &[]);
         pass.draw(0..36, 0..self.test_data.len() as u32);
+        false
     }
 
     /// After the world passes: copy the results for reading back, when a
