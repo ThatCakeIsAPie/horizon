@@ -33,8 +33,9 @@ fn chunk(@builtin(global_invocation_id) id: vec3<u32>) {
 ";
 
 /// Largest count of a chunk: `HORIZON_DRAW_CHUNK=<n>`, e.g. 4096 (a few dozen draws a frame
-/// at 90k records). Opt-in until the bench measures it: 0 (the default) draws each region
-/// in one call, as before.
+/// at 90k records). Off by default (0: each region in one call, as before): on the GTX 1070
+/// Ti it measured no change (far_cull's phase 2 draws 1.33 ms either way), so the cost is
+/// not the largest count alone.
 pub fn chunk_env() -> u32 {
     static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CHUNK.get_or_init(|| {
@@ -71,6 +72,7 @@ pub fn cut(
 }
 
 /// What the GPU writes for `words` with `counts`, on the CPU.
+#[cfg(test)]
 pub fn reference(words: &[ChunkWords], counts: &[u32]) -> Vec<u32> {
     words
         .iter()
@@ -266,6 +268,7 @@ impl DrawChunks {
     }
 
     /// The chunk indices of region `region`.
+    #[cfg(test)]
     pub fn chunk_range(&self, region: usize) -> Range<u32> {
         match self.regions.get(region).map(|r| (r.first(), r.last())) {
             Some((Some(a), Some(b))) => a.0..b.0 + 1,
