@@ -146,6 +146,17 @@ impl Game<'_> {
         }
     }
 
+    /// A world map's seam crossing (`horizon:cubic_wrap`) moved the player `dx` blocks: the
+    /// running flight's path moves with them, or its next frame puts the player back past the
+    /// seam.
+    pub(in crate::game) fn shift_flight(&mut self, dx: i32) {
+        if let Some(flight) = self.flight.as_mut() {
+            let fdx = f64::from(dx);
+            flight.from.x += fdx;
+            flight.to.x += fdx;
+        }
+    }
+
     pub(super) fn resume_flight_clock(&mut self) {
         if let Some(flight) = &mut self.flight {
             let now = Instant::now();

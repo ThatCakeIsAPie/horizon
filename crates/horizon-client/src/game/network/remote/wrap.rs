@@ -83,6 +83,7 @@ impl Game<'_> {
             player.shift_x(dx);
         }
         self.previous_position.x += fdx;
+        self.shift_flight(dx);
         if let Some(spawn) = self.spawn.as_mut() {
             spawn.x += fdx;
         }
