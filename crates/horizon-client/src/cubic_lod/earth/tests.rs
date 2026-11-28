@@ -162,9 +162,11 @@ fn a_node_is_what_the_generator_gives_voxel_by_voxel_and_its_cover_is_ground_ove
                     let s = g.field().surface_y(wx, wz, g.zoom_for_step(step)).unwrap();
                     let look = (top + COVER_LOOKS[0]).div_euclid(step) * step;
                     let bit = (vz * 16 + vx) as usize;
+                    // The far view's drawn top: land rounds down within half a voxel (`far_surface`).
+                    let drawn = EarthGenerator::far_surface(s, step, SurfaceKind::Grass);
                     assert_eq!(
                         cover[bit >> 6] >> (bit & 63) & 1 == 1,
-                        s >= look,
+                        drawn >= look,
                         "level {level} node {key:?} column {vx},{vz} (surface {s}, top {top})"
                     );
                 }
@@ -905,7 +907,7 @@ fn a_coarse_node_takes_its_biomes_from_its_columns_never_the_blocking_closure_an
 
     // A deep sea west of the meridian, a plateau east of it.
     let coast = |_: f64, lon: f64| if lon < LON0 { -3000.0 } else { 800.0 };
-    let mut settings = EarthSettings::at(LAT0, LON0);
+    let mut settings = EarthSettings::local_at(LAT0, LON0);
     settings.metres_per_block = 1024.0;
     settings.land_cover = true;
     let dir = TempDir::new();
