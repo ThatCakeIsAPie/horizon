@@ -459,6 +459,40 @@ pub struct Ai {
     pub steps: super::living::Steps,
 }
 impl Ai {
+    /// The world map's wrap, for the body: what the AI keeps by place and goes with its mob,
+    /// `dx` blocks along x: the navigation (path, target), the path waiting for its goal to
+    /// start, the move and look targets and the navigation a riding mob uses. Not reached: the
+    /// private targets inside a running goal (a stroll's destination, a flee point): they are
+    /// chosen again when the goal next starts, and a goal whose navigation has stopped ends by
+    /// itself.
+    pub fn shift_x(&mut self, dx: i32) {
+        let fdx = f64::from(dx);
+        self.nav.shift_x(dx);
+        if let Some(redirect) = &mut self.navigation_redirect {
+            redirect.own.shift_x(dx);
+            redirect.body.position.x += fdx;
+        }
+        if let Some(path) = &mut self.pending_path {
+            path.shift_x(dx);
+        }
+        self.mov.wanted[0] += fdx;
+        self.look.wanted[0] += fdx;
+    }
+    /// The world map's wrap, for a block the mob is tied to: the home moves, `dx` blocks along
+    /// x, when `places` says its column does.
+    pub fn shift_places_x(&mut self, dx: i32, places: &dyn Fn([i32; 3]) -> bool) {
+        if let Some((home, _)) = &mut self.home
+            && places(*home)
+        {
+            home[0] = home[0].wrapping_add(dx);
+        }
+        if places(self.last_home_position) {
+            self.last_home_position[0] = self.last_home_position[0].wrapping_add(dx);
+        }
+    }
+}
+
+impl Ai {
     /// `Mob.getHomePosition`, including the position retained by clearHome.
     pub fn home_position(&self) -> [i32; 3] {
         self.home.map_or(self.last_home_position, |(pos, _)| pos)

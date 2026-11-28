@@ -120,7 +120,11 @@ pub fn land_plan(generator: &EarthGenerator, target: &Target) -> Vec<Fetch> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let near = (target.near_chunks.max(0) + MARGIN_CHUNKS).saturating_mul(16);
-    let radius = if target.far_chunks > 0 { near.max(MIN_RADIUS) } else { near };
+    let radius = if target.far_chunks > 0 {
+        near.max(MIN_RADIUS)
+    } else {
+        near
+    };
     for &(cx, cz) in &target.centres {
         let (x, z) = (
             cx.saturating_mul(16).saturating_add(8),
@@ -277,7 +281,10 @@ fn run(shared: &Shared, generator: &Weak<CustomCubicGenerator>, gap: Duration) {
                         Ok(()) => climate_failing = false,
                         Err(e) => {
                             if !std::mem::replace(&mut climate_failing, true) {
-                                log::warn!("Horizon: Earth climate {:?} did not download: {e}", fetch.var);
+                                log::warn!(
+                                    "Horizon: Earth climate {:?} did not download: {e}",
+                                    fetch.var
+                                );
                             }
                         }
                     }

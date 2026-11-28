@@ -62,6 +62,14 @@ fn renders(id: u8) -> bool {
 }
 
 impl RemoteTextDisplay {
+    /// The world map's wrap: the display `dx` blocks along x, with its last position and the
+    /// target it moves to.
+    pub(super) fn shift_x(&mut self, dx: i32) {
+        let dx = f64::from(dx);
+        self.position.x += dx;
+        self.previous.x += dx;
+        self.target.x += dx;
+    }
     pub fn new(shows: Shows, position: [f64; 3], yaw: f32) -> Self {
         Self {
             data: Default::default(),

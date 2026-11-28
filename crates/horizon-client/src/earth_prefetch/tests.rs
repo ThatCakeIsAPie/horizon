@@ -28,7 +28,7 @@ fn rig() -> Rig {
     let dir = TempDir::new();
     let fetcher = Arc::new(MemoryFetcher::new(terrain));
     let store = Arc::new(TileStore::new(dir.path(), fetcher.clone(), 256));
-    let mut settings = EarthSettings::at(LAT, LON);
+    let mut settings = EarthSettings::local_at(LAT, LON);
     settings.metres_per_block = METRES_PER_BLOCK;
     let generator = Arc::new(
         CustomCubicGenerator::earth(&settings, store.clone(), default_registry()).unwrap(),
@@ -301,13 +301,16 @@ fn a_far_node_that_waited_for_its_class_is_built_once_the_prefetcher_has_the_dat
     let land_dir = TempDir::new();
     let fetcher = Arc::new(MemoryFetcher::new(terrain));
     let store = Arc::new(TileStore::new(dir.path(), fetcher, 256));
-    let mut settings = EarthSettings::at(LAT, LON);
+    let mut settings = EarthSettings::local_at(LAT, LON);
     settings.metres_per_block = METRES_PER_BLOCK;
     settings.land_cover = true;
     let file = WorldCoverFile::containing(LAT, LON).unwrap();
     let land = Arc::new(MemoryLandCover::new().with_classes(file, 192, 96, 2, |_, _| 30));
     let source = settings
-        .land_cover_source(Arc::new(LandCoverStore::new(land_dir.path(), 16)), land.clone())
+        .land_cover_source(
+            Arc::new(LandCoverStore::new(land_dir.path(), 16)),
+            land.clone(),
+        )
         .unwrap();
     let generator = Arc::new(
         CustomCubicGenerator::earth_with_land_cover(

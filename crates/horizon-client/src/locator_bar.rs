@@ -199,6 +199,17 @@ pub struct ClientWaypoints {
     waypoints: Vec<TrackedWaypoint>,
 }
 impl ClientWaypoints {
+    /// Moves the waypoints that point at a block or a chunk `dx` blocks along x (a multiple of 16; a
+    /// world-map wrap, `horizon:cubic_wrap`).
+    pub fn shift_x(&mut self, dx: i32) {
+        for waypoint in &mut self.waypoints {
+            match &mut waypoint.target {
+                WaypointTarget::Block(pos) => pos[0] += dx,
+                WaypointTarget::Chunk(pos) => pos[0] += dx >> 4,
+                WaypointTarget::Empty | WaypointTarget::Azimuth(_) => {}
+            }
+        }
+    }
     /// `ClientboundTrackedWaypointPacket.apply`.
     pub fn apply(&mut self, packet: &TrackedWaypoint) {
         let at = self.waypoints.iter().position(|w| w.id == packet.id);

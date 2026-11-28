@@ -19,13 +19,13 @@ mod anger_tests;
 #[cfg(test)]
 #[path = "persist/completion_tests.rs"]
 mod completion_tests;
-#[path = "persist/passenger_graph.rs"]
-mod passenger_graph;
 #[path = "persist/hurt_by_refs.rs"]
 mod hurt_by_refs;
 #[cfg(test)]
 #[path = "persist/lookup_order_tests.rs"]
 mod lookup_order_tests;
+#[path = "persist/passenger_graph.rs"]
+mod passenger_graph;
 
 use super::{FallingBlock, Game};
 use horizon_client::{
@@ -244,7 +244,137 @@ pub struct EntityMemory {
     pub(super) removals: Vec<super::commands::Target>,
 }
 
+/// The world map's wrap: the `Pos` of a saved entity compound (and of the passengers saved in
+/// it), `dx` blocks along x.
+pub(super) fn shift_saved_pos(tag: &mut Tag, dx: i32) {
+    if let Some(Tag::List(pos)) = tag.get_mut("Pos")
+        && let Some(Tag::Double(x)) = pos.first_mut()
+    {
+        *x = (f64::from_bits(*x) + f64::from(dx)).to_bits();
+    }
+    if let Some(Tag::List(passengers)) = tag.get_mut("Passengers") {
+        for passenger in passengers {
+            shift_saved_pos(passenger, dx);
+        }
+    }
+}
+
 impl EntityMemory {
+    /// The world map's wrap: what is remembered of entities that are not in the level's lists,
+    /// `dx` blocks along x.
+    ///
+    /// Moved: the objects kept off the level (`off_level`: refused passengers) and the removed
+    /// vehicles kept by passenger edges, when their vehicle moves (`moving` holds the ids moved
+    /// with a vehicle's) or, with none, their column is picked (`pick`); the compounds the
+    /// entities were loaded with (`raw`) and the passengers saved without an object
+    /// (`passenger_slots`), by the same ids; the compounds of types not simulated (`unknown`,
+    /// by their chunk); the compounds of orbs, arrows and the like found again by position
+    /// (`anon`, re-keyed).
+    pub(super) fn shift_columns_x(
+        &mut self,
+        dx: i32,
+        moving: &horizon_core::fast_hash::FxHashSet<u32>,
+        pick: &dyn Fn((i32, i32)) -> bool,
+    ) {
+        let fdx = f64::from(dx);
+        let column = |p: Vec3| ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4);
+        let places = |b: [i32; 3]| pick((b[0] >> 4, b[2] >> 4));
+        let mut ids: Vec<u32> = Vec::new();
+        for (id, off) in &mut self.off_level {
+            let (own, vehicle) = match &*off {
+                OffLevel::Mob(m) => (column(m.position), m.extra.mount),
+                OffLevel::Boat(b) => (column(b.position), None),
+                OffLevel::Cart(c) => (column(c.position), None),
+            };
+            let moves = vehicle.map_or_else(|| pick(own), |v| moving.contains(&v) || pick(own));
+            match off {
+                OffLevel::Mob(m) if moves => m.shift_x(dx, &places),
+                OffLevel::Mob(m) => m.shift_places_x(dx, &places),
+                OffLevel::Boat(b) if moves => {
+                    b.position.x += fdx;
+                    b.previous.x += fdx;
+                }
+                OffLevel::Cart(c) if moves => {
+                    c.position.x += fdx;
+                    c.previous.x += fdx;
+                    for step in &mut c.lerp_steps {
+                        step.position[0] += fdx;
+                    }
+                    if let Some(at) = &mut c.fire_move_at {
+                        at.x += fdx;
+                    }
+                    c.near_carts = None;
+                }
+                _ => {}
+            }
+            if moves {
+                ids.push(*id);
+            }
+        }
+        for (id, vehicle) in &mut self.removed_vehicles {
+            let own = match &*vehicle {
+                RemovedVehicle::Boat(b) => column(b.position),
+                RemovedVehicle::Cart(c) => column(c.position),
+            };
+            if !pick(own) {
+                continue;
+            }
+            ids.push(*id);
+            match vehicle {
+                RemovedVehicle::Boat(b) => {
+                    b.position.x += fdx;
+                    b.previous.x += fdx;
+                }
+                RemovedVehicle::Cart(c) => {
+                    c.position.x += fdx;
+                    c.previous.x += fdx;
+                    for step in &mut c.lerp_steps {
+                        step.position[0] += fdx;
+                    }
+                    if let Some(at) = &mut c.fire_move_at {
+                        at.x += fdx;
+                    }
+                    c.near_carts = None;
+                }
+            }
+        }
+        for id in moving.iter().copied().chain(ids) {
+            if let Some(tag) = self.raw.get_mut(&id) {
+                shift_saved_pos(tag, dx);
+            }
+            for slot in self.passenger_slots.get_mut(&id).into_iter().flatten() {
+                if let PassengerSlot::Saved(tag) = slot {
+                    shift_saved_pos(tag, dx);
+                }
+            }
+        }
+        let unknown = std::mem::take(&mut self.unknown);
+        for ((x, z), mut tags) in unknown {
+            if pick((x, z)) {
+                for tag in &mut tags {
+                    shift_saved_pos(tag, dx);
+                }
+                self.unknown
+                    .entry((x + (dx >> 4), z))
+                    .or_default()
+                    .extend(tags);
+            } else {
+                self.unknown.entry((x, z)).or_default().extend(tags);
+            }
+        }
+        let anon = std::mem::take(&mut self.anon);
+        for ((kind, bits), (at, mut tag)) in anon {
+            if pick(column(at)) {
+                let x = (f64::from_bits(bits[0]) + fdx).to_bits();
+                shift_saved_pos(&mut tag, dx);
+                let mut at = at;
+                at.x += fdx;
+                self.anon.insert((kind, [x, bits[1], bits[2]]), (at, tag));
+            } else {
+                self.anon.insert((kind, bits), (at, tag));
+            }
+        }
+    }
     /// Move object-owned save and dirty state, not either level's residency ledger.
     /// The source still emits its leave and the destination its join.
     pub(super) fn move_object_to(&mut self, id: u32, destination: &mut Self) {

@@ -476,6 +476,27 @@ pub struct ChunkTickets {
 }
 
 impl ChunkTickets {
+    /// The world map's wrap: the portal tickets of the chunks of `moved` are now `dcx` chunks
+    /// along x. The rest (players, forced chunks, the dragon's arena) is read again from where
+    /// they are, the next time the game submits its sources.
+    pub fn shift_columns<S: std::hash::BuildHasher>(
+        &mut self,
+        dcx: i32,
+        moved: &std::collections::HashSet<(i32, i32), S>,
+    ) {
+        for ticket in &mut self.portal {
+            if moved.contains(&ticket.chunk) {
+                ticket.chunk.0 += dcx;
+            }
+        }
+        if let Some(sources) = &mut self.sources {
+            for (chunk, _) in &mut sources.portal {
+                if moved.contains(chunk) {
+                    chunk.0 += dcx;
+                }
+            }
+        }
+    }
     /// `None`: tick everywhere.
     pub fn update(&mut self, mut sources: Option<Sources>) {
         // The game submits a fresh `Sources` value every tick even when no

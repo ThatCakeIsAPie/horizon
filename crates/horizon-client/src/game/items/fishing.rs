@@ -1682,6 +1682,10 @@ pub(super) struct HookLerp {
     steps: u32,
 }
 impl HookLerp {
+    /// The world map's wrap: where it is heading, `dx` blocks along x.
+    fn shift_x(&mut self, dx: i32) {
+        self.target.x += f64::from(dx);
+    }
     /// `interpolateTo`: a new target restarts the steps, the same one does not.
     fn start(&mut self, target: [f64; 3]) {
         let target = Vec3::new(target[0], target[1], target[2]);
@@ -1742,7 +1746,22 @@ impl Hook {
         self.lerp.start(target);
     }
 }
+impl Hook {
+    /// The world map's wrap: the bobber `dx` blocks along x, with its last position and where
+    /// the lerp heads.
+    pub(super) fn shift_x(&mut self, dx: i32) {
+        self.position.x += f64::from(dx);
+        self.previous.x += f64::from(dx);
+        self.lerp.shift_x(dx);
+    }
+}
 impl RemoteHook {
+    /// The world map's wrap, as for the player's own hook.
+    pub(super) fn shift_x(&mut self, dx: i32) {
+        self.position.x += f64::from(dx);
+        self.previous.x += f64::from(dx);
+        self.lerp.shift_x(dx);
+    }
     pub(super) fn id(&self) -> u32 {
         self.id
     }

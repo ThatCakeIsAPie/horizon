@@ -32,7 +32,7 @@ fn rig() -> Rig {
     let store = Arc::new(TileStore::new(dir.path(), fetcher.clone(), 256));
     let blocks = EarthBlocks::from_registry(default_registry()).unwrap();
     let generator =
-        EarthGenerator::new(&EarthSettings::at(LAT0, LON0), store.clone(), blocks).unwrap();
+        EarthGenerator::new(&EarthSettings::local_at(LAT0, LON0), store.clone(), blocks).unwrap();
     Rig {
         fetcher,
         store,
@@ -218,7 +218,10 @@ fn the_sea_ends_on_the_top_of_its_node_at_every_level() {
         let under = CubeKey::new(level, x, -2, 0);
         let deep = node(g, under, AIR, &biome, &kind, FarDecor::default()).unwrap();
         let surfaces = water_surfaces(g, &surfaces(g, under).unwrap());
-        assert!(fluid_tops(&deep, &surfaces, fluid).is_none(), "level {level}");
+        assert!(
+            fluid_tops(&deep, &surfaces, fluid).is_none(),
+            "level {level}"
+        );
     }
 }
 
@@ -249,7 +252,7 @@ fn with_land_cover_a_node_is_later_until_its_class_is_held_and_then_shows_the_cl
     use horizon_earth::testing::MemoryLandCover;
     use horizon_earth::{LandCoverStore, WorldCoverFile};
 
-    let mut settings = EarthSettings::at(LAT0, LON0);
+    let mut settings = EarthSettings::local_at(LAT0, LON0);
     settings.land_cover = true;
     let dir = TempDir::new();
     let land_dir = TempDir::new();
@@ -412,7 +415,7 @@ mod sampler {
         };
         let generation = CubicGeneration {
             kind: crate::cubic_gen::CubicKind::Earth,
-            settings_json: EarthSettings::at(LAT0, LON0).to_json_compact(),
+            settings_json: EarthSettings::local_at(LAT0, LON0).to_json_compact(),
         };
         let wg =
             Generation::with_tiles(&generation, 1, assets.registry, None, Some(Arc::new(tiles)))
@@ -522,7 +525,7 @@ fn far_nodes_over_tree_cover_get_trees_and_a_node_just_over_the_ground_is_not_sk
     use horizon_earth::{LandCoverStore, WorldCoverFile};
 
     let rig_of = |class: u8| {
-        let mut settings = EarthSettings::at(LAT0, LON0);
+        let mut settings = EarthSettings::local_at(LAT0, LON0);
         settings.land_cover = true;
         let dir = TempDir::new();
         let land_dir = TempDir::new();
@@ -537,7 +540,10 @@ fn far_nodes_over_tree_cover_get_trees_and_a_node_just_over_the_ground_is_not_sk
             land = land.with_classes(file, 192, 96, 2, move |_, _| class);
         }
         let source = settings
-            .land_cover_source(Arc::new(LandCoverStore::new(land_dir.path(), 16)), Arc::new(land))
+            .land_cover_source(
+                Arc::new(LandCoverStore::new(land_dir.path(), 16)),
+                Arc::new(land),
+            )
             .unwrap();
         let blocks = EarthBlocks::from_registry(default_registry()).unwrap();
         let g = EarthGenerator::new(&settings, store.clone(), blocks)
@@ -571,7 +577,9 @@ fn far_nodes_over_tree_cover_get_trees_and_a_node_just_over_the_ground_is_not_sk
     };
     let count = |n: &CubeNode, blocks: &EarthBlocks, ids: &[u32]| {
         let _ = blocks;
-        (0..4096).filter(|&i| ids.contains(&n.at(i).state.0)).count()
+        (0..4096)
+            .filter(|&i| ids.contains(&n.at(i).state.0))
+            .count()
     };
     // The slope 500 m east of the coast (the spire is further out): ground at about 200 blocks.
     let (g, ..) = rig_of(10);
@@ -598,7 +606,11 @@ fn far_nodes_over_tree_cover_get_trees_and_a_node_just_over_the_ground_is_not_sk
     let (n, blocks) = build(10, key0, FarDecor::default());
     assert_eq!(count(&n, &blocks, &leaves) + count(&n, &blocks, &logs), 0);
     let (n, blocks) = build(40, key0, trees);
-    assert_eq!(count(&n, &blocks, &leaves) + count(&n, &blocks, &logs), 0, "trees on farmland");
+    assert_eq!(
+        count(&n, &blocks, &leaves) + count(&n, &blocks, &logs),
+        0,
+        "trees on farmland"
+    );
     // Level 3: the voxels of the canopy.
     let s3 = ground_y(3, 500 / 128);
     let key3 = CubeKey::new(3, 500 / 128, s3.div_euclid(128), 0);
@@ -632,7 +644,11 @@ fn far_nodes_over_tree_cover_get_trees_and_a_node_just_over_the_ground_is_not_sk
     );
     assert!(probe.contains(&(NodeClass::Air, NodeClass::Air)));
     // Trees only ever take away sky.
-    assert!(probe.iter().all(|&(p, t)| p != NodeClass::Mixed || t == NodeClass::Mixed));
+    assert!(
+        probe
+            .iter()
+            .all(|&(p, t)| p != NodeClass::Mixed || t == NodeClass::Mixed)
+    );
 }
 
 /// The far view's water tops (`CubeNode::fluid_tops`) over the sea of the test terrain, through the sampler, on
@@ -718,7 +734,10 @@ mod water_tops {
         // Level 0: the saved cube itself. Its tiles missing, it is later (and they are asked for), not drawn
         // without tops.
         assert!(e.sampler.node(key0).is_none());
-        assert!(!earth.take_requests().is_empty(), "the tiles were asked for");
+        assert!(
+            !earth.take_requests().is_empty(),
+            "the tiles were asked for"
+        );
         let (node, laters) = when_ready(&level, || e.sampler.node(key0));
         assert!(laters > 0);
         // Its voxels are the saved ones (stone floor, water over it), its tops the sea's.
@@ -844,7 +863,10 @@ fn a_cover_proven_from_the_bounds_is_the_cover_its_columns_give_and_every_rock_n
                     rock += usize::from(is_rock && level >= 2);
                     let Some(mask) = proven_cover(g, key) else {
                         // Level 1's rock is classed at its own zoom, its cover proven at a block's.
-                        assert!(!is_rock || level == 1, "{key:?} is rock but its cover is not proven");
+                        assert!(
+                            !is_rock || level == 1,
+                            "{key:?} is rock but its cover is not proven"
+                        );
                         continue;
                     };
                     proven += 1;

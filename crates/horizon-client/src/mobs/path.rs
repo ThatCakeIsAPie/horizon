@@ -216,6 +216,15 @@ pub struct PathNode {
     pub kind: PathType,
 }
 impl Path {
+    /// The world map's wrap: the path as it was, `dx` blocks along x (every node and the target).
+    pub fn shift_x(&mut self, dx: i32) {
+        for node in &mut self.nodes {
+            node.x = node.x.wrapping_add(dx);
+        }
+        self.target[0] = self.target[0].wrapping_add(dx);
+    }
+}
+impl Path {
     fn new(nodes: Vec<PathNode>, target: [i32; 3], reached: bool) -> Self {
         let dist_to_target = nodes.last().map_or(f32::MAX, |n| {
             ((n.x - target[0]).abs() + (n.y - target[1]).abs() + (n.z - target[2]).abs()) as f32

@@ -65,11 +65,11 @@ fn pack_files(world_tables: &Option<WorldTables>) -> horizon_world::loot::PackOv
 include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
 mod host;
 mod native_hooks;
-use levels::LevelId;
 use event_loop::EventLoopCtl;
 use hand::interact_location;
 pub(crate) use hit::Hit;
 use horizon_client::random_source;
+use levels::LevelId;
 use loading_window::{
     build_renderer, loading_frame, loading_renderer, prepare_renderer_textures, start_game,
 };
@@ -980,6 +980,10 @@ struct Game<'a> {
     /// server, as the last `update_world` saw them (`ViewArrival::arriving`):
     /// `Streaming` cannot see columns the server has not sent yet.
     view_arriving: bool,
+    /// The far view's continuous east-west frame on a world map (`world_wrap::FarFrame`): what the
+    /// client's wraps moved everything by, undone for the far view (`game/network/remote/wrap.rs`
+    /// keeps it, `world_update` and the far draw read it).
+    far_frame: horizon_client::world_wrap::FarFrame,
     options: Options,
     player: Option<PlayerMotion>,
     spawn: Option<Vec3>,
@@ -10817,6 +10821,7 @@ impl<'a> Game<'a> {
             lod_covered_at: None,
             view_arrival: Default::default(),
             view_arriving: false,
+            far_frame: Default::default(),
             options,
             player: None,
             spawn: None,

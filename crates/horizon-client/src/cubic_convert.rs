@@ -38,9 +38,9 @@ use crate::cubic::{
     window_cubes,
 };
 use crate::save::{SaveDir, SaveTables, decode_with, dimension_dir, number, read_dat, text};
+use horizon_core::nbt::Tag;
 use horizon_core::position::SectionPos;
 use horizon_world::cubic::store::CubeStore;
-use horizon_core::nbt::Tag;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -500,7 +500,7 @@ fn convert_columns(
     let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
         options.resources.clone(),
     ))
-        .map_err(|e| format!("biomes in {}: {e}", options.resources.display()))?;
+    .map_err(|e| format!("biomes in {}: {e}", options.resources.display()))?;
     let tables = SaveTables::new(&assets);
     let save = SaveDir::new(source.clone(), LevelShape::OVERWORLD);
     let _ = save.tables.set(Arc::new(SaveTables::new(&assets)));

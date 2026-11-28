@@ -1091,6 +1091,28 @@ impl Bodies {
 }
 
 impl Entities {
+    /// The world map's wrap (`world_wrap`): the entities `ids` moved `dx` blocks along x in
+    /// place, and every client that tracks them moves them itself on `horizon:cubic_wrap`. What
+    /// the clients were last told of each (the position base, the section, the steps kept to
+    /// send) moves the same way, so the next pass sends them no move and no teleport for it.
+    /// The cells' caches by chunk need nothing: a cell at a new key starts a new epoch.
+    pub fn shift_x(&mut self, ids: &crate::fast_hash::FxHashSet<i32>, dx: i32) {
+        let fdx = f64::from(dx);
+        self.states.for_each_mut(|id, s| {
+            if !ids.contains(&id) {
+                return;
+            }
+            s.base[0] += fdx;
+            s.section[0] += dx >> 4;
+            for step in &mut s.minecart_steps {
+                step.position[0] += fdx;
+            }
+            for (at, _) in &mut s.tracked_steps {
+                at[0] += fdx;
+            }
+        });
+    }
+
     /// `ChunkMap.addEntity` after this tick's tracking pass: pair now without
     /// running sendChanges or advancing either clock. The first sendChanges
     /// belongs to the next pass, including for an arrow that lands meanwhile.

@@ -90,7 +90,9 @@ fn rank_insert(s: &mut State, key: CubeKey) {
     if score >= s.ranked_floor || s.ranked.iter().any(|(_, k)| *k == key) {
         return;
     }
-    let at = s.ranked.partition_point(|(o, _)| o.total_cmp(&score).is_lt());
+    let at = s
+        .ranked
+        .partition_point(|(o, _)| o.total_cmp(&score).is_lt());
     s.ranked.insert(at, (score, key));
     if s.ranked.len() > RANKED
         && let Some((worst, _)) = s.ranked.pop()
@@ -227,11 +229,8 @@ impl Refine {
         s.ranked_camera = camera;
         s.ranked_forward = forward;
         // The far view's work order (`job_score`: the crosshair first, half as much the near), highest first.
-        let mut keys: Vec<(f64, CubeKey)> = s
-            .coarse
-            .iter()
-            .map(|k| (rank_score(s, *k), *k))
-            .collect();
+        let mut keys: Vec<(f64, CubeKey)> =
+            s.coarse.iter().map(|k| (rank_score(s, *k), *k)).collect();
         s.ranked_floor = f64::INFINITY;
         if keys.len() > RANKED {
             keys.select_nth_unstable_by(RANKED - 1, |a, b| a.0.total_cmp(&b.0));

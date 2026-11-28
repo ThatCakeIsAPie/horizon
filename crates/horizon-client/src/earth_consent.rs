@@ -217,8 +217,10 @@ pub fn wanted_hosts(
     }
     // The climate server only matters to a world that has land cover.
     if land_address.is_some()
-        && let Some(host) =
-            crate::earth_climatenet::host_for(settings, crate::earth_climatenet::address().as_deref())
+        && let Some(host) = crate::earth_climatenet::host_for(
+            settings,
+            crate::earth_climatenet::address().as_deref(),
+        )
         && !hosts.contains(&host)
     {
         hosts.push(host);

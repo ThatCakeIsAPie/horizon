@@ -109,6 +109,18 @@ impl Passages {
         }
     }
 
+    /// A client's copy moved `dx` blocks along x (the world map's wrap, `horizon:cubic_wrap`): every
+    /// passage's opening, and the place it comes out unless that is another level's.
+    pub(in crate::game) fn shift_held(&mut self, dx: i32) {
+        let dx = f64::from(dx);
+        for passage in self.held.values_mut() {
+            passage.origin.x += dx;
+            if passage.destination_level.is_none() {
+                passage.destination.x += dx;
+            }
+        }
+    }
+
     /// The server's passage `id`, if level `key` holds it.
     pub(super) fn find(&self, key: DimensionKey, id: PassageId) -> Option<Passage> {
         let &(at, chunk) = self.index.get(&id).filter(|(at, _)| *at == key)?;

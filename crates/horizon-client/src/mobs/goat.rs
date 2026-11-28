@@ -40,6 +40,15 @@ struct Candidate {
     target: Who,
 }
 
+impl State {
+    /// The world map's wrap: where the goat charges at, `dx` blocks along x.
+    pub fn shift_x(&mut self, dx: i32) {
+        if let Some(target) = &mut self.ram_target {
+            target.x += f64::from(dx);
+        }
+    }
+}
+
 /// The lowered head and the ram behaviours' state. `RAM_COOLDOWN_TICKS` is a
 /// brain memory (`ram_cooldown_ticks`), saved with the others.
 #[derive(Clone, Debug, Default)]

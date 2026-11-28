@@ -44,6 +44,13 @@ impl Game<'_> {
                     Err(e) => log::warn!("Horizon: a bad cubic window payload: {e}"),
                 }
             }
+            // The world map's east-west wrap: everything held moves by `dx`, then the answer.
+            C::CustomPayload(p) if p.channel == horizon_protocol::cubic::WRAP_CHANNEL => {
+                match horizon_protocol::cubic::Wrap::decode(&p.data) {
+                    Ok(wrap) => self.remote_cubic_wrap(wrap),
+                    Err(e) => log::warn!("Horizon: a bad cubic wrap payload: {e}"),
+                }
+            }
             // The cubes a cubic level's window slid over, for columns already here.
             C::CustomPayload(p) if p.channel == horizon_protocol::cubic::CUBES_CHANNEL => {
                 self.remote_cubes(&p.data);

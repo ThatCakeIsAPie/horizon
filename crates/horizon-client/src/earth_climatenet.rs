@@ -68,7 +68,10 @@ impl HttpClimate {
         let source = if !(settings.climate && settings.land_cover) {
             Err("this world does not use the climate (climate is false)".to_owned())
         } else if !settings.allow_downloads {
-            Err("climate downloads are turned off for this world (allowDownloads is false)".to_owned())
+            Err(
+                "climate downloads are turned off for this world (allowDownloads is false)"
+                    .to_owned(),
+            )
         } else {
             match address.map(folder) {
                 None => Err(format!(
@@ -111,7 +114,12 @@ impl ClimateFetcher for HttpClimate {
 /// or the player's address for the hosts this player approved. `None` (logged) when the world gets none: its
 /// biomes then use the table without climate.
 pub fn open(settings: &EarthSettings, root: &Path) -> Option<Arc<ClimateSource>> {
-    open_with(settings, root, address().as_deref(), &Approved::for_player())
+    open_with(
+        settings,
+        root,
+        address().as_deref(),
+        &Approved::for_player(),
+    )
 }
 
 /// [`open`] for the folder `address` and the hosts `approved`.
@@ -154,7 +162,7 @@ mod tests {
     use super::*;
 
     fn settings() -> EarthSettings {
-        let mut s = EarthSettings::at(46.5, 8.0);
+        let mut s = EarthSettings::local_at(46.5, 8.0);
         s.land_cover = true;
         s.climate = true;
         s.allow_downloads = true;

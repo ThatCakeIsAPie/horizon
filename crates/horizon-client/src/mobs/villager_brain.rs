@@ -365,6 +365,15 @@ pub(super) fn mem_ref(m: &Mob) -> Option<&Memories> {
 }
 
 impl Brain {
+    /// The world map's wrap: the beds the nearest-bed sensor remembers, `dx` blocks along x
+    /// when `moves` says their column does.
+    pub fn shift_beds(&mut self, dx: i32, moves: &dyn Fn([i32; 3]) -> bool) {
+        for (bed, _) in &mut self.bed_cache {
+            if moves(*bed) {
+                bed[0] = bed[0].wrapping_add(dx);
+            }
+        }
+    }
     fn new(mob_id: &str, baby: bool, shuffle_seed: i64, farmer: bool) -> Self {
         let mut b = Brain {
             mem: Memories::default(),

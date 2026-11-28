@@ -125,6 +125,7 @@ pub mod warden;
 pub mod warden_brain;
 pub mod witch;
 pub mod wither;
+pub mod wrap_shift;
 
 #[cfg(test)]
 mod invisible_follow_tests;

@@ -40,9 +40,10 @@ pub use horizon_client_render::{
     section_mask, server_terrain, settings, shader_options, shader_pack_list, signs, skins, social,
     sound_engine, sound_events, sound_preview, spans, split_layout, split_map, split_profiles,
     sprites, spyglass_polar_look, streaming, structure_block, tab_list, terrain_model, test_block,
-    test_instance_block, testgen, title_edition, trims, ui, ultimine, vault, weather, widgets, world,
-    worldborder, zip,
+    test_instance_block, testgen, title_edition, trims, ui, ultimine, vault, weather, widgets,
+    world, world_wrap, worldborder, zip,
 };
+pub mod altitude_flight;
 pub mod attack_strength;
 pub mod attribute_updates;
 pub mod auto_jump;
@@ -74,6 +75,7 @@ pub mod cubic_lod;
 pub mod cubic_prefetch;
 pub mod cubic_settings;
 pub mod cubic_shards;
+pub mod cubic_wrap;
 pub mod cushion;
 pub mod data_cmd;
 pub mod datapack_net;
@@ -85,8 +87,8 @@ pub mod debugworld;
 pub mod desktop;
 pub mod dialog;
 pub mod dialog_screen;
-pub mod earth_consent;
 pub mod earth_climatenet;
+pub mod earth_consent;
 pub mod earth_landnet;
 pub mod earth_net;
 pub mod earth_prefetch;

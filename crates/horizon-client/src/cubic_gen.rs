@@ -34,6 +34,7 @@
 use crate::biome::Biomes;
 use crate::chunk::{BIOME_STRATEGY, Section};
 pub use crate::cubic_settings::CubicKind;
+use horizon_core::nbt::{NamedTag, Tag};
 use horizon_core::paletted::PalettedContainer;
 use horizon_core::position::SectionPos;
 use horizon_world::cubic::custom::populate::CubeWorld;
@@ -44,7 +45,6 @@ use horizon_world::cubic::custom::{
     BiomeColumns, ClimateBiomes, CustomCubicGenerator, CustomGeneratorSettings, FixedBiome,
     FlatGeneratorSettings,
 };
-use horizon_core::nbt::{NamedTag, Tag};
 use horizon_world::cubic::earth::EarthSettings;
 use horizon_world::cubic::earth::ores::EarthOres;
 use horizon_world::registry::BlockRegistry;
@@ -199,7 +199,9 @@ impl Generation {
             // A world that wants land cover but has no source (downloads off, the host not approved, no address in
             // this build) is the world with land cover off, block for block and in its far-view cache key.
             if settings.land_cover && tiles.land.is_none() {
-                log::info!("Horizon: this Earth world runs without land cover (landCover is ignored)");
+                log::info!(
+                    "Horizon: this Earth world runs without land cover (landCover is ignored)"
+                );
                 settings.land_cover = false;
             }
             // Likewise climate: without a source the biomes are the table by latitude, and the key says so.
@@ -222,16 +224,16 @@ impl Generation {
             // Plants and trees need the map's biomes and classes: a world without land cover grows nothing, and its
             // far-view cache key says so.
             let vegetation = match (settings.vegetation, data, generator.earth_vegetation_mask()) {
-                (true, Some(data), Some(mask)) => {
-                    Vegetation::new(data, seed).map(|v| {
-                        let v = v.with_mask(mask);
-                        Arc::new(if settings.snow { v.with_snow() } else { v })
-                    })
-                }
+                (true, Some(data), Some(mask)) => Vegetation::new(data, seed).map(|v| {
+                    let v = v.with_mask(mask);
+                    Arc::new(if settings.snow { v.with_snow() } else { v })
+                }),
                 _ => None,
             };
             if settings.vegetation && vegetation.is_none() {
-                log::info!("Horizon: this Earth world grows no plants (vegetation needs land cover)");
+                log::info!(
+                    "Horizon: this Earth world grows no plants (vegetation needs land cover)"
+                );
                 settings.vegetation = false;
             }
             // Snow runs in the vegetation's population: without it there is none, and the key says so.
@@ -314,19 +316,11 @@ impl Generation {
         };
         let structures = match data {
             Some(data) if choice.kind == CubicKind::Custom => {
-                let structures = CubicStructures::new(
-                    data,
-                    seed,
-                    &settings,
-                    generator.clone(),
-                    columns.clone(),
-                )
-                .map(Arc::new);
+                let structures =
+                    CubicStructures::new(data, seed, &settings, generator.clone(), columns.clone())
+                        .map(Arc::new);
                 if let Some(s) = &structures {
-                    log::info!(
-                        "Horizon: cubic structures: {}",
-                        s.set_names().join(", ")
-                    );
+                    log::info!("Horizon: cubic structures: {}", s.set_names().join(", "));
                 }
                 structures
             }
@@ -692,10 +686,26 @@ impl Population {
     /// ascending stripe order (every population takes them in that order, so
     /// none can wait for another that waits for it).
     pub fn lock_region(&self, origin: SectionPos) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        self.lock_region_wrapped(origin, None)
+    }
+
+    /// `lock_region` of a level that wraps east-west every `period_chunks`
+    /// chunks (a world-map Earth level, `cubic_wrap`): each cube is locked by
+    /// its canonical copy's stripe, so regions on either side of the seam
+    /// that share a cube take the same lock.
+    pub fn lock_region_wrapped(
+        &self,
+        origin: SectionPos,
+        period_chunks: Option<i32>,
+    ) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        let x = |x: i32| match period_chunks {
+            Some(period) => crate::world_wrap::canonical_chunk_x(x, period),
+            None => x,
+        };
         let mut ids: Vec<usize> = (0..8)
             .map(|d| {
                 Self::stripe(SectionPos::new(
-                    origin.x + (d & 1),
+                    x(origin.x + (d & 1)),
                     origin.y + (d >> 1 & 1),
                     origin.z + (d >> 2 & 1),
                 ))
@@ -841,7 +851,7 @@ mod tests {
         data: Option<&Arc<GeneratorData>>,
     ) -> (Generation, horizon_earth::testing::TempDir) {
         let dir = horizon_earth::testing::TempDir::new();
-        let mut settings = EarthSettings::at(46.0, 7.5);
+        let mut settings = EarthSettings::local_at(46.0, 7.5);
         settings.land_cover = false;
         settings.climate = false;
         settings.vegetation = false;
@@ -885,7 +895,7 @@ mod tests {
             return;
         };
         // No `structures` in the file: the default is on.
-        assert!(EarthSettings::at(46.0, 7.5).structures);
+        assert!(EarthSettings::local_at(46.0, 7.5).structures);
         let (with, _dir) = earth_generation_with(None, true, registry, Some(&data));
         let structures = with.structures.as_ref().expect("Earth structures");
         assert!(!structures.set_names().is_empty());

@@ -74,6 +74,18 @@ enum Phase {
     Done,
 }
 
+impl State {
+    /// The world map's wrap: the block it will lay spawn at, `dx` blocks along x when
+    /// `moves` says its column moves.
+    pub fn shift_x(&mut self, dx: i32, moves: &dyn Fn([i32; 3]) -> bool) {
+        if let Some(target) = &mut self.lay_target
+            && moves(*target)
+        {
+            target[0] = target[0].wrapping_add(dx);
+        }
+    }
+}
+
 /// The frog's brain memories and `DATA_TONGUE_TARGET_ID`.
 #[derive(Clone, Debug, Default)]
 pub struct State {

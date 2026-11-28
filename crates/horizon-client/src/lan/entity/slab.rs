@@ -139,6 +139,13 @@ impl ServerEntities {
             .collect()
     }
 
+    /// Every entity, by id, to change in place (a world-map wrap moving what the clients were told).
+    pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(i32, &mut ServerEntity)) {
+        for (id, s) in self.slots.iter_mut().flatten() {
+            f(*id, s);
+        }
+    }
+
     /// Keeps only the entities `keep` says to.
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&ServerEntity) -> bool) {
         for (slot, entry) in self.slots.iter_mut().enumerate() {

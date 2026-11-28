@@ -609,6 +609,50 @@ const ADJACENCY: [u32; 24] = [
     8257536,
 ];
 impl Dragon {
+    /// The world map's wrap: the dragon `dx` blocks along x with its parts, last position,
+    /// the targets and the path (and the cached ring of nodes) its phase heads along.
+    pub(in crate::game) fn shift_x(&mut self, dx: i32) {
+        let fdx = f64::from(dx);
+        self.position.x += fdx;
+        self.previous.x += fdx;
+        for part in &mut self.parts {
+            part.0.x += fdx;
+            part.1.x += fdx;
+        }
+        if let Some(nodes) = &mut self.nodes {
+            for node in nodes {
+                node[0] = node[0].wrapping_add(dx);
+            }
+        }
+        let shift_path = |path: &mut Option<PathBox>| {
+            if let Some(PathBox(path)) = path {
+                for node in &mut path.nodes {
+                    node[0] = node[0].wrapping_add(dx);
+                }
+            }
+        };
+        let shift_target = |target: &mut Option<Vec3>| {
+            if let Some(target) = target {
+                target.x += fdx;
+            }
+        };
+        match &mut self.phase {
+            Phase::Holding { path, target, .. }
+            | Phase::Strafe { path, target, .. }
+            | Phase::LandingApproach { path, target }
+            | Phase::Takeoff { path, target, .. } => {
+                shift_path(path);
+                shift_target(target);
+            }
+            Phase::Landing { target }
+            | Phase::Charging { target, .. }
+            | Phase::Dying { target, .. }
+            | Phase::Hover { target } => shift_target(target),
+            Phase::Scanning { .. } | Phase::Attacking { .. } | Phase::Flaming { .. } => {}
+        }
+    }
+}
+impl Dragon {
     /// `Entity.teleportSetPosition` with the command's relative motion flags.
     pub(super) fn teleport_motion(&mut self, relative: [bool; 3]) {
         self.velocity = super::commands::teleport_velocity(self.velocity, relative, false);

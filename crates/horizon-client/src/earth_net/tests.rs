@@ -136,7 +136,7 @@ fn answer(
 }
 
 fn settings(template: &str, allow: bool) -> EarthSettings {
-    let mut s = EarthSettings::at(46.0, 7.5);
+    let mut s = EarthSettings::local_at(46.0, 7.5);
     s.tile_url = template.to_owned();
     s.allow_downloads = allow;
     s
@@ -300,7 +300,9 @@ fn nothing_is_downloaded_unless_the_world_allows_it() {
     let template = server.template("/{z}/{x}/{y}");
     let off = fetcher_for(&settings(&template, false));
     assert!(!off.downloads());
-    assert!(matches!(off.fetch(ID), Err(FetchError::Refused(why)) if why.contains("allowDownloads")));
+    assert!(
+        matches!(off.fetch(ID), Err(FetchError::Refused(why)) if why.contains("allowDownloads"))
+    );
     let none = fetcher_for(&settings("", true));
     assert!(!none.downloads());
     assert!(matches!(none.fetch(ID), Err(FetchError::Refused(why)) if why.contains("tileUrl")));

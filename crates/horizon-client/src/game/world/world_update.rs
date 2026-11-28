@@ -430,6 +430,8 @@ impl Game<'_> {
             renderer.set_terrain_loading(
                 arriving || (meshing && self.view_arrival.recent(now)) || sampling,
             );
+            // world map wrap hook (earth/worldmap): far tiles are drawn from the camera in the far frame.
+            renderer.set_far_frame_x(self.far_frame.x);
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
                 lod.set_near_loading(self.streaming.terrain_loading());
@@ -473,7 +475,12 @@ impl Game<'_> {
             if let (Some(cube_lod), Some(player)) = (&mut self.cube_lod, &self.player) {
                 // Upstream dropped the integrated-GPU cap (#19678): the distance as set.
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
-                let camera = [player.position.x, player.position.y, player.position.z];
+                // world map wrap hook (earth/worldmap): the planner works in the far frame: its
+                // camera is the client's plus `far_frame.x`, and the cubes it asks about are
+                // looked up at the client's column (`FarFrame::client_chunk_x`).
+                let far_frame = self.far_frame;
+                let camera =
+                    far_frame.far_point([player.position.x, player.position.y, player.position.z]);
                 let world = &self.world;
                 let shape = world.shape;
                 // The window's cubes the game holds lit are drawn in full;
@@ -554,6 +561,12 @@ impl Game<'_> {
                 cube_lod.set_near_loading(self.streaming.terrain_loading());
                 let meshes = horizon_client::spans::time("cube_lod_update", || {
                     cube_lod.update(camera, f64::from(lod_distance) * 16.0, &view, loaded, |p| {
+                        // world map wrap hook (earth/worldmap): a far-frame cube, at the client's column.
+                        let p = horizon_core::position::SectionPos::new(
+                            far_frame.client_chunk_x(p.x),
+                            p.y,
+                            p.z,
+                        );
                         horizon_client::streaming::in_view_distance(
                             near_center,
                             near_radius,

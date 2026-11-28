@@ -21,6 +21,7 @@ mod skin_outer_layer_tests;
 mod sound_tests;
 mod terrain_send_bench;
 mod terrain_view_tests;
+mod world_wrap_tests;
 use super::*;
 use crate::fast_hash::FxHashSet;
 

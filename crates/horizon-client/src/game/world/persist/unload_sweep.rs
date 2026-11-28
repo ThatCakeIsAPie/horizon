@@ -194,9 +194,7 @@ impl Game<'_> {
             }
             keep
         });
-        self.persist
-            .anon
-            .retain(|_, (at, _)| !keys.holds(*at));
+        self.persist.anon.retain(|_, (at, _)| !keys.holds(*at));
         for id in removed {
             self.forget_entity(id);
         }

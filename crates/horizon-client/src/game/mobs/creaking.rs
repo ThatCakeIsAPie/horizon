@@ -440,6 +440,23 @@ pub(super) struct CreakingState {
 }
 
 impl CreakingState {
+    /// The world map's wrap: the chunks of `moved` are now `dcx` chunks along x, with their
+    /// scanned state, so the map's deltas of the move find them in place.
+    pub(super) fn shift_columns(
+        &mut self,
+        dcx: i32,
+        moved: &std::collections::HashSet<(i32, i32)>,
+    ) {
+        let go = |&(x, z): &(i32, i32)| {
+            if moved.contains(&(x, z)) {
+                (x + dcx, z)
+            } else {
+                (x, z)
+            }
+        };
+        self.scanned = self.scanned.iter().map(go).collect();
+        self.unscanned = self.unscanned.iter().map(go).collect();
+    }
     /// Exchange the chunks scanned for creaking hearts with another level's
     /// (game/world/levels.rs).
     pub(super) fn swap_level(&mut self, other: &mut Self) {

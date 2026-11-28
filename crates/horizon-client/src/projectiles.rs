@@ -584,6 +584,25 @@ pub fn egg_chicken_variant(stack: &crate::items::ItemStack) -> u8 {
     crate::mobs::finalize::variant_index(crate::mobs::Species::Chicken, name)
 }
 impl Projectile {
+    /// The world map's wrap: the projectile `dx` blocks along x, with its last position, the
+    /// shoot event not told yet, the bubble columns it has surfaced in and (for an arrow) the
+    /// place it spawned at.
+    pub fn shift_x(&mut self, dx: i32) {
+        let fdx = f64::from(dx);
+        self.position.x += fdx;
+        self.previous.x += fdx;
+        if let Some(at) = &mut self.shoot_event {
+            at.x += fdx;
+        }
+        for surface in &mut self.bubble_surfaces {
+            surface[0] = surface[0].wrapping_add(dx);
+        }
+        if let Some(arrow) = &mut self.arrow
+            && let Some(spawn) = &mut arrow.spawn_pos
+        {
+            spawn.x += fdx;
+        }
+    }
     /// `Entity.getBoundingBox`: its type's square box standing on its position,
     /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
     pub fn bounds(&self) -> Aabb {

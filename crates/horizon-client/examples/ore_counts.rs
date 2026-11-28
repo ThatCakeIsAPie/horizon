@@ -81,7 +81,7 @@ fn main() -> Result<(), Error> {
             let tiles: PathBuf = args.get("--tiles", None)?;
             let url: String = args.get("--url", None)?;
             std::fs::create_dir_all(&tiles)?;
-            let mut settings = EarthSettings::at(lat, lon);
+            let mut settings = EarthSettings::local_at(lat, lon);
             settings.tile_url = url.clone();
             settings.allow_downloads = true;
             settings.land_cover = false;

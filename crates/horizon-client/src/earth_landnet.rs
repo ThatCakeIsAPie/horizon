@@ -22,7 +22,9 @@
 use crate::earth_consent::Approved;
 use crate::earth_net::{Http, address_key, allowed, host_of};
 use horizon_earth::tiff::ByteRange;
-use horizon_earth::{FetchError, LandCoverFetcher, LandCoverSource, LandCoverStore, WorldCoverFile};
+use horizon_earth::{
+    FetchError, LandCoverFetcher, LandCoverSource, LandCoverStore, WorldCoverFile,
+};
 use horizon_world::cubic::earth::EarthSettings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -136,8 +138,10 @@ impl HttpLandCover {
         let source = if !settings.land_cover {
             Err("this world does not use land cover (landCover is false)".to_owned())
         } else if !settings.allow_downloads {
-            Err("land cover downloads are turned off for this world (allowDownloads is false)"
-                .to_owned())
+            Err(
+                "land cover downloads are turned off for this world (allowDownloads is false)"
+                    .to_owned(),
+            )
         } else {
             match address {
                 None => Err(format!(
@@ -195,7 +199,11 @@ impl HttpLandCover {
 
     /// `range` of the file at `path` under the folder address, `Ok(None)` when it is not there. Refused when the
     /// fetcher does not download.
-    pub(crate) fn get_path(&self, path: &str, range: ByteRange) -> Result<Option<Vec<u8>>, FetchError> {
+    pub(crate) fn get_path(
+        &self,
+        path: &str,
+        range: ByteRange,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
         match &self.source {
             Ok(base) => self.get(base, path, range),
             Err(why) => Err(FetchError::Refused(why.clone())),
@@ -269,7 +277,12 @@ pub struct EarthLand {
 /// build's or the player's address for the hosts this player approved. Says in the log whether land cover is
 /// used.
 pub fn open(settings: &EarthSettings, root: &Path) -> EarthLand {
-    open_with(settings, root, address().as_deref(), &Approved::for_player())
+    open_with(
+        settings,
+        root,
+        address().as_deref(),
+        &Approved::for_player(),
+    )
 }
 
 /// [`open`] for the folder `address` and the hosts `approved`.

@@ -1,5 +1,6 @@
-//! Earth's page of the Customize screen: where on the globe world block (0, 0) is (typed, or one of a few
-//! places), how many metres a block spans and the tile server's address. A second view of the same page shows
+//! Earth's page of the Customize screen: the place (typed, or one of a few places): on the world map
+//! (`EarthMap::World`, the default) where the world spawns, on a local map where world block (0, 0) is; which
+//! map, how many metres a block spans and the tile server's address. A second view of the same page shows
 //! the data's required credits.
 //!
 //! The other settings (sea level, vertical exaggeration, finest zoom, structures) keep the values they had,
@@ -13,7 +14,7 @@ use super::{Builder, Item, Kind, ROW, State, WIDTH, Widget, button, tr};
 use crate::earth_consent::Approved;
 use crate::{cubic_settings, earth_net, text::Text};
 use horizon_earth::VerticalMap;
-use horizon_world::cubic::earth::EarthSettings;
+use horizon_world::cubic::earth::{EarthMap, EarthSettings};
 use horizon_world::cubic::ores::OreGenSettings;
 use horizon_world::cubic::{MAX_Y, MIN_Y};
 
@@ -246,6 +247,14 @@ impl Draft {
         hosts
     }
 
+    /// Switches between the world map and a local map ([`EarthMap`]).
+    fn toggle_map(&mut self) {
+        self.rest.map = match self.rest.map {
+            EarthMap::World => EarthMap::Local,
+            EarthMap::Local => EarthMap::World,
+        };
+    }
+
     /// Fills the origin from place `n` of [`PLACES`].
     fn pick(&mut self, n: usize) {
         if let Some(&(_, lat, lon)) = PLACES.get(n) {
@@ -456,6 +465,14 @@ pub(super) fn page(b: &mut Builder, state: &State) {
             .collect();
         b.row(items);
     }
+    // The world map (one Earth for every world, the place only its spawn) or a local map round the place.
+    b.heading(tr("horizon.cubic.earth.map"));
+    let map_key = if earth.rest.is_world_map() {
+        "horizon.cubic.earth.map.world"
+    } else {
+        "horizon.cubic.earth.map.local"
+    };
+    b.row(vec![button(tr(map_key), |s| s.earth.toggle_map())]);
     b.heading(tr("horizon.cubic.earth.scale.heading"));
     b.note(label(2));
     field(b, 2);

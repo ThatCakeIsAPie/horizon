@@ -151,6 +151,40 @@ impl SculkState {
         std::mem::swap(&mut self.last_health, &mut other.last_health);
     }
 
+    /// The world map's wrap: the chunks of `moved` are now `dcx` chunks along x, with the sculk
+    /// blocks found in them, the last steps and mounts of what is in them, and the listeners
+    /// found again.
+    pub(super) fn shift_columns(&mut self, dcx: i32, moved: &HashSet<(i32, i32)>) {
+        let dx = dcx.wrapping_mul(16);
+        self.known = self
+            .known
+            .iter()
+            .map(|&(x, z)| {
+                if moved.contains(&(x, z)) {
+                    (x + dcx, z)
+                } else {
+                    (x, z)
+                }
+            })
+            .collect();
+        self.index
+            .shift_x(dx, &|key| moved.contains(&(key.0 >> 4, key.2 >> 4)));
+        let inside = |at: &[f64; 3]| {
+            moved.contains(&((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4))
+        };
+        for steps in self.steps.values_mut() {
+            if inside(&steps.last) {
+                steps.last[0] += f64::from(dx);
+            }
+        }
+        for (_, at) in self.mounts.values_mut() {
+            if inside(at) {
+                at[0] += f64::from(dx);
+            }
+        }
+        self.listeners_of = None;
+    }
+
     /// Exchange the level-held parts (its sculk block entities and the
     /// chunks scanned for them) with another level's (game/world/levels.rs).
     pub(super) fn swap_level(&mut self, other: &mut Self) {
@@ -175,6 +209,24 @@ fn index_cell(key: (i32, i32, i32)) -> (i32, i32, i32) {
     (key.0 >> 5, key.1 >> 5, key.2 >> 5)
 }
 impl Index {
+    /// The world map's wrap: the positions `moves` says go `dx` blocks along x, keeping their
+    /// order (the cells are ranked again by it).
+    fn shift_x(&mut self, dx: i32, moves: &impl Fn((i32, i32, i32)) -> bool) {
+        for key in &mut self.order {
+            if moves(*key) {
+                key.0 = key.0.wrapping_add(dx);
+            }
+        }
+        self.set = self.order.iter().copied().collect();
+        self.cells.clear();
+        for (rank, key) in self.order.iter().enumerate() {
+            self.cells
+                .entry(index_cell(*key))
+                .or_default()
+                .push((rank as u64, *key));
+        }
+        self.next = self.order.len() as u64;
+    }
     fn insert(&mut self, key: (i32, i32, i32)) {
         if self.set.insert(key) {
             self.order.push(key);

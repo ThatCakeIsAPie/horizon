@@ -28,6 +28,29 @@ impl TickChunkMembership {
         self.waiting.clear();
     }
 
+    /// The world map's wrap: the chunks of `moved` are now `dcx` chunks along x. The keys and the
+    /// waiting and pending registrations go there, so the map's own deltas of the move
+    /// (`ChunkMap::shift_keys` removes each old key and adds the new one) find everything in
+    /// place and register nothing again.
+    pub fn shift_columns<S: std::hash::BuildHasher>(
+        &mut self,
+        dcx: i32,
+        moved: &std::collections::HashSet<Key, S>,
+    ) {
+        let go = |key: Key| {
+            if moved.contains(&key) {
+                (key.0 + dcx, key.1)
+            } else {
+                key
+            }
+        };
+        self.keys = self.keys.iter().map(|&k| go(k)).collect();
+        self.waiting = self.waiting.iter().map(|&k| go(k)).collect();
+        for key in self.added.iter_mut().chain(self.removed.iter_mut()) {
+            *key = go(*key);
+        }
+    }
+
     /// Returns false in O(1) when resident membership is unchanged. On change,
     /// update the existing set and record only registration/removal deltas.
     pub fn synchronize(&mut self, chunks: &ChunkMap) -> bool {

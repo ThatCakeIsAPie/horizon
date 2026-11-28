@@ -96,6 +96,9 @@ impl Game<'_> {
         );
         if !same {
             self.forget_all_remote_columns();
+            // A new level (or a login) starts the far view's east-west frame again: the wraps counted
+            // belonged to the old one.
+            self.far_frame = Default::default();
         }
         let r = self.remote.as_mut().unwrap();
         // A Horizon server's bulk edit sends whole columns with the light

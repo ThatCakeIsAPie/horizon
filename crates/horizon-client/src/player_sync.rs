@@ -16,6 +16,12 @@ pub struct PositionSender {
 }
 
 impl PositionSender {
+    /// The last position sent, moved `dx` blocks along x (a world-map wrap, `horizon:cubic_wrap`): the
+    /// next tick compares against where the server now has the player, and sends nothing for the jump.
+    pub fn shift_x(&mut self, dx: f64) {
+        self.position[0] += dx;
+    }
+
     /// Send the next position even when a view boundary is closer than the movement threshold.
     pub fn request_position(&mut self) {
         self.reminder = POSITION_REMINDER_TICKS - 1;

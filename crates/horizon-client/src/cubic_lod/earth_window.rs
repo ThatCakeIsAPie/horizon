@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use horizon_world::cubic::earth::{
-    EarthGenerator, WindowGpu, WindowJob, WindowTicket, window_gpu_env_override, window_gpu_possible,
-    window_gpu_wanted,
+    EarthGenerator, WindowGpu, WindowJob, WindowTicket, window_gpu_env_override,
+    window_gpu_possible, window_gpu_wanted,
 };
 
 use crate::gfx::earth_window::EarthWindowGpu;
@@ -52,7 +52,11 @@ pub(super) fn install(earth: &EarthGenerator, device: &wgpu::Device, queue: &wgp
     log::info!(
         "Horizon: Earth window elevation on the GPU ({}; land cover classes {})",
         if gpu.uses_f64() { "f64, exact" } else { "f32" },
-        if gpu.does_classes() { "too, exact" } else { "on the CPU" }
+        if gpu.does_classes() {
+            "too, exact"
+        } else {
+            "on the CPU"
+        }
     );
     earth.set_window_gpu(Some(Arc::new(Gated(gpu))));
     earth.set_window_gpu_enabled(true);

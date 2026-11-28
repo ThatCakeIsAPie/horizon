@@ -69,6 +69,9 @@ impl<T> Slot<T> {
     pub fn get(&self) -> Option<&T> {
         self.v.as_ref()
     }
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.v.as_mut()
+    }
     pub fn present(&self) -> bool {
         self.v.is_some()
     }

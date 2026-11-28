@@ -38,12 +38,12 @@ use crate::cubic_gen::{
 };
 use crate::save::{ChunkExtras, Persistent, SaveTables, decode_with, encode_with};
 use crate::streaming::{ChunkGenerator, Proto};
+use horizon_core::nbt::{NamedTag, Tag};
 use horizon_core::paletted::PalettedContainer;
 use horizon_core::position::{ChunkPos, SectionPos};
 use horizon_core::ticks::SavedTick;
 use horizon_world::cubic::store::CubeStore;
 use horizon_world::cubic::{MAX_CUBE_Y, MIN_CUBE_Y};
-use horizon_core::nbt::{NamedTag, Tag};
 use horizon_world::registry::BlockRegistry;
 use horizon_world::worldgen::structure::start::StructureStart;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -515,6 +515,11 @@ pub struct CubicLevel {
     /// shards that both need a column generated write it once, and the second
     /// reads what the first wrote instead of overwriting edits made since.
     vanilla_write: Mutex<()>,
+    /// The east-west period in chunks of a world-map Earth level, set once
+    /// built ([`Self::wrap_period`]): every position the level stores,
+    /// generates or populates by is its canonical copy (`cubic_wrap`).
+    /// 0 for a level that does not wrap.
+    wrap_chunks: std::sync::atomic::AtomicI32,
     /// Makes the streaming of another shard (set where the level's terrain is
     /// built).
     shard_maker: std::sync::OnceLock<ShardMaker>,
@@ -607,7 +612,15 @@ impl CubicLevel {
             vanilla_write: Mutex::new(()),
             shard_maker: std::sync::OnceLock::new(),
             primary_window: std::sync::OnceLock::new(),
+            wrap_chunks: std::sync::atomic::AtomicI32::new(0),
         });
+        if let Some(period) = level.wrap_period() {
+            level.set_wrap_chunks((period / 16) as i32);
+        }
+        // world map wrap hook (earth/worldmap): far nodes are cached by their canonical copy.
+        if let Some(cache) = &level.lod_cache {
+            cache.set_wrap_period(level.wrap_period());
+        }
         level.ring.start(Arc::downgrade(&level));
         Ok(level)
     }
@@ -644,7 +657,7 @@ impl CubicLevel {
     /// chunk and the height to stand at, for a world that is not Hybrid. A
     /// Flat world's is the origin; a Custom world's, the first chunk of a
     /// spiral round it whose surface is above the sea (land); an Earth
-    /// world's, world block (0, 0) ([`Self::earth_spawn_origin`]).
+    /// world's, its origin place ([`Self::earth_spawn_origin`]).
     pub fn spawn_origin(&self) -> Option<((i32, i32), i32)> {
         let generator = &self.wg.generator;
         match self.wg.kind {
@@ -679,15 +692,22 @@ impl CubicLevel {
         }
     }
 
-    /// An Earth world's spawn: the chunk of world block (0, 0) and the height
-    /// to stand at, on the exact surface there, or on the water when the
+    /// An Earth world's spawn: the chunk of the world's origin place (world
+    /// block (0, 0) on a local map, the place's own blocks on the world map,
+    /// [`EarthSettings::origin_block`]) and the height to stand at, on the exact surface there, or on the water when the
     /// origin is under the sea. `None` for the other types. It reads only
     /// tiles that are local or load at once: when the tile at the origin is
     /// neither cached nor downloadable, the error says so (and why), instead
     /// of waiting for it for ever.
     pub fn earth_spawn_origin(&self) -> Option<Result<((i32, i32), i32), String>> {
         let earth = self.wg.generator.earth_generator()?;
-        let (x, z) = (0, 0);
+        // On the world map the place picked for the world is only its spawn; a local map's is block (0, 0).
+        let (x, z) = self
+            .wg
+            .earth
+            .as_ref()
+            .and_then(|e| e.settings.origin_block().ok())
+            .unwrap_or((0, 0));
         let missing = match earth.surface_y(x, z) {
             Ok(surface) => {
                 return Some(Ok((
@@ -806,7 +826,7 @@ impl CubicLevel {
     /// was saved): memory for a flight of a million cubes would otherwise
     /// grow with it.
     pub fn release_cube(&self, pos: SectionPos) {
-        self.clean.lock().unwrap().remove(&pos);
+        self.clean.lock().unwrap().remove(&self.canon(pos));
     }
 
     /// Aims the prefetch ring at the layers around `window` of `columns`
@@ -842,12 +862,46 @@ impl CubicLevel {
     }
 
     /// Cube `pos`'s record: a queued write's, else the disk's.
+    /// A world-map level's cube at `pos` is its canonical copy's record,
+    /// moved to `pos` (`cubic_wrap`, docs/earth.md "World map").
     pub fn read(&self, pos: SectionPos) -> Option<NamedTag> {
-        self.io.read(pos)
+        let (at, dx) = self.canonical(pos);
+        let mut root = self.io.read(at)?;
+        crate::cubic_wrap::relabel_record(&mut root, dx);
+        Some(root)
+    }
+
+    /// Cube `pos`'s canonical copy and the blocks from it to `pos` (a whole
+    /// number of periods; 0 for a canonical cube or a level that does not
+    /// wrap). Everything the level keeps by position is kept there.
+    fn canonical(&self, pos: SectionPos) -> (SectionPos, i32) {
+        match self.wrap_chunks() {
+            Some(period) => crate::cubic_wrap::canonical(pos, period).unwrap_or((pos, 0)),
+            None => (pos, 0),
+        }
+    }
+
+    /// The level's east-west period in chunks, `None` when it does not wrap.
+    fn wrap_chunks(&self) -> Option<i32> {
+        let period = self.wrap_chunks.load(std::sync::atomic::Ordering::Relaxed);
+        (period > 0).then_some(period)
+    }
+
+    /// Makes the level wrap every `period` chunks (even); tests give a
+    /// level that is not Earth's a period.
+    pub(crate) fn set_wrap_chunks(&self, period: i32) {
+        debug_assert!(period > 0 && period % 2 == 0);
+        (self.wrap_chunks).store(period, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `canonical`'s position alone.
+    fn canon(&self, pos: SectionPos) -> SectionPos {
+        self.canonical(pos).0
     }
 
     /// The population flags a record written at `pos` now keeps.
     fn record_flags(&self, pos: SectionPos) -> u8 {
+        let pos = self.canon(pos);
         // The record keeps its population flags whoever writes it.
         match self.pop.flags(pos) {
             Some(flags) => flags,
@@ -871,8 +925,19 @@ impl CubicLevel {
         pos: SectionPos,
         section: Held,
         entities: Vec<Tag>,
-        block_entities: Vec<Tag>,
+        mut block_entities: Vec<Tag>,
     ) {
+        // A world-map level writes the canonical copy (`cubic_wrap`).
+        let (pos, dx) = self.canonical(pos);
+        let mut entities = entities;
+        if dx != 0 {
+            for e in &mut entities {
+                crate::cubic_wrap::relabel_entity(e, -dx);
+            }
+            for be in &mut block_entities {
+                crate::cubic_wrap::relabel_block_entity(be, -dx);
+            }
+        }
         let flags = self.record_flags(pos);
         self.queue_record(
             pos,
@@ -890,7 +955,16 @@ impl CubicLevel {
         );
     }
 
-    fn queue_record(&self, pos: SectionPos, record: Record) {
+    fn queue_record(&self, pos: SectionPos, mut record: Record) {
+        // A world-map level writes the canonical copy (`cubic_wrap`): a
+        // record made at another copy is moved there.
+        let (at, dx) = self.canonical(pos);
+        if dx != 0
+            && let Record::Tag(tag) = &mut record
+        {
+            crate::cubic_wrap::relabel_record(tag, -dx);
+        }
+        let pos = at;
         self.pop.forget(pos);
         if let Some(cache) = &self.lod_cache {
             cache.invalidate(pos);
@@ -904,6 +978,12 @@ impl CubicLevel {
         // once the record can be read, so the ring (one for every shard) does
         // not read the old one again in between.
         self.ring.invalidate(pos);
+        // The ring may hold the cube at a copy a lap away.
+        if let Some(period) = self.wrap_chunks() {
+            for lap in [-1, 1] {
+                (self.ring).invalidate(SectionPos::new(pos.x + lap * period, pos.y, pos.z));
+            }
+        }
         *self.io.queued.0.lock().unwrap() += 1;
         let sent = self
             .send
@@ -938,6 +1018,17 @@ impl CubicLevel {
         done
     }
 
+    /// The east-west period in blocks of a world-map Earth level (`Projection::period`): chunk
+    /// x and x + period / 16 are the same stored column (`world_wrap`). `None` for every other
+    /// level, which does not wrap.
+    pub fn wrap_period(&self) -> Option<i64> {
+        let earth = self.wg.earth.as_ref()?;
+        if !earth.settings.is_world_map() {
+            return None;
+        }
+        earth.settings.projection().ok()?.period()
+    }
+
     /// The level's world type.
     pub fn kind(&self) -> CubicKind {
         self.wg.kind
@@ -967,6 +1058,8 @@ impl CubicLevel {
     /// cubes shared, with the biomes of the biome source. A mixed cube is
     /// kept as its blocks, made into a section when one is asked for.
     fn generate(&self, pos: SectionPos) -> Held {
+        // A world-map level's copies are its canonical cube's (`cubic_wrap`).
+        let pos = self.canon(pos);
         if !horizon_world::cubic::has_cube(pos) {
             return Held::Section(self.air.get_or_init(Default::default).clone());
         }
@@ -1018,6 +1111,7 @@ impl CubicLevel {
 
     /// `terrain_section`, as the cache holds the cube.
     fn terrain_held(&self, pos: SectionPos) -> (Held, bool) {
+        let pos = self.canon(pos);
         if let Some(held) = self.pop.cached(pos) {
             return (held, true);
         }
@@ -1070,7 +1164,7 @@ impl CubicLevel {
             return false;
         };
         let c = piece.bounding_box().center();
-        let pos = SectionPos::new(c[0] >> 4, c[1] >> 4, c[2] >> 4);
+        let pos = self.canon(SectionPos::new(c[0] >> 4, c[1] >> 4, c[2] >> 4));
         let flags = match self.pop.flags(pos) {
             Some(flags) => flags,
             None => {
@@ -1084,6 +1178,7 @@ impl CubicLevel {
 
     /// Whether the population of `p` ran (its record's flag).
     fn is_populated(&self, p: SectionPos) -> bool {
+        let p = self.canon(p);
         let flags = match self.pop.flags(p) {
             Some(flags) => flags,
             None => {
@@ -1115,7 +1210,12 @@ impl CubicLevel {
     /// record flagged populated. Regions that overlap are serialised by the
     /// striped locks, which every population takes in the same order.
     fn populate(&self, p: SectionPos) {
-        let _locks = self.pop.lock_region(p);
+        // A world-map level populates its canonical copy; a region over the
+        // seam reaches cubes of the other side by their copies past it
+        // (`cubic_wrap`), locked by their canonical stripes.
+        let p = self.canon(p);
+        let wrap = self.wrap_chunks();
+        let _locks = self.pop.lock_region_wrapped(p, wrap);
         if self.is_populated(p) {
             return;
         }
@@ -1151,9 +1251,7 @@ impl CubicLevel {
                 continue;
             }
             let own = d == 0;
-            let inside = |x: i32, y: i32, z: i32| {
-                SectionPos::new(x >> 4, y >> 4, z >> 4) == q
-            };
+            let inside = |x: i32, y: i32, z: i32| SectionPos::new(x >> 4, y >> 4, z >> 4) == q;
             let new_block_entities: Vec<Tag> = placed_block_entities
                 .iter()
                 .filter(|(p, _)| inside(p[0], p[1], p[2]))
@@ -1176,9 +1274,10 @@ impl CubicLevel {
             };
             // A plain cube's record is the section a population wrote, with
             // no entities: no need to read it.
-            let plain = self.pop.is_plain(q);
+            let qc = self.canon(q);
+            let plain = self.pop.is_plain(qc);
             let old = if plain { None } else { self.read(q) };
-            let known = self.pop.flags(q).unwrap_or(0);
+            let known = self.pop.flags(qc).unwrap_or(0);
             let flags = if own {
                 let structures = if self.wg.structures.is_some() {
                     STRUCTURES
@@ -1193,7 +1292,7 @@ impl CubicLevel {
             } else {
                 known | PARTIAL
             };
-            self.pop.set_flags(q, flags);
+            self.pop.set_flags(qc, flags);
             let mut entities = old.as_ref().map(record_entities).unwrap_or_default();
             entities.extend(new_entities);
             let mut block_entities = old.as_ref().map(record_block_entities).unwrap_or_default();
@@ -1202,16 +1301,15 @@ impl CubicLevel {
                 block_entities.retain(|old| block_entity_pos(old) != at);
                 block_entities.push(be);
             }
-            let plain =
-                entities.is_empty() && block_entities.is_empty() && !self.is_marker(q.y);
+            let plain = entities.is_empty() && block_entities.is_empty() && !self.is_marker(q.y);
             if !entities.is_empty() {
                 self.note_entities(q, true);
             }
             self.write_cube_later(q, section.clone(), entities, block_entities);
             if plain {
-                self.pop.keep_plain(q, section);
+                self.pop.keep_plain(qc, section);
             } else {
-                self.pop.keep(q, section);
+                self.pop.keep(qc, section);
             }
         }
         self.pop
@@ -1231,7 +1329,7 @@ impl CubicLevel {
         fluid_ticks: &[SavedTick],
     ) {
         let hash = cube_hash(section, block_ticks, fluid_ticks);
-        self.clean.lock().unwrap().insert(pos, hash);
+        self.clean.lock().unwrap().insert(self.canon(pos), hash);
     }
 
     /// The save tables cube records are coded with.
@@ -1288,13 +1386,13 @@ impl CubicLevel {
         if !self.is_vanilla(pos.y) {
             self.ensure_populated_around(pos);
         }
-        if let Some(section) = self.pop.plain_section(pos) {
+        if let Some(section) = self.pop.plain_section(self.canon(pos)) {
             return Some(LoadedCube::empty(pos, section));
         }
         if let Some(root) = self.read(pos)
             && let Some(mut cube) = ctx.decode(&root, pos.y)
         {
-            self.pop.learn_flags(pos, root_flags(&root));
+            self.pop.learn_flags(self.canon(pos), root_flags(&root));
             let entities = record_entities(&root);
             let saved = cube.saved.take();
             let (block_ticks, fluid_ticks) = saved
@@ -1361,6 +1459,7 @@ impl CubicLevel {
     }
 
     fn note_entities(&self, pos: SectionPos, has: bool) {
+        let pos = self.canon(pos);
         let mut set = self.with_entities.lock().unwrap();
         if has {
             set.insert(pos);
@@ -1522,6 +1621,8 @@ impl CubicLevel {
     /// (`Chunk::sky_covered`): from a Hybrid column's vanilla surface (its
     /// marker cube's), from the generator's surface elsewhere (cached).
     pub fn sky_cover(&self, x: i32, z: i32, window: ColumnLayout) -> Option<Arc<[u64; 4]>> {
+        // A world-map column's sky is its canonical copy's (`cubic_wrap`).
+        let x = self.canon(SectionPos::new(x, 0, z)).x;
         let cached = self.surfaces.lock().unwrap().get(&(x, z)).cloned();
         let surface = match cached {
             Some(surface) => surface,
@@ -1596,7 +1697,11 @@ impl CubicLevel {
         for cy in cubes {
             let here = groups.remove(&cy).unwrap_or_default();
             let pos = SectionPos::new(x, cy, z);
-            let known = self.with_entities.lock().unwrap().contains(&pos);
+            let known = self
+                .with_entities
+                .lock()
+                .unwrap()
+                .contains(&self.canon(pos));
             if here.is_empty() && !known {
                 continue;
             }
@@ -1626,7 +1731,11 @@ impl CubicLevel {
         for cy in cubes {
             let here = groups.remove(&cy).unwrap_or_default();
             let pos = SectionPos::new(x, cy, z);
-            let known = self.with_entities.lock().unwrap().contains(&pos);
+            let known = self
+                .with_entities
+                .lock()
+                .unwrap()
+                .contains(&self.canon(pos));
             if here.is_empty() && !known {
                 continue;
             }
@@ -1754,13 +1863,17 @@ impl CubicLevel {
             .any(|(p, _)| p.1 >= low && p.1 < low + 16);
         let (block_ticks, fluid_ticks) = cube_ticks(chunk, cy);
         let hash = cube_hash(section, &block_ticks, &fluid_ticks);
-        let changed = self.clean.lock().unwrap().get(&pos) != Some(&hash);
+        let changed = self.clean.lock().unwrap().get(&self.canon(pos)) != Some(&hash);
         if !changed && !has_block_entities {
             return false;
         }
         let marker = self.is_marker(cy);
         let _edit = self.edit.lock().unwrap();
-        let known = self.with_entities.lock().unwrap().contains(&pos);
+        let known = self
+            .with_entities
+            .lock()
+            .unwrap()
+            .contains(&self.canon(pos));
         let old = (marker || known).then(|| self.read(pos)).flatten();
         let entities = old.as_ref().map(record_entities).unwrap_or_default();
         let mut root = ctx.encode(chunk, s, marker, &entities);
@@ -1772,7 +1885,7 @@ impl CubicLevel {
             map.insert(SURFACE_KEY.into(), surface);
         }
         self.write_later(pos, root);
-        self.clean.lock().unwrap().insert(pos, hash);
+        self.clean.lock().unwrap().insert(self.canon(pos), hash);
         true
     }
 }
@@ -2310,7 +2423,7 @@ pub fn earth_first_window(world_root: &Path) -> Option<(i32, i32)> {
 }
 
 /// [`earth_first_window`] over `store`: the window around `feet` when the
-/// player is known to be there, else around the spawn at world block (0, 0).
+/// player is known to be there, else around the spawn at the world's origin place.
 fn earth_window(
     settings: &horizon_world::cubic::earth::EarthSettings,
     store: Arc<horizon_earth::TileStore>,
@@ -2321,7 +2434,8 @@ fn earth_window(
         None => {
             let field = settings.elevation_field(store).ok()?;
             let zoom = field.zoom_for(settings.metres_per_block);
-            let surface = field.surface_y_blocking(0, 0, zoom).ok()??;
+            let (x, z) = settings.origin_block().ok()?;
+            let surface = field.surface_y_blocking(x, z, zoom).ok()??;
             spawn_height(surface, settings.sea_level_y)
         }
     };
@@ -2515,7 +2629,12 @@ mod tests {
         fn new(name: &str) -> Option<Self> {
             let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES")?);
             let assets = crate::assets::Assets::load(&root).expect("assets");
-            let biomes = Arc::new(Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(root.clone())).expect("biomes"));
+            let biomes = Arc::new(
+                Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+                    root.clone(),
+                ))
+                .expect("biomes"),
+            );
             let tables = Arc::new(SaveTables::new(&assets));
             let dir = std::env::temp_dir().join(format!(
                 "horizon-cubic-{name}-{}-{:?}",
@@ -2562,8 +2681,9 @@ mod tests {
         }
         /// 26.3's generator data, loaded once per process.
         fn data(&self) -> &'static Arc<horizon_world::worldgen::generator::GeneratorData> {
-            static DATA: std::sync::OnceLock<Arc<horizon_world::worldgen::generator::GeneratorData>> =
-                std::sync::OnceLock::new();
+            static DATA: std::sync::OnceLock<
+                Arc<horizon_world::worldgen::generator::GeneratorData>,
+            > = std::sync::OnceLock::new();
             let registry = self.assets.registry;
             DATA.get_or_init(|| {
                 let root = std::path::PathBuf::from(
@@ -3019,6 +3139,90 @@ mod tests {
         }
     }
 
+    /// A world-map level (`cubic_wrap`, docs/earth.md "World map") stores
+    /// one copy of each cube: a cube saved a lap east reads back at its
+    /// canonical position and a lap west, its entities and block entities
+    /// moved with it, and a cube never saved is generated the same at every
+    /// copy. (A test period of 64 chunks over a Custom level.)
+    #[test]
+    fn a_world_map_cube_is_one_stored_cube_at_every_lap() {
+        let Some(f) = Fixture::new("wrap") else {
+            return;
+        };
+        let level = f.level_of(CubicKind::Custom);
+        let period = 64;
+        level.set_wrap_chunks(period);
+        let (x, cy, z) = (2, 1250, 5);
+        let east = x + period;
+        let walker = |bx: f64| {
+            Tag::compound([
+                ("id", Tag::String("minecraft:pig".into())),
+                (
+                    "Pos",
+                    Tag::List(vec![
+                        Tag::Double(bx.to_bits()),
+                        Tag::Double((cy as f64 * 16.0 + 2.0).to_bits()),
+                        Tag::Double((z as f64 * 16.0 + 3.0).to_bits()),
+                    ]),
+                ),
+            ])
+        };
+        let pos_x = |e: &Tag| match e.get("Pos") {
+            Some(Tag::List(p)) => match p[0] {
+                Tag::Double(bits) => f64::from_bits(bits),
+                _ => f64::NAN,
+            },
+            _ => f64::NAN,
+        };
+        // Saved a lap east: blocks, then an entity in it.
+        let mut cube = Chunk::with_layout(east, z, ColumnLayout::window(cy * 16, 16));
+        cube.sections[0] = f.uniform("minecraft:stone");
+        assert!(level.save_cube(&cube, cy));
+        level.save_cube_entities(
+            SectionPos::new(east, cy, z),
+            vec![walker(east as f64 * 16.0 + 4.5)],
+        );
+        level.flush();
+        // One record, at the canonical copy, with its entity there.
+        assert!(level.io.read(SectionPos::new(east, cy, z)).is_none());
+        let stored = level
+            .io
+            .read(SectionPos::new(x, cy, z))
+            .expect("canonical record");
+        assert_eq!(pos_x(&record_entities(&stored)[0]), x as f64 * 16.0 + 4.5);
+        let stone = f.state("minecraft:stone");
+        for (at, lap) in [(x, 0), (east, 1), (x - period, -1)] {
+            let loaded = level.make_cube(SectionPos::new(at, cy, z));
+            assert_eq!(loaded.pos, SectionPos::new(at, cy, z));
+            assert_eq!(loaded.section.blocks.uniform(), Some(stone), "lap {lap}");
+            assert_eq!(loaded.entities.len(), 1, "lap {lap}");
+            assert_eq!(
+                pos_x(&loaded.entities[0]),
+                at as f64 * 16.0 + 4.5,
+                "lap {lap}"
+            );
+        }
+        // Saved at the canonical copy, read a lap east.
+        let mut cube = Chunk::with_layout(x, z, ColumnLayout::window((cy + 1) * 16, 16));
+        cube.sections[0] = f.uniform("minecraft:dirt");
+        assert!(level.save_cube(&cube, cy + 1));
+        level.flush();
+        let east_cube = level.make_cube(SectionPos::new(east, cy + 1, z));
+        assert_eq!(
+            east_cube.section.blocks.uniform(),
+            Some(f.state("minecraft:dirt"))
+        );
+        // A cube never saved is the generator's, the same at every lap.
+        let near_surface = |at: i32| level.make_cube(SectionPos::new(at, 4, z)).section;
+        assert!(near_surface(x).same_as(&near_surface(east)));
+        assert!(near_surface(x).same_as(&near_surface(x - period)));
+        // A seam column's two sides are neighbours: the cube west of the
+        // seam (x = period / 2 - 1) and its east neighbour (a copy of
+        // -period / 2) are both made, and the east one is the west edge's.
+        let edge = level.make_cube(SectionPos::new(period / 2, 4, z)).section;
+        assert!(edge.same_as(&near_surface(-period / 2)));
+    }
+
     /// Two players at y 0 and y 20,000 are two shards over one level: each
     /// column is made from the cubes of its own window, from the same store.
     #[test]
@@ -3334,9 +3538,26 @@ mod tests {
         }
         // What only the village builds, by name.
         let built = |name: &str| {
-            ["planks", "door", "dirt_path", "lantern", "bell", "chest", "bed", "glass", "stairs", "slab", "cobblestone", "stripped", "fence", "farmland", "hay_block", "torch"]
-                .iter()
-                .any(|k| name.contains(k))
+            [
+                "planks",
+                "door",
+                "dirt_path",
+                "lantern",
+                "bell",
+                "chest",
+                "bed",
+                "glass",
+                "stairs",
+                "slab",
+                "cobblestone",
+                "stripped",
+                "fence",
+                "farmland",
+                "hay_block",
+                "torch",
+            ]
+            .iter()
+            .any(|k| name.contains(k))
         };
         let registry = f.assets.registry;
         let made = |level: &CubicLevel, order: &[SectionPos]| {
@@ -3354,7 +3575,11 @@ mod tests {
                         .state(horizon_world::registry::BlockStateId(s))
                         .map_or("", |st| st.name.as_str());
                     if built(name) {
-                        let at = (p.x * 16 + (i & 15) as i32, p.y * 16 + (i >> 8) as i32, p.z * 16 + (i >> 4 & 15) as i32);
+                        let at = (
+                            p.x * 16 + (i & 15) as i32,
+                            p.y * 16 + (i >> 8) as i32,
+                            p.z * 16 + (i >> 4 & 15) as i32,
+                        );
                         blocks.insert((at, s));
                     }
                 }
@@ -3365,7 +3590,12 @@ mod tests {
         let b = g.level_with_data(CubicKind::Custom, String::new());
         cubes.reverse();
         let (backward, backward_be, _) = made(&b, &cubes);
-        assert!(!forward.is_empty(), "{} at {:?}: nothing built", village.name, c);
+        assert!(
+            !forward.is_empty(),
+            "{} at {:?}: nothing built",
+            village.name,
+            c
+        );
         assert!(
             forward_be.len() + entities > 0,
             "{} at {:?}: no block entity or entity",
@@ -3373,7 +3603,13 @@ mod tests {
             c
         );
         let only: Vec<_> = forward.symmetric_difference(&backward).take(8).collect();
-        assert!(only.is_empty(), "{} at {:?}: {} building blocks differ, e.g. {only:?}", village.name, c, forward.symmetric_difference(&backward).count());
+        assert!(
+            only.is_empty(),
+            "{} at {:?}: {} building blocks differ, e.g. {only:?}",
+            village.name,
+            c,
+            forward.symmetric_difference(&backward).count()
+        );
         assert_eq!(forward_be, backward_be, "{} at {:?}", village.name, c);
         drop((a, b));
         let _ = std::fs::remove_dir_all(&f.dir);
@@ -3786,7 +4022,10 @@ mod tests {
         let level = f.level_with_data(CubicKind::Custom, s.to_json_compact());
         assert!(level.generation().structures.is_none());
         let on = f.level_with_data(CubicKind::Custom, String::new());
-        assert!(on.generation().structures.is_some(), "the defaults have structures");
+        assert!(
+            on.generation().structures.is_some(),
+            "the defaults have structures"
+        );
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
@@ -3819,7 +4058,10 @@ mod tests {
                 let tops = g.chunk_tops(312 + (i % 4), 437 + (i / 4));
                 sum += tops.iter().map(|&t| i64::from(t.max(0))).sum::<i64>();
             }
-            println!("chunk_tops: {:.1} us per column (sum {sum})", t.elapsed().as_secs_f64() * 1e6 / 4096.0);
+            println!(
+                "chunk_tops: {:.1} us per column (sum {sum})",
+                t.elapsed().as_secs_f64() * 1e6 / 4096.0
+            );
         }
         let r: i32 = std::env::var("HORIZON_STRUCTURE_PROBE")
             .ok()
@@ -3827,7 +4069,11 @@ mod tests {
             .unwrap_or(1024);
         let t = std::time::Instant::now();
         let mut starts = structures.touching([-r, -r], [r, r]);
-        println!("{} starts within {r} blocks ({:.2} s)", starts.len(), t.elapsed().as_secs_f64());
+        println!(
+            "{} starts within {r} blocks ({:.2} s)",
+            starts.len(),
+            t.elapsed().as_secs_f64()
+        );
         starts.sort_by_key(|s| {
             let c = s.bounding_box.center();
             i64::from(c[0]).pow(2) + i64::from(c[2]).pow(2)
@@ -3859,7 +4105,10 @@ mod tests {
             return;
         };
         let b = target.bounding_box;
-        println!("making the cubes of {} at {:?}..{:?}", target.name, b.min, b.max);
+        println!(
+            "making the cubes of {} at {:?}..{:?}",
+            target.name, b.min, b.max
+        );
         let t = std::time::Instant::now();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut block_entities = 0;
@@ -3915,7 +4164,9 @@ mod tests {
             .collect();
         let (r, y0, y1, threads) = (v[0], v[1], v[2], v[3].max(1) as usize);
         let settings = std::env::var_os("HORIZON_CUBE_BENCH_SETTINGS")
-            .map(|p| std::fs::read_to_string(p).expect("HORIZON_CUBE_BENCH_SETTINGS: a readable file"))
+            .map(|p| {
+                std::fs::read_to_string(p).expect("HORIZON_CUBE_BENCH_SETTINGS: a readable file")
+            })
             .unwrap_or_default();
         // `HORIZON_CUBE_BENCH_NO_STRUCTURES`: the preset with every structure
         // set off (to see what structures cost).
@@ -3971,7 +4222,11 @@ mod tests {
                 }
                 columns
                     .into_iter()
-                    .map(|(x, z)| (0..per_column).map(|y| y * side * side + z * side + x).collect())
+                    .map(|(x, z)| {
+                        (0..per_column)
+                            .map(|y| y * side * side + z * side + x)
+                            .collect()
+                    })
                     .collect()
             } else {
                 (0..cubes.len()).map(|i| vec![i]).collect()
@@ -3982,10 +4237,14 @@ mod tests {
                 (0..cubes.len()).map(|_| Mutex::new(None)).collect();
             std::thread::scope(|scope| {
                 for _ in 0..threads {
-                    scope.spawn(|| loop {
-                        let Some(job) = jobs.lock().unwrap().pop() else { break };
-                        for i in job {
-                            *slots[i].lock().unwrap() = Some(level.make_cube(cubes[i]));
+                    scope.spawn(|| {
+                        loop {
+                            let Some(job) = jobs.lock().unwrap().pop() else {
+                                break;
+                            };
+                            for i in job {
+                                *slots[i].lock().unwrap() = Some(level.make_cube(cubes[i]));
+                            }
                         }
                     });
                 }
@@ -4057,7 +4316,7 @@ mod tests {
         // A 1 block per metre world whose origin stands about 8,700 m up.
         let summit =
             |lat: f64, lon: f64| 8700.0 + 20.0 * (lat * 2000.0).sin() + 10.0 * (lon * 3000.0).cos();
-        let mut settings = EarthSettings::at(27.9881, 86.925);
+        let mut settings = EarthSettings::local_at(27.9881, 86.925);
         settings.metres_per_block = 1.0;
         let store = synthetic_store(
             "summit",
@@ -4090,7 +4349,7 @@ mod tests {
     #[test]
     fn a_new_earth_world_over_a_sunken_origin_opens_its_window_on_the_water() {
         use horizon_world::cubic::earth::EarthSettings;
-        let mut settings = EarthSettings::at(10.0, 20.0);
+        let mut settings = EarthSettings::local_at(10.0, 20.0);
         // The sea is high up and the sea floor 200 m under it: the player stands on the water.
         settings.sea_level_y = 5000;
         let store = synthetic_store(
@@ -4111,7 +4370,7 @@ mod tests {
         fetcher.fail_with(Some(horizon_earth::FetchError::Other("no network".into())));
         let store = synthetic_store("offline", fetcher);
         assert_eq!(
-            earth_window(&EarthSettings::at(46.0, 7.5), store, None),
+            earth_window(&EarthSettings::local_at(46.0, 7.5), store, None),
             None
         );
     }
@@ -4123,7 +4382,7 @@ mod tests {
             "player",
             Arc::new(horizon_earth::testing::MemoryFetcher::new(|_, _| 300.0)),
         );
-        let window = earth_window(&EarthSettings::at(46.0, 7.5), store, Some(1234)).unwrap();
+        let window = earth_window(&EarthSettings::local_at(46.0, 7.5), store, Some(1234)).unwrap();
         let (low, high) = blocks_held(window);
         assert!(low <= 1234 && 1234 <= high);
         assert_eq!(
@@ -4177,7 +4436,7 @@ mod tests {
     }
 
     fn earth_settings() -> EarthSettings {
-        let mut s = EarthSettings::at(46.0, 7.5);
+        let mut s = EarthSettings::local_at(46.0, 7.5);
         s.metres_per_block = 2.0;
         s.sea_level_y = 63;
         s
@@ -4218,13 +4477,39 @@ mod tests {
     }
 
     #[test]
+    fn a_world_map_level_spawns_at_the_picked_place_not_at_block_zero() {
+        let Some(f) = Fixture::new("earth-worldmap-spawn") else {
+            return;
+        };
+        let settings = EarthSettings {
+            map: horizon_world::cubic::earth::EarthMap::World,
+            ..earth_settings()
+        };
+        // The place's own blocks on the one map: x = R lon, z = -R lat.
+        let r = horizon_earth::WorldMap::new(2.0).radius_blocks();
+        let (px, pz) = (
+            (r * 7.5f64.to_radians()).floor() as i32,
+            (-r * 46.0f64.to_radians()).floor() as i32,
+        );
+        assert_eq!(settings.origin_block().unwrap(), (px, pz));
+        let level = f.earth_level(&settings, Arc::new(MemoryFetcher::new(hills)));
+        let ((cx, cz), y) = level.spawn_origin().expect("a spawn");
+        assert_eq!((cx, cz), (px >> 4, pz >> 4));
+        let surface = origin_surface();
+        assert!(
+            (y - 1 - surface).abs() <= 2,
+            "the player stands at {y}, over a surface near {surface}"
+        );
+    }
+
+    #[test]
     fn an_earth_spawn_high_up_stands_on_the_ground_inside_the_first_window() {
         let Some(f) = Fixture::new("earth-high-spawn") else {
             return;
         };
         let summit =
             |lat: f64, lon: f64| 8700.0 + 20.0 * (lat * 2000.0).sin() + 10.0 * (lon * 3000.0).cos();
-        let mut settings = EarthSettings::at(27.9881, 86.925);
+        let mut settings = EarthSettings::local_at(27.9881, 86.925);
         settings.metres_per_block = 1.0;
         let level = f.earth_level(&settings, Arc::new(MemoryFetcher::new(summit)));
         let (_, y) = level.spawn_origin().expect("a spawn");
@@ -4300,7 +4585,10 @@ mod tests {
         };
         let at = SectionPos::new(300, 3, 300);
         let cube = level.make_cube(at);
-        assert!(!level.generation_cancelled(), "the cube waited for its tile");
+        assert!(
+            !level.generation_cancelled(),
+            "the cube waited for its tile"
+        );
         assert!(cube.generated);
         assert_eq!(block_at(&level, 4800, 50, 4800), f.state("minecraft:water"));
         drop(watchdog);
@@ -4409,7 +4697,8 @@ mod tests {
     }
 
     #[test]
-    fn an_earth_world_with_vegetation_grows_trees_on_tree_cover_and_one_without_the_key_grows_none() {
+    fn an_earth_world_with_vegetation_grows_trees_on_tree_cover_and_one_without_the_key_grows_none()
+    {
         use horizon_earth::testing::MemoryLandCover;
         use horizon_earth::{LandCoverStore, WorldCoverFile};
         let Some(f) = Fixture::new("earth-trees") else {
@@ -4441,9 +4730,16 @@ mod tests {
             Some(f.data()),
         );
         assert!(level.generation().vegetation.is_some());
-        assert!(level.generation().needs_population(SectionPos::new(0, 5, 0)));
+        assert!(
+            level
+                .generation()
+                .needs_population(SectionPos::new(0, 5, 0))
+        );
         let forest = tree_blocks(&f, &level);
-        assert!(forest > 50, "a forest grows trees: {forest} log and leaf blocks");
+        assert!(
+            forest > 50,
+            "a forest grows trees: {forest} log and leaf blocks"
+        );
         drop(level);
         // The same forest in a world whose file has no `vegetation` key: nothing to populate.
         let Some(g) = Fixture::new("earth-no-trees") else {
@@ -4458,7 +4754,11 @@ mod tests {
             Some(g.data()),
         );
         assert!(level.generation().vegetation.is_none());
-        assert!(!level.generation().needs_population(SectionPos::new(0, 5, 0)));
+        assert!(
+            !level
+                .generation()
+                .needs_population(SectionPos::new(0, 5, 0))
+        );
         assert_eq!(tree_blocks(&g, &level), 0);
         // Vegetation without land cover grows nothing, and the settings in force say so (the far-view key).
         let Some(h) = Fixture::new("earth-no-land") else {
@@ -4466,7 +4766,12 @@ mod tests {
         };
         let mut no_land = earth_settings();
         no_land.vegetation = true;
-        let level = h.earth_level_with(&no_land, Arc::new(MemoryFetcher::new(hills)), None, Some(h.data()));
+        let level = h.earth_level_with(
+            &no_land,
+            Arc::new(MemoryFetcher::new(hills)),
+            None,
+            Some(h.data()),
+        );
         assert!(level.generation().vegetation.is_none());
         let earth = level.generation().earth.as_ref().unwrap();
         assert!(!earth.settings.vegetation);
@@ -4475,7 +4780,12 @@ mod tests {
             return;
         };
         no_land.snow = true;
-        let level = i.earth_level_with(&no_land, Arc::new(MemoryFetcher::new(hills)), None, Some(i.data()));
+        let level = i.earth_level_with(
+            &no_land,
+            Arc::new(MemoryFetcher::new(hills)),
+            None,
+            Some(i.data()),
+        );
         assert!(!level.generation().earth.as_ref().unwrap().settings.snow);
     }
 
@@ -4503,7 +4813,8 @@ mod tests {
     }
 
     #[test]
-    fn an_earth_world_with_snow_covers_a_cold_forest_and_one_without_the_key_or_in_a_warm_place_has_none() {
+    fn an_earth_world_with_snow_covers_a_cold_forest_and_one_without_the_key_or_in_a_warm_place_has_none()
+     {
         use horizon_earth::testing::MemoryLandCover;
         use horizon_earth::{LandCoverStore, WorldCoverFile};
         let Some(f) = Fixture::new("earth-snow") else {
@@ -4511,7 +4822,7 @@ mod tests {
         };
         // Tree cover at `lat` (70 degrees north is snowy taiga, 46 a forest), with `snow` as asked.
         let make = |f: &Fixture, lat: f64, snow: bool| {
-            let mut settings = EarthSettings::at(lat, 7.5);
+            let mut settings = EarthSettings::local_at(lat, 7.5);
             settings.metres_per_block = 2.0;
             settings.sea_level_y = 63;
             settings.land_cover = true;
@@ -4526,11 +4837,19 @@ mod tests {
             let fetcher: Arc<dyn horizon_earth::LandCoverFetcher> = Arc::new(land);
             let source = settings
                 .land_cover_source(
-                    Arc::new(LandCoverStore::new(f.dir.join(format!("land-{lat}-{snow}")), 64)),
+                    Arc::new(LandCoverStore::new(
+                        f.dir.join(format!("land-{lat}-{snow}")),
+                        64,
+                    )),
                     fetcher,
                 )
                 .unwrap();
-            f.earth_level_with(&settings, Arc::new(MemoryFetcher::new(hills)), Some(source), Some(f.data()))
+            f.earth_level_with(
+                &settings,
+                Arc::new(MemoryFetcher::new(hills)),
+                Some(source),
+                Some(f.data()),
+            )
         };
         // Snow on: the layer lies on the ground and the spruces, and the settings in force keep the key.
         let level = make(&f, 70.0, true);

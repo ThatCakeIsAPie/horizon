@@ -55,6 +55,7 @@ mod raw_inbox;
 mod selector_sync;
 mod spawn_info;
 pub(super) mod terrain;
+mod world_wrap;
 use advancements::AdvancementOwners;
 use chat::yellow_names;
 pub use pending_move::{
@@ -1136,9 +1137,7 @@ impl Hub {
     }
     /// How many passes the level in place's entity tracking has run (None before its first).
     pub fn tracking_ticks(&self) -> Option<u32> {
-        self.entities
-            .get(&self.level_key())
-            .map(Entities::ticks)
+        self.entities.get(&self.level_key()).map(Entities::ticks)
     }
     /// Whether a guest is sent the level in place: the players placed in it, and
     /// the held ones, which look at it without being part of it (in a cubic

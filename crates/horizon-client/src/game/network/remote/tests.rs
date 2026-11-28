@@ -4270,7 +4270,11 @@ fn a_passenger_set_seats_as_the_list_scan_did() {
     let mut seated = start();
     super::seat_passengers(&mut seated, 40, &[1, 4, 4, 99, -5, 3]);
     assert_eq!(seated[&2].vehicle, None);
-    assert!([1, 3, 4, -5].iter().all(|id| seated[id].vehicle == Some(40)));
+    assert!(
+        [1, 3, 4, -5]
+            .iter()
+            .all(|id| seated[id].vehicle == Some(40))
+    );
 }
 /// `ClientboundSoundEntityPacket`: the sound is heard where the entity it
 /// names is — the local player included, which is no tracked entity — and
@@ -4838,9 +4842,17 @@ fn an_unfocused_window_waits_for_the_loading_screen_to_pause() {
             .start_client_load(0, Reason::Other);
         game.focus_lost = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         game.pause_if_inactive();
-        assert_eq!(game.screen, crate::game::Screen::Playing, "loading screen up");
+        assert_eq!(
+            game.screen,
+            crate::game::Screen::Playing,
+            "loading screen up"
+        );
         game.remote.as_mut().unwrap().level_load.finish();
         game.pause_if_inactive();
-        assert_eq!(game.screen, crate::game::Screen::Paused, "loading screen closed");
+        assert_eq!(
+            game.screen,
+            crate::game::Screen::Paused,
+            "loading screen closed"
+        );
     });
 }

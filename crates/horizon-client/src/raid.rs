@@ -1062,6 +1062,14 @@ pub fn raid_center(omen_pos: [i32; 3], village_pois: &[[i32; 3]]) -> [i32; 3] {
 // ------------------------------------------------------------------ codec
 
 impl Raid {
+    /// The world map's wrap: the raid's centre and the place its wave spawns at, `dx` blocks
+    /// along x.
+    pub fn shift_x(&mut self, dx: i32) {
+        self.center[0] = self.center[0].wrapping_add(dx);
+        if let Some(at) = &mut self.wave_spawn_pos {
+            at[0] = at[0].wrapping_add(dx);
+        }
+    }
     /// `Raid.MAP_CODEC` fields.
     pub fn to_nbt(&self) -> Tag {
         Tag::compound([

@@ -7,7 +7,7 @@ use horizon_earth::{LandClass, Lookup};
 const FILE: WorldCoverFile = WorldCoverFile { south: 45, west: 6 };
 
 fn settings(land: bool, allow: bool) -> EarthSettings {
-    let mut s = EarthSettings::at(46.0, 7.5);
+    let mut s = EarthSettings::local_at(46.0, 7.5);
     s.land_cover = land;
     s.allow_downloads = allow;
     s
@@ -47,11 +47,7 @@ fn serve(file: &'static [u8]) -> Server {
 }
 
 fn fetcher(server: &Server) -> HttpLandCover {
-    HttpLandCover::new(
-        &settings(true, true),
-        Some(&server.template("/")),
-        &local(),
-    )
+    HttpLandCover::new(&settings(true, true), Some(&server.template("/")), &local())
 }
 
 fn range(offset: u64, len: u64) -> ByteRange {
@@ -84,9 +80,14 @@ fn a_range_is_asked_for_with_the_range_header_and_the_dataset_path_and_nothing_e
         })
     );
     let lower: Vec<String> = headers.iter().map(|h| h.to_ascii_lowercase()).collect();
-    assert!(lower.contains(&"range: bytes=10-29".to_owned()), "{lower:?}");
     assert!(
-        lower.contains(&format!("user-agent: horizon/{}", horizon_core::release::VERSION).to_owned()),
+        lower.contains(&"range: bytes=10-29".to_owned()),
+        "{lower:?}"
+    );
+    assert!(
+        lower.contains(
+            &format!("user-agent: horizon/{}", horizon_core::release::VERSION).to_owned()
+        ),
         "{lower:?}"
     );
     for h in &lower {
@@ -142,10 +143,25 @@ fn nothing_is_requested_unless_the_world_allows_downloads_and_the_host_is_approv
     let server = serve(&BYTES);
     let base = server.template("/");
     let cases = [
-        ("land cover off", settings(false, true), Some(base.as_str()), local()),
-        ("downloads off", settings(true, false), Some(base.as_str()), local()),
+        (
+            "land cover off",
+            settings(false, true),
+            Some(base.as_str()),
+            local(),
+        ),
+        (
+            "downloads off",
+            settings(true, false),
+            Some(base.as_str()),
+            local(),
+        ),
         ("no address", settings(true, true), None, local()),
-        ("not approved", settings(true, true), Some(base.as_str()), Approved::of(&[])),
+        (
+            "not approved",
+            settings(true, true),
+            Some(base.as_str()),
+            Approved::of(&[]),
+        ),
         (
             "http to another host",
             settings(true, true),
@@ -171,7 +187,10 @@ fn a_redirect_leads_only_to_an_approved_host() {
     let target = serve(&BYTES);
     let there = target.template("/");
     // The same machine under another name is another host: `localhost` is not approved.
-    let to = format!("{}v200/2021/map/x.tif", there.replace("127.0.0.1", "localhost"));
+    let to = format!(
+        "{}v200/2021/map/x.tif",
+        there.replace("127.0.0.1", "localhost")
+    );
     let server = Server::start(move |_| Reply::Redirect(to.clone()));
     let err = fetcher(&server).fetch(FILE, range(0, 10)).unwrap_err();
     assert!(matches!(err, FetchError::Refused(_)), "{err:?}");
@@ -207,7 +226,11 @@ fn only_a_few_requests_are_in_flight_at_once() {
     for t in threads {
         assert!(t.join().unwrap().is_some());
     }
-    assert!(most.load(Ordering::SeqCst) <= 2, "{}", most.load(Ordering::SeqCst));
+    assert!(
+        most.load(Ordering::SeqCst) <= 2,
+        "{}",
+        most.load(Ordering::SeqCst)
+    );
 }
 
 #[test]
@@ -237,9 +260,18 @@ fn a_world_whose_host_is_not_approved_has_no_land_source_and_says_why() {
     let refused = open(&Approved::of(&["tiles.example.com"]));
     assert!(refused.source.is_none());
     assert!(refused.why_not.unwrap().contains("bucket.example.org"));
-    assert!(open(&Approved::of(&["bucket.example.org"])).source.is_some());
+    assert!(
+        open(&Approved::of(&["bucket.example.org"]))
+            .source
+            .is_some()
+    );
     // A world that does not ask for land cover gets none without a word.
-    let off = open_with(&settings(false, true), dir.path(), Some("https://bucket.example.org/"), &Approved::of(&["bucket.example.org"]));
+    let off = open_with(
+        &settings(false, true),
+        dir.path(),
+        Some("https://bucket.example.org/"),
+        &Approved::of(&["bucket.example.org"]),
+    );
     assert!(off.source.is_none());
 }
 
@@ -258,14 +290,9 @@ fn a_second_run_at_the_same_place_makes_no_request() {
     let dir = TempDir::new();
     let base = server.template("/");
     let run = || {
-        open_with(
-            &settings(true, true),
-            dir.path(),
-            Some(&base),
-            &local(),
-        )
-        .source
-        .unwrap()
+        open_with(&settings(true, true), dir.path(), Some(&base), &local())
+            .source
+            .unwrap()
     };
     let first = run();
     let class = first.class_at_blocking(0.5, 0.5, 1.0).unwrap();

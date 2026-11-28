@@ -561,6 +561,18 @@ pub struct PlayerMotion {
     pub collision_exclusions: horizon_world::collision_exclusions::CollisionExclusions,
 }
 impl PlayerMotion {
+    /// Moves the body `dx` blocks along x (a world-map wrap, `horizon:cubic_wrap`): its position, the
+    /// last tick's, and the blocks it remembers touching. Velocity and everything relative stay.
+    pub fn shift_x(&mut self, dx: i32) {
+        self.position.x += f64::from(dx);
+        self.old_position.x += f64::from(dx);
+        if let Some((_, pos, _)) = self.block_landing.as_mut() {
+            pos.x += dx;
+        }
+        if let Some(pos) = self.last_climbable.as_mut() {
+            pos.x += dx;
+        }
+    }
     /// `ServerGamePacketListenerImpl.handleMovePlayer`: the movement the client
     /// sent is the server copy's own delta movement. A glide's wall hit reads it
     /// as the speed the glide had (`LivingEntity.handleFallFlyingCollisions`'s
@@ -984,6 +996,20 @@ enum TickInput {
     PreparedLocal { direction: [f32; 2], jumping: bool },
 }
 impl MotionWorld<'_, '_, '_> {
+    /// How much faster than its abilities' speed the player flies ([`crate::altitude_flight`]): 1 outside
+    /// cubic levels and near the ground, growing with the height above the ground of a cubic level.
+    pub(crate) fn altitude_flight_scale(&self) -> f32 {
+        if !self.scene.shape.cubic || !self.player.flying {
+            return 1.0;
+        }
+        let p = self.player.position;
+        let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+        let air = self.scene.air;
+        let top = self.scene.motion_blocking(x, z, |b| b != air);
+        let loaded = (top > self.scene.layout().min_y()).then_some(top);
+        let ground = crate::altitude_flight::ground_y(loaded, 0);
+        crate::altitude_flight::flight_speed_scale(p.y - f64::from(ground))
+    }
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(
             CollisionEntity {
@@ -1170,7 +1196,15 @@ impl MotionWorld<'_, '_, '_> {
             // Vertical flight: jump up, shift down, three times the flying speed.
             let ya = i32::from(jumping) - i32::from(self.player.shift_key_down);
             if ya != 0 {
-                self.player.velocity.y += f64::from(ya as f32 * self.player.flying_speed * 3.0);
+                let scale = self.altitude_flight_scale();
+                self.player.velocity.y +=
+                    f64::from(ya as f32 * self.player.flying_speed * 3.0 * scale);
+            }
+            // A cubic level's sky ends under the top of the cube range.
+            if self.scene.shape.cubic {
+                let y = self.player.position.y;
+                self.player.velocity.y =
+                    crate::altitude_flight::capped_climb(y, self.player.velocity.y);
             }
         }
         // LocalPlayer.aiStep: a player inside a block is nudged out of it.

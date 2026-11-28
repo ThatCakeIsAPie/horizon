@@ -476,10 +476,12 @@ pub struct EarthTiles {
 pub fn open(settings: &EarthSettings, root: &Path) -> EarthTiles {
     let mut tiles = open_with(settings, root, &Approved::for_player());
     if settings.land_cover {
-        tiles.land = crate::earth_landnet::open(settings, &crate::earth_landnet::cache_root()).source;
+        tiles.land =
+            crate::earth_landnet::open(settings, &crate::earth_landnet::cache_root()).source;
     }
     if settings.land_cover && settings.climate && tiles.land.is_some() {
-        tiles.climate = crate::earth_climatenet::open(settings, &crate::earth_climatenet::cache_root());
+        tiles.climate =
+            crate::earth_climatenet::open(settings, &crate::earth_climatenet::cache_root());
     }
     tiles
 }

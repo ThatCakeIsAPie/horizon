@@ -102,6 +102,26 @@ impl Default for Navigation {
     }
 }
 impl Navigation {
+    /// The world map's wrap: what the navigation names by place, `dx` blocks along x: the path
+    /// (nodes and target), the target block, where it last made progress, the node its timeout
+    /// counts for and the block a wall climber heads for. Timers and counters are not places.
+    pub fn shift_x(&mut self, dx: i32) {
+        if let Some(path) = &mut self.path {
+            path.shift_x(dx);
+        }
+        if let Some(target) = &mut self.target_pos {
+            target[0] = target[0].wrapping_add(dx);
+        }
+        self.last_stuck_pos.x += f64::from(dx);
+        if self.timeout_node != [0; 3] {
+            self.timeout_node[0] = self.timeout_node[0].wrapping_add(dx);
+        }
+        if let Some(to) = &mut self.climb_to {
+            to[0] = to[0].wrapping_add(dx);
+        }
+    }
+}
+impl Navigation {
     pub fn is_done(&self) -> bool {
         self.path.as_ref().is_none_or(Path::is_done)
     }

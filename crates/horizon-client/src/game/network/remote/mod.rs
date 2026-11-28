@@ -96,6 +96,7 @@ pub(super) use super::villager_client::builtin_registries;
 
 mod chat_queue;
 mod cubic_window;
+mod wrap;
 
 /// `ChatType`'s two decorations: how a message shows in the chat, and what the narrator says of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2481,6 +2482,8 @@ mod attachment_query_tests;
 mod passage_cross_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod wrap_tests;
 
 #[cfg(test)]
 mod movement_input_tests;

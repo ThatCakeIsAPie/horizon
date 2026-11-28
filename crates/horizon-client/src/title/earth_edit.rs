@@ -52,7 +52,7 @@ mod tests {
             true,
             "https://tiles.example.com/{z}/{x}/{y}.png",
         );
-        let mut settings = horizon_world::cubic::earth::EarthSettings::at(1.0, 2.0);
+        let mut settings = horizon_world::cubic::earth::EarthSettings::local_at(1.0, 2.0);
         settings.tile_url = "https://tiles.example.com/{z}/{x}/{y}.png".into();
         settings.allow_downloads = true;
         settings.land_cover = true;
