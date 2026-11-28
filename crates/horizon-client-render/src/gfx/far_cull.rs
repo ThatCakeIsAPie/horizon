@@ -374,9 +374,16 @@ impl FarRecords {
         match (class, tile) {
             (FarClass::Gpu, Some(tile)) => {
                 self.cpu.remove(&key);
-                let record = Record::of(key, tile);
-                let layers = &*tile.drawn().animated_layers;
-                self.set(key, record, layers);
+                // A mesh of translucent quads alone (water over nothing solid, the split arena)
+                // holds no page of the section arena: its page is a stand-in 0 that may not be
+                // live, so it gets no record (the pass would bind that page).
+                if tile.drawn().solid == 0 {
+                    self.remove(key);
+                } else {
+                    let record = Record::of(key, tile);
+                    let layers = &*tile.drawn().animated_layers;
+                    self.set(key, record, layers);
+                }
                 if tile.drawn().sorted_indices.is_some() {
                     self.water.insert(key);
                 } else {
@@ -1129,6 +1136,10 @@ impl FarCull {
         }
         pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
         for &(page, first, size) in &self.pages {
+            // A page the arena returned since the records were read: nothing of it to draw.
+            if !arena.has_page(page) {
+                continue;
+            }
             if let Some(group) = group(page) {
                 pass.set_bind_group(1, group, &[]);
             } else {
