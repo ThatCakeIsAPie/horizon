@@ -67,6 +67,23 @@ impl DecorationOrder {
 
     /// Rank a chunk that no ticket reached (forced or extra areas), after
     /// every ranked one.
+    /// The world map's wrap (`world_wrap`): the ranks of the chunks `moved` picks go `dcx`
+    /// along x, where they were. Overlapping sources and destinations are fine.
+    pub fn shift_columns(&mut self, dcx: i32, moved: impl Fn(i32, i32) -> bool) {
+        let gone: Vec<((i32, i32), u64)> = self
+            .rank
+            .iter()
+            .filter(|((x, z), _)| moved(*x, *z))
+            .map(|(key, rank)| (*key, *rank))
+            .collect();
+        for (key, _) in &gone {
+            self.rank.remove(key);
+        }
+        for ((x, z), rank) in gone {
+            self.rank.insert((x + dcx, z), rank);
+        }
+    }
+
     pub fn rank_or_append(&mut self, x: i32, z: i32) -> u64 {
         let next = &mut self.next;
         *self.rank.entry((x, z)).or_insert_with(|| {

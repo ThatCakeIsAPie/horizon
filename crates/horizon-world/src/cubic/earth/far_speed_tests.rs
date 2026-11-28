@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use horizon_core::position::SectionPos;
 use horizon_earth::testing::{MemoryClimate, SMALL_CLIMATE_GRID, TempDir};
 use horizon_earth::{ClimateFetcher, ClimateStore, ClimateVar};
-use horizon_core::position::SectionPos;
 
 use super::biome::Biome;
 use super::far::NodeColumns;
@@ -44,7 +44,7 @@ fn class(lat: f64, lon: f64) -> u8 {
 /// The mixed world with a climate of mean `t` C and `rain` mm (varying a little over the map), and what it takes
 /// to load what a read lacks.
 fn world(t: f32, rain: u16) -> (LandRig, Arc<EarthGenerator>, TempDir) {
-    let mut rig = LandRig::new(EarthSettings::at(LAT0, LON0), elevation, class);
+    let mut rig = LandRig::new(EarthSettings::local_at(LAT0, LON0), elevation, class);
     rig.settings.climate = true;
     let climate = Arc::new(
         MemoryClimate::new()
@@ -315,7 +315,9 @@ impl MockWindowGpu {
 
 impl WindowTicket for MockTicket {
     fn wait(self: Box<Self>) -> Option<WindowResult> {
-        self.gpu.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.gpu
+            .waits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match self.mode {
             MockMode::FailWait => None,
             MockMode::WrongLength => Some(WindowResult {
@@ -340,7 +342,12 @@ impl WindowGpu for SharedMock {
         if me.mode == MockMode::Decline {
             return None;
         }
-        let heights = job.plan.heights_m().into_iter().map(|h| h + me.offset).collect();
+        let heights = job
+            .plan
+            .heights_m()
+            .into_iter()
+            .map(|h| h + me.offset)
+            .collect();
         Some(Box::new(MockTicket {
             heights,
             mode: me.mode,
@@ -427,7 +434,10 @@ fn the_nodes_own_surfaces_are_the_inner_part_of_its_window() {
             assert!(water.aligned);
             assert_eq!(water.dem.len(), (16 + 2 * WINDOW_PAD).pow(2));
             let own = water.own_surfaces(16, 16).unwrap();
-            let separate = g.field().surface_ys_strided_reference(x0, z0, 16, 16, stride, zoom).unwrap();
+            let separate = g
+                .field()
+                .surface_ys_strided_reference(x0, z0, 16, 16, stride, zoom)
+                .unwrap();
             assert_eq!(own, separate, "level {level} node {nx},{nz}");
             checked += 1;
         }

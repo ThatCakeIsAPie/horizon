@@ -30,9 +30,9 @@ mod dry_tests;
 pub mod far;
 #[doc(hidden)]
 pub mod far_profile;
-pub mod far_trees;
 #[cfg(test)]
 mod far_speed_tests;
+pub mod far_trees;
 #[cfg(test)]
 mod far_trees_tests;
 pub mod generator;
@@ -42,6 +42,9 @@ mod land_tests;
 pub mod ores;
 #[cfg(test)]
 mod ores_tests;
+pub mod polar;
+#[cfg(test)]
+mod polar_tests;
 #[cfg(test)]
 mod rules_tests;
 pub mod settings;
@@ -60,6 +63,8 @@ mod water_gen;
 mod water_gen_tests;
 #[cfg(test)]
 mod water_tests;
+#[cfg(test)]
+mod worldmap_tests;
 
 pub use biome::{Biome, EarthBiomes};
 pub use far_trees::{FAR_TREE_RULES, FarBlocks, FarDecor, MAX_TREE_UP};
@@ -68,6 +73,6 @@ pub use gpu_window::{
     WINDOW_GPU_DEFAULT_ON, WINDOW_GPU_ENV, WindowGpu, WindowJob, WindowResult, WindowTicket,
     window_gpu_env_override, window_gpu_possible, window_gpu_wanted,
 };
-pub use settings::EarthSettings;
+pub use settings::{EarthMap, EarthSettings};
 pub use surface::SurfaceKind;
 pub use vegetation::{EarthVegetationMask, FeatureKind, SNOW_RULES, VEGETATION_RULES};

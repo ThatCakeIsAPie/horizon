@@ -123,6 +123,35 @@ impl Default for NeighborUpdater {
     }
 }
 
+impl NeighborUpdater {
+    /// The world map's wrap: the positions of the updates still waiting and of the notices
+    /// not yet heard, `dx` blocks along x for those `moves` picks (by the position's own
+    /// block). Between two ticks of a level there are none; a cascade that is running while
+    /// the level wraps keeps going on the blocks it meant.
+    pub(crate) fn shift_x(&mut self, dx: i32, moves: &impl Fn(BlockPos) -> bool) {
+        let shift = |pos: &mut BlockPos| {
+            if moves(*pos) {
+                *pos = pos.offset(dx, 0, 0);
+            }
+        };
+        for update in self.stack.iter_mut().chain(self.added.iter_mut()) {
+            match update {
+                Update::Shape {
+                    pos, neighbor_pos, ..
+                } => {
+                    shift(pos);
+                    shift(neighbor_pos);
+                }
+                Update::Simple { pos, .. } | Update::Full { pos, .. } => shift(pos),
+                Update::Multi { source, .. } => shift(source),
+            }
+        }
+        for (pos, _, _) in &mut self.notices {
+            shift(pos);
+        }
+    }
+}
+
 impl Update {
     /// The position `CollectingNeighborUpdater.addAndRun` is given with the update.
     fn pos(&self) -> BlockPos {

@@ -19,7 +19,8 @@ fn c(temperature_c: f32, precipitation_mm: f32) -> Option<Climate> {
 #[test]
 fn real_places_get_the_biomes_they_look_like() {
     use Biome::*;
-    let of = |class, elevation, lat, climate| Biome::with_climate(class, elevation, lat, climate, false);
+    let of =
+        |class, elevation, lat, climate| Biome::with_climate(class, elevation, lat, climate, false);
     // Amazon rainforest: hot and wet tree cover is jungle.
     assert_eq!(of(LandClass::Tree, 60.0, -3.0, c(26.7, 2449.0)), Jungle);
     // Sahara: hot, bone-dry bare ground is desert, a high bare plateau badlands.
@@ -32,15 +33,24 @@ fn real_places_get_the_biomes_they_look_like() {
     assert_eq!(of(LandClass::Tree, 400.0, 55.0, c(-0.9, 505.0)), SnowyTaiga);
     assert_eq!(of(LandClass::Tree, 300.0, 50.0, c(2.0, 600.0)), Taiga);
     // Pacific Northwest rainforest: mild and very wet is old growth spruce.
-    assert_eq!(of(LandClass::Tree, 200.0, 47.9, c(10.0, 2500.0)), OldGrowthSpruceTaiga);
+    assert_eq!(
+        of(LandClass::Tree, 200.0, 47.9, c(10.0, 2500.0)),
+        OldGrowthSpruceTaiga
+    );
     // A wet tropical highland (Costa Rica's cloud forest, 17 C) is jungle, a drier one forest: never spruce.
     assert_eq!(of(LandClass::Tree, 1500.0, 10.3, c(17.0, 3000.0)), Jungle);
     assert_eq!(of(LandClass::Tree, 1500.0, -10.0, c(16.0, 500.0)), Forest);
     // A temperate wood of middling rain is a plain forest; wetter is birch, wetter again dark forest.
     assert_eq!(of(LandClass::Tree, 200.0, 48.0, c(10.0, 600.0)), Forest);
-    assert_eq!(of(LandClass::Tree, 200.0, 48.0, c(10.0, 1000.0)), BirchForest);
+    assert_eq!(
+        of(LandClass::Tree, 200.0, 48.0, c(10.0, 1000.0)),
+        BirchForest
+    );
     // A dry temperate wood is vanilla's flower forest.
-    assert_eq!(of(LandClass::Tree, 200.0, 40.0, c(14.0, 150.0)), FlowerForest);
+    assert_eq!(
+        of(LandClass::Tree, 200.0, 40.0, c(14.0, 150.0)),
+        FlowerForest
+    );
     // Alpine meadows from 1,500 m.
     assert_eq!(of(LandClass::Grass, 1800.0, 46.5, c(4.0, 1500.0)), Meadow);
     // Farmland: plains in a mild climate, savanna in a warm one.
@@ -48,18 +58,33 @@ fn real_places_get_the_biomes_they_look_like() {
     assert_eq!(of(LandClass::Crop, 100.0, 15.0, c(26.0, 900.0)), Savanna);
     // The sea by its temperature.
     assert_eq!(of(LandClass::Water, -30.0, 0.0, c(26.0, 1500.0)), WarmOcean);
-    assert_eq!(of(LandClass::Water, -3000.0, 30.0, c(20.0, 800.0)), DeepLukewarmOcean);
+    assert_eq!(
+        of(LandClass::Water, -3000.0, 30.0, c(20.0, 800.0)),
+        DeepLukewarmOcean
+    );
     assert_eq!(of(LandClass::Water, -30.0, 45.0, c(12.0, 800.0)), Ocean);
     assert_eq!(of(LandClass::Water, -30.0, 58.0, c(4.0, 800.0)), ColdOcean);
-    assert_eq!(of(LandClass::NoData, -900.0, 75.0, c(-8.0, 300.0)), DeepFrozenOcean);
+    assert_eq!(
+        of(LandClass::NoData, -900.0, 75.0, c(-8.0, 300.0)),
+        DeepFrozenOcean
+    );
     // Rivers and lakes above the sea freeze where it is below 0 C.
-    assert_eq!(of(LandClass::Water, 300.0, 55.0, c(-1.0, 500.0)), FrozenRiver);
+    assert_eq!(
+        of(LandClass::Water, 300.0, 55.0, c(-1.0, 500.0)),
+        FrozenRiver
+    );
     assert_eq!(of(LandClass::Water, 300.0, 45.0, c(9.0, 500.0)), River);
     // Wetlands and mangroves stay as they are.
     assert_eq!(of(LandClass::Wetland, 5.0, 30.0, c(20.0, 1300.0)), Swamp);
-    assert_eq!(of(LandClass::Mangrove, 1.0, 5.0, c(27.0, 2000.0)), MangroveSwamp);
+    assert_eq!(
+        of(LandClass::Mangrove, 1.0, 5.0, c(27.0, 2000.0)),
+        MangroveSwamp
+    );
     // Snow and the snow line win over the climate.
-    assert_eq!(of(LandClass::Grass, 8849.0, 28.0, c(-20.0, 500.0)), FrozenPeaks);
+    assert_eq!(
+        of(LandClass::Grass, 8849.0, 28.0, c(-20.0, 500.0)),
+        FrozenPeaks
+    );
     // A variant cell takes vanilla's variant where there is one.
     assert_eq!(
         Biome::with_climate(LandClass::Tree, 200.0, 48.0, c(10.0, 1000.0), true),
@@ -104,10 +129,22 @@ fn without_climate_data_land_is_the_latitude_table_and_the_sea_takes_a_temperatu
     assert!(fallback_temperature_c(0.0, 70.0) < 0.0);
     assert!((fallback_temperature_c(1000.0, 0.0) - 20.5).abs() < 1e-9);
     use Biome::*;
-    assert_eq!(Biome::with_climate(LandClass::Water, -50.0, 2.0, None, false), WarmOcean);
-    assert_eq!(Biome::with_climate(LandClass::Water, -50.0, 45.0, None, false), Ocean);
-    assert_eq!(Biome::with_climate(LandClass::Water, -50.0, 80.0, None, false), FrozenOcean);
-    assert_eq!(Biome::with_climate(LandClass::Water, 200.0, 70.0, None, false), FrozenRiver);
+    assert_eq!(
+        Biome::with_climate(LandClass::Water, -50.0, 2.0, None, false),
+        WarmOcean
+    );
+    assert_eq!(
+        Biome::with_climate(LandClass::Water, -50.0, 45.0, None, false),
+        Ocean
+    );
+    assert_eq!(
+        Biome::with_climate(LandClass::Water, -50.0, 80.0, None, false),
+        FrozenOcean
+    );
+    assert_eq!(
+        Biome::with_climate(LandClass::Water, 200.0, 70.0, None, false),
+        FrozenRiver
+    );
 }
 
 #[test]
@@ -115,7 +152,14 @@ fn every_biome_is_a_vanilla_name_once() {
     let names: std::collections::BTreeSet<_> = Biome::ALL.iter().map(|b| b.name()).collect();
     assert_eq!(names.len(), Biome::ALL.len());
     // Every pick the climate can make is in the list the biome source declares.
-    let climates = [(-15.0, 200.0), (-2.0, 900.0), (4.0, 300.0), (12.0, 80.0), (12.0, 3000.0), (22.0, 1200.0)];
+    let climates = [
+        (-15.0, 200.0),
+        (-2.0, 900.0),
+        (4.0, 300.0),
+        (12.0, 80.0),
+        (12.0, 3000.0),
+        (22.0, 1200.0),
+    ];
     let more = [(26.0, 3000.0), (28.0, 50.0), (20.0, 400.0)];
     for class in [
         LandClass::Tree,
@@ -141,7 +185,7 @@ fn every_biome_is_a_vanilla_name_once() {
 
 #[test]
 fn the_climate_setting_is_off_unless_written_and_is_in_the_key_only_with_land_cover() {
-    let plain = EarthSettings::at(46.5, 8.0);
+    let plain = EarthSettings::local_at(46.5, 8.0);
     assert!(!plain.climate);
     assert!(!plain.to_json_compact().contains("climate"));
     assert!(!plain.terrain_key().contains("#climate"));
@@ -151,7 +195,10 @@ fn the_climate_setting_is_off_unless_written_and_is_in_the_key_only_with_land_co
     let json = on.to_json_compact();
     assert!(json.contains("\"climate\":true"), "{json}");
     assert!(EarthSettings::from_json(&json).unwrap().climate);
-    let wanted = format!("#climate{}.{CLIMATE_BIOME_RULES}", horizon_earth::CLIMATE_RULES);
+    let wanted = format!(
+        "#climate{}.{CLIMATE_BIOME_RULES}",
+        horizon_earth::CLIMATE_RULES
+    );
     assert!(on.terrain_key().ends_with(&wanted), "{}", on.terrain_key());
     let mut no_land = on.clone();
     no_land.land_cover = false;
@@ -162,7 +209,11 @@ fn the_climate_setting_is_off_unless_written_and_is_in_the_key_only_with_land_co
 }
 
 /// A rig of tree cover at `(lat, 8)` with a whole-world climate of `t` C and `p` mm.
-fn climate_rig(lat: f64, t: f32, p: f32) -> (LandRig, Arc<MemoryClimate>, Arc<EarthGenerator>, TempDir) {
+fn climate_rig(
+    lat: f64,
+    t: f32,
+    p: f32,
+) -> (LandRig, Arc<MemoryClimate>, Arc<EarthGenerator>, TempDir) {
     let mut rig = LandRig::level(lat, 200.0, 10);
     rig.settings.climate = true;
     let raw_t = ((t + 273.15) * 10.0).round() as u16;
@@ -256,7 +307,13 @@ fn climate_probe() {
             }
         };
         let mut line = format!("{name} {climate:?}:");
-        for class in [LandClass::Tree, LandClass::Shrub, LandClass::Grass, LandClass::Crop, LandClass::Bare] {
+        for class in [
+            LandClass::Tree,
+            LandClass::Shrub,
+            LandClass::Grass,
+            LandClass::Crop,
+            LandClass::Bare,
+        ] {
             let b = Biome::with_climate(class, elevation, lat, climate, false);
             line += &format!(" {class:?}={}", b.name().trim_start_matches("minecraft:"));
         }

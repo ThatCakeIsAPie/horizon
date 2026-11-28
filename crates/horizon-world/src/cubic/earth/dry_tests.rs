@@ -63,7 +63,7 @@ fn the_rule_constants_are_what_the_docs_say() {
 
 #[test]
 fn the_cache_keys_know_the_dry_rules() {
-    let mut settings = EarthSettings::at(36.0, -112.0);
+    let mut settings = EarthSettings::local_at(36.0, -112.0);
     settings.land_cover = true;
     settings.vegetation = true;
     settings.climate = true;
@@ -633,7 +633,11 @@ pub(super) fn dry_rig(
     t: f32,
     p: f32,
 ) -> (LandRig, Arc<EarthGenerator>, TempDir) {
-    let mut rig = LandRig::new(EarthSettings::at(lat, LON0), elevation, move |_, _| code);
+    let mut rig = LandRig::new(
+        EarthSettings::local_at(lat, LON0),
+        elevation,
+        move |_, _| code,
+    );
     rig.settings.climate = true;
     let (raw_t, raw_p) = (((t + 273.15) * 10.0).round() as u16, p.round() as u16);
     let climate = Arc::new(

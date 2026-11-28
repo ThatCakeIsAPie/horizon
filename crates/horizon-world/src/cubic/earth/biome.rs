@@ -667,6 +667,10 @@ impl EarthGenerator {
         let Some(land) = self.land_source() else {
             return Ok(Biome::Plains);
         };
+        // The poles of the world map have no land cover or climate: their biome comes from the heights alone.
+        if let Some(polar) = self.polar_biome_at(a, qx, qz) {
+            return polar;
+        }
         let (x, z) = (f64::from(qx) * 4.0 + 2.0, f64::from(qz) * 4.0 + 2.0);
         let zoom = self.field.zoom_for(BIOME_SAMPLE_M);
         // All are asked for before any failure is reported, so one pass names everything a column lacks.

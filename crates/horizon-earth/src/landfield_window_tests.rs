@@ -78,9 +78,8 @@ const CODES: [u8; 11] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100];
 fn code(seed: u64, level: usize, x: u32, y: u32) -> u8 {
     let band = CODES[((x / 23 + y / 29) as usize + level * 3 + seed as usize) % CODES.len()];
     // Pairs of pixels side by side share a hash: a speck of one or two pixels now and then.
-    let h = crate::warp::mix64(
-        (u64::from(x / 2) << 32) ^ u64::from(y) ^ ((level as u64) << 56) ^ seed,
-    );
+    let h =
+        crate::warp::mix64((u64::from(x / 2) << 32) ^ u64::from(y) ^ ((level as u64) << 56) ^ seed);
     if h % 53 == 0 {
         CODES[((h >> 20) % CODES.len() as u64) as usize]
     } else if h % 211 == 1 {
@@ -298,7 +297,9 @@ impl Scenario {
                 let first = match (&fast, &slow) {
                     (Ok(x), Ok(y)) => (0..x.len().max(y.len()))
                         .find(|&k| x.get(k) != y.get(k))
-                        .map(|k| format!("sample {k}: fast {:?}, reference {:?}", x.get(k), y.get(k))),
+                        .map(|k| {
+                            format!("sample {k}: fast {:?}, reference {:?}", x.get(k), y.get(k))
+                        }),
                     _ => None,
                 };
                 panic!(
@@ -532,9 +533,8 @@ fn window_fast_path_is_bit_identical_with_specks_in_the_tiles() {
     // Everything the windows touch is held first, so every window gives classes.
     for win in &wins {
         for _ in 0..2000 {
-            let at = field.class_grid_reference(
-                win.x0, win.z0, win.width, win.depth, win.stride, win.metres,
-            );
+            let at = field
+                .class_grid_reference(win.x0, win.z0, win.width, win.depth, win.stride, win.metres);
             match at {
                 Err(f) => {
                     scenario.answer(&store, &files, &f);
@@ -552,9 +552,8 @@ fn window_fast_path_is_bit_identical_with_specks_in_the_tiles() {
     let mut samples = 0;
     for win in &wins {
         let fast = field.class_grid(win.x0, win.z0, win.width, win.depth, win.stride, win.metres);
-        let slow = field.class_grid_reference(
-            win.x0, win.z0, win.width, win.depth, win.stride, win.metres,
-        );
+        let slow = field
+            .class_grid_reference(win.x0, win.z0, win.width, win.depth, win.stride, win.metres);
         assert_eq!(fast, slow, "{win:?}");
         samples += slow.map_or(0, |v| v.len());
     }

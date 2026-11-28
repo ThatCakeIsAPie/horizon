@@ -179,7 +179,7 @@ fn a_gentle_snow_ice_column_is_a_glacier_snow_over_packed_ice_over_stone() {
 fn a_moderately_steep_snow_ice_column_is_an_icefall_packed_ice_over_blue_ice() {
     // 0.7 m of height per metre of ground: steeper than bare ground allows, not rock-steep.
     let rig = LandRig::new(
-        EarthSettings::at(45.0, LON0),
+        EarthSettings::local_at(45.0, LON0),
         slope(45.0, 3000.0, 0.7),
         |_, _| SNOW_ICE,
     );
@@ -200,7 +200,7 @@ fn a_moderately_steep_snow_ice_column_is_an_icefall_packed_ice_over_blue_ice() {
 #[test]
 fn a_rock_steep_snow_ice_column_is_stone_to_the_top() {
     let rig = LandRig::new(
-        EarthSettings::at(45.0, LON0),
+        EarthSettings::local_at(45.0, LON0),
         slope(45.0, 3000.0, 1.2),
         |_, _| SNOW_ICE,
     );
@@ -223,14 +223,14 @@ fn bare_ground_above_the_snow_line_is_snow_when_gentle_and_stone_when_steep() {
         }
     });
     let wall = LandRig::new(
-        EarthSettings::at(45.0, LON0),
+        EarthSettings::local_at(45.0, LON0),
         slope(45.0, 4500.0, 1.2),
         |_, _| BARE,
     );
     wall.check(0, 0, |y, s| if y <= s { b.stone } else { b.air });
     // A middle slope keeps its snow.
     let mid = LandRig::new(
-        EarthSettings::at(45.0, LON0),
+        EarthSettings::local_at(45.0, LON0),
         slope(45.0, 4500.0, 0.7),
         |_, _| BARE,
     );

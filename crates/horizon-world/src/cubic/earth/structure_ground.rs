@@ -37,7 +37,9 @@ impl EarthGenerator {
             .iter()
             .zip(kinds)
             .map(|(&s, kind)| match kind {
-                SurfaceKind::Water { depth, .. } => [s.saturating_sub(depth as i32), s],
+                SurfaceKind::Water { depth, .. } | SurfaceKind::SeaIce { depth } => {
+                    [s.saturating_sub(depth as i32), s]
+                }
                 SurfaceKind::Marsh => [s - 1, s],
                 _ => [s, NO_TOP],
             })

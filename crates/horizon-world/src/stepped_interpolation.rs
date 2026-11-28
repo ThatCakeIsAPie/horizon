@@ -109,6 +109,15 @@ impl SteppedInterpolation {
             speed: 1.0,
         }
     }
+    /// Moves everything this walk holds `dx` blocks along x (a world-map wrap, `horizon:cubic_wrap`):
+    /// where the entity is headed, where the step began and every step still to walk.
+    pub fn shift_x(&mut self, dx: f64) {
+        self.target.position[0] += dx;
+        self.last.position[0] += dx;
+        for (step, _) in &mut self.remaining {
+            step.position[0] += dx;
+        }
+    }
     /// `hasActiveInterpolation`.
     pub fn active(&self) -> bool {
         !self.remaining.is_empty()

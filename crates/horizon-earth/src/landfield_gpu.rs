@@ -33,7 +33,9 @@ use super::{
     Fetch, LAND_WARP_COARSE_PX, LAND_WARP_COARSE_WAVELENGTH_PX, LAND_WARP_FINE_PX,
     LAND_WARP_FINE_WAVELENGTH_PX, LAND_WARP_MAX_PX, LandCoverField, LandTile, WARP_SALTS,
 };
-use crate::landcover::{FILE_DEGREES, LandClass, SPECK_GRID, SPECK_KEEP, WorldCoverFile, level_for};
+use crate::landcover::{
+    FILE_DEGREES, LandClass, SPECK_GRID, SPECK_KEEP, WorldCoverFile, level_for,
+};
 use crate::projection::EARTH_RADIUS_M;
 use crate::warp::{cell_hash, mix64};
 
@@ -504,7 +506,8 @@ impl LandCoverField {
                         | (u64::from(west_i as u16) << 16))
                         ^ (level_no as u64);
                     let slots = entry.tiles_across as usize * entry.tiles_down as usize;
-                    plan.tile_table.resize(plan.tile_table.len() + slots, NO_TILE);
+                    plan.tile_table
+                        .resize(plan.tile_table.len() + slots, NO_TILE);
                     for &(col, row) in &acc.tiles {
                         let Some(tile_no) = level.tile_index(col, row) else {
                             continue;
@@ -574,10 +577,8 @@ impl ClassWindowPlan {
         let nodata = LandClass::NoData.code();
         // The warp: `LandCoverField::warped`.
         let [coarse, fine] = &self.octaves;
-        let cx = coarse.amplitude_x
-            * octave_noise(&col.octaves[0], &row.octaves[0], coarse.salt_x);
-        let cz = coarse.amplitude_z
-            * octave_noise(&col.octaves[0], &row.octaves[0], coarse.salt_z);
+        let cx = coarse.amplitude_x * octave_noise(&col.octaves[0], &row.octaves[0], coarse.salt_x);
+        let cz = coarse.amplitude_z * octave_noise(&col.octaves[0], &row.octaves[0], coarse.salt_z);
         let fx = fine.amplitude_x * octave_noise(&col.octaves[1], &row.octaves[1], fine.salt_x);
         let fz = fine.amplitude_z * octave_noise(&col.octaves[1], &row.octaves[1], fine.salt_z);
         let x = (col.pos + cx) + fx;
@@ -687,8 +688,9 @@ impl ClassWindowPlan {
     }
 
     fn tile_slot(&self, file: &PlanFile, col: u32, row: u32) -> u32 {
-        self.tile_table
-            [file.tile_table_base as usize + row as usize * file.tiles_across as usize + col as usize]
+        self.tile_table[file.tile_table_base as usize
+            + row as usize * file.tiles_across as usize
+            + col as usize]
     }
 
     /// The code of pixel `(x, y)` of the file's level, clamped to the level; 0 in a tile the level has not or
@@ -715,7 +717,6 @@ fn class_code(code: u8) -> u8 {
         .unwrap_or(LandClass::NoData)
         .code()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -813,7 +814,12 @@ mod tests {
         }
     }
 
-    fn field(lat0: f64, lon0: f64, metres_per_block: f64, level0_m: f64) -> (TempDir, LandCoverField) {
+    fn field(
+        lat0: f64,
+        lon0: f64,
+        metres_per_block: f64,
+        level0_m: f64,
+    ) -> (TempDir, LandCoverField) {
         let dir = TempDir::new();
         let projection = Projection::local(lat0, lon0, metres_per_block).unwrap();
         let field = LandCoverField::new(Arc::new(LandCoverStore::new(dir.path(), 256)), projection)
@@ -1165,7 +1171,12 @@ mod tests {
     #[test]
     fn windows_across_the_date_line() {
         let mut cost = Cost::default();
-        for (lat0, lon0) in [(0.5, 179.99), (0.5, -179.99), (-0.001, 180.0), (45.2, -180.0)] {
+        for (lat0, lon0) in [
+            (0.5, 179.99),
+            (0.5, -179.99),
+            (-0.001, 180.0),
+            (45.2, -180.0),
+        ] {
             let (_dir, f) = field(lat0, lon0, 10.0, 556.0);
             let server = Server::new(&[], false);
             let mut rng = Rng(11);
@@ -1266,7 +1277,9 @@ mod tests {
         let mut tiles = 0;
         loop {
             match f.class_window_plan(args.0, args.1, args.2, args.3, args.4, args.5) {
-                Err(fetch) if matches!(fetch.wanted, Wanted::Index) => server.serve(f.store(), &fetch),
+                Err(fetch) if matches!(fetch.wanted, Wanted::Index) => {
+                    server.serve(f.store(), &fetch)
+                }
                 Err(fetch) => {
                     assert!(matches!(fetch.wanted, Wanted::Tile { level: 0, .. }));
                     // Not held: asking again gives the same missing tile.

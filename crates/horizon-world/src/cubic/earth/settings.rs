@@ -69,6 +69,23 @@ pub struct EarthSettings {
     /// file while off, so an older world keeps its look and its cache key.
     #[serde(default, skip_serializing_if = "is_false")]
     pub snow: bool,
+    /// Which map lays the globe onto blocks ([`EarthMap`]): `"world"`, the one fixed world map where the origin
+    /// is only the spawn, or `"local"`, the map tangent at the origin. A file without it is local; new worlds
+    /// on this branch are world maps ([`EarthSettings::at`]).
+    #[serde(default)]
+    pub map: EarthMap,
+}
+
+/// How an Earth world lays the globe onto blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EarthMap {
+    /// A flat map tangent at the origin: world block (0, 0) is the origin ([`horizon_earth::LocalTangent`]).
+    #[default]
+    Local,
+    /// The fixed world map ([`horizon_earth::WorldMap`]): latitude and longitude straight onto blocks, periodic
+    /// east-west, the poles its edges. The origin only sets the spawn.
+    World,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -109,7 +126,56 @@ impl EarthSettings {
             climate: false,
             ore_gen: None,
             snow: false,
+            map: EarthMap::World,
         }
+    }
+
+    /// [`EarthSettings::at`] on a local map tangent at the origin (world block (0, 0) is the origin): what the
+    /// tests written for local maps build on.
+    pub fn local_at(origin_latitude: f64, origin_longitude: f64) -> Self {
+        Self {
+            map: EarthMap::Local,
+            ..Self::at(origin_latitude, origin_longitude)
+        }
+    }
+
+    /// The projection from world blocks to the globe these settings describe: the world map or the map
+    /// tangent at the origin ([`EarthMap`]). Elevation, land cover and climate all read through it.
+    pub fn projection(&self) -> Result<horizon_earth::Projection, String> {
+        match self.map {
+            EarthMap::Local => horizon_earth::Projection::local(
+                self.origin_latitude,
+                self.origin_longitude,
+                self.metres_per_block,
+            ),
+            EarthMap::World => horizon_earth::Projection::world_map(self.metres_per_block),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// The settings the terrain depends on: on the world map the origin is only the spawn, so it is dropped
+    /// (every world map's terrain is the same map); a local map keeps it.
+    pub fn terrain_part(&self) -> Self {
+        let mut t = self.clone();
+        if self.is_world_map() {
+            t.origin_latitude = 0.0;
+            t.origin_longitude = 0.0;
+        }
+        t
+    }
+
+    /// Whether this world is the fixed world map (wrapping east-west, poles as edges).
+    pub fn is_world_map(&self) -> bool {
+        self.map == EarthMap::World
+    }
+
+    /// The world block the origin place is at: (0, 0) on a local map, its lat/lon's blocks on the world map,
+    /// where it is the spawn. Rounded down to the block.
+    pub fn origin_block(&self) -> Result<(i32, i32), String> {
+        let (x, z) = self
+            .projection()?
+            .from_lat_lon(self.origin_latitude, self.origin_longitude);
+        Ok((x.floor() as i32, z.floor() as i32))
     }
 
     /// Checks the numbers a generator cannot work with, naming the setting that is wrong.
@@ -165,12 +231,7 @@ impl EarthSettings {
         store: std::sync::Arc<horizon_earth::TileStore>,
     ) -> Result<horizon_earth::ElevationField, String> {
         self.validate()?;
-        let projection = horizon_earth::Projection::local(
-            self.origin_latitude,
-            self.origin_longitude,
-            self.metres_per_block,
-        )
-        .map_err(|e| e.to_string())?;
+        let projection = self.projection()?;
         let vertical = horizon_earth::VerticalMap::new(self.sea_level_y, self.metres_per_block)
             .with_exaggeration(self.vertical_exaggeration);
         Ok(
@@ -187,12 +248,7 @@ impl EarthSettings {
         fetcher: std::sync::Arc<dyn horizon_earth::LandCoverFetcher>,
     ) -> Result<std::sync::Arc<horizon_earth::LandCoverSource>, String> {
         self.validate()?;
-        let projection = horizon_earth::Projection::local(
-            self.origin_latitude,
-            self.origin_longitude,
-            self.metres_per_block,
-        )
-        .map_err(|e| e.to_string())?;
+        let projection = self.projection()?;
         Ok(std::sync::Arc::new(horizon_earth::LandCoverSource::new(
             horizon_earth::LandCoverField::new(store, projection),
             fetcher,
@@ -207,12 +263,7 @@ impl EarthSettings {
         fetcher: std::sync::Arc<dyn horizon_earth::ClimateFetcher>,
     ) -> Result<std::sync::Arc<horizon_earth::ClimateSource>, String> {
         self.validate()?;
-        let projection = horizon_earth::Projection::local(
-            self.origin_latitude,
-            self.origin_longitude,
-            self.metres_per_block,
-        )
-        .map_err(|e| e.to_string())?;
+        let projection = self.projection()?;
         Ok(std::sync::Arc::new(horizon_earth::ClimateSource::new(
             horizon_earth::ClimateField::new(store, projection),
             fetcher,
@@ -250,9 +301,10 @@ impl EarthSettings {
     /// ends with the climate data rules ([`horizon_earth::CLIMATE_RULES`]) and the climate biome rules
     /// ([`super::biome::CLIMATE_BIOME_RULES`]).
     pub fn terrain_key(&self) -> String {
+        let terrain = self.terrain_part();
         let mut key = format!(
             "{}#surface{}#clean{}",
-            self.to_json_compact(),
+            terrain.to_json_compact(),
             super::surface::RULES,
             horizon_earth::clean::CLEAN_RULES
         );
@@ -320,7 +372,15 @@ mod tests {
         assert_eq!(s.max_zoom, 15);
         assert_eq!(s.tile_url, "");
         assert!(!s.allow_downloads && s.structures && !s.land_cover);
-        assert_eq!(s, EarthSettings::at(46.0, 7.5));
+        // A file without `map` is a local map; `at` makes world maps on this branch.
+        assert_eq!(s.map, EarthMap::Local);
+        assert_eq!(
+            s,
+            EarthSettings {
+                map: EarthMap::Local,
+                ..EarthSettings::at(46.0, 7.5)
+            }
+        );
     }
 
     #[test]
@@ -340,6 +400,7 @@ mod tests {
             climate: true,
             ore_gen: None,
             snow: true,
+            map: EarthMap::World,
         };
         for text in [s.to_json_pretty(), s.to_json_compact()] {
             assert_eq!(EarthSettings::from_json(&text).unwrap(), s);
@@ -404,7 +465,7 @@ mod tests {
             off.terrain_key(),
             format!(
                 "{}#surface{}#clean{}",
-                off.to_json_compact(),
+                off.terrain_part().to_json_compact(),
                 super::super::surface::RULES,
                 horizon_earth::clean::CLEAN_RULES
             )
@@ -463,7 +524,7 @@ mod tests {
             plain,
             format!(
                 "{}#surface{}#clean{}",
-                base.to_json_compact(),
+                base.terrain_part().to_json_compact(),
                 super::super::surface::RULES,
                 horizon_earth::clean::CLEAN_RULES
             )
@@ -565,6 +626,47 @@ mod tests {
         assert!(!s.terrain_key().contains("#water"));
         s.land_cover = true;
         assert!(s.terrain_key().contains(&water_part()));
+    }
+
+    #[test]
+    fn a_world_map_file_round_trips_and_its_terrain_key_does_not_depend_on_the_origin() {
+        let mut a = EarthSettings::at(46.0, 7.5);
+        a.land_cover = true;
+        a.vegetation = true;
+        assert_eq!(a.map, EarthMap::World);
+        let text = a.to_json_pretty();
+        let back = EarthSettings::from_json(&text).unwrap();
+        assert_eq!(back, a);
+        assert_eq!(back.map, EarthMap::World);
+        assert_eq!(back.terrain_key(), a.terrain_key());
+        // Another origin is another spawn on the same map: the same terrain, the same key.
+        for (lat, lon) in [(-33.9, 151.2), (0.0, 0.0), (84.0, -179.99)] {
+            let b = EarthSettings {
+                origin_latitude: lat,
+                origin_longitude: lon,
+                ..a.clone()
+            };
+            assert_eq!(b.terrain_key(), a.terrain_key(), "{lat},{lon}");
+            assert_ne!(b.to_json_compact(), a.to_json_compact());
+        }
+        // The scale still changes the map; and a local map's terrain is its origin's.
+        let finer = EarthSettings {
+            metres_per_block: 2.0,
+            ..a.clone()
+        };
+        assert_ne!(finer.terrain_key(), a.terrain_key());
+        let local = |lat, lon| EarthSettings {
+            map: EarthMap::Local,
+            ..EarthSettings::at(lat, lon)
+        };
+        assert_ne!(
+            local(46.0, 7.5).terrain_key(),
+            local(46.0, 7.6).terrain_key()
+        );
+        assert_ne!(
+            local(0.0, 0.0).terrain_key(),
+            EarthSettings::at(0.0, 0.0).terrain_key()
+        );
     }
 
     #[test]

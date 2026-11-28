@@ -192,6 +192,12 @@ pub enum SurfaceKind {
     /// Young bare rock: bare gentle ground in a wet climate. The top is a basalt-family block (a fixed hash
     /// of the column picks it), stone below.
     Basalt(BasaltTop),
+    /// Polar sea ice ([`super::polar`]): the sea as [`SurfaceKind::Water`] with a sand bed, `depth` blocks
+    /// deep and ending at the surface block `s`, whose top [`POLAR_SEA_ICE_DEPTH`](super::polar::POLAR_SEA_ICE_DEPTH)
+    /// blocks are frozen: ice at the very top, packed ice under it.
+    SeaIce { depth: u32 },
+    /// Past the pole of the world map ([`super::polar`]): nothing, air from top to bottom.
+    Void,
 }
 
 impl SurfaceKind {
@@ -344,7 +350,7 @@ impl SurfaceKind {
     /// fills the space between.
     pub fn sink(self) -> i64 {
         match self {
-            Self::Water { depth, .. } => i64::from(depth),
+            Self::Water { depth, .. } | Self::SeaIce { depth } => i64::from(depth),
             Self::Marsh => MARSH_DEPTH,
             _ => 0,
         }

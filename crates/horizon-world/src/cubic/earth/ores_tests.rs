@@ -68,7 +68,7 @@ fn flat(elevation_m: f64, ores: Option<EarthOres>) -> Flat {
         Arc::new(MemoryFetcher::new(move |_, _| elevation_m)),
         256,
     ));
-    let settings = EarthSettings::at(LAT0, LON0);
+    let settings = EarthSettings::local_at(LAT0, LON0);
     let mut generator = CustomCubicGenerator::earth(&settings, store, default_registry())
         .unwrap()
         .with_seed(SEED);

@@ -107,6 +107,8 @@ fn kind_char(s: i32, kind: SurfaceKind, sea_top: i32) -> char {
         SurfaceKind::Barren(_) => 'r',
         SurfaceKind::Glacier => 'I',
         SurfaceKind::Icefall => 'i',
+        SurfaceKind::SeaIce { .. } => '#',
+        SurfaceKind::Void => ' ',
         SurfaceKind::Basalt(_) => 'k',
     }
 }

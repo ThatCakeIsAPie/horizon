@@ -173,7 +173,10 @@ impl ElevationField {
         let mut cols = Vec::with_capacity(width);
         for i in 0..width {
             let x = f64::from(x0) + (i as f64) * stride + 0.5;
-            let lon = projection.to_lat_lon_unwrapped(x, 0.0).lon;
+            // The canonical copy on the world map: every lap reads the same pixels bit for bit.
+            let lon = projection
+                .to_lat_lon_unwrapped(projection.canonical_x(x), 0.0)
+                .lon;
             let px = pixel_x(lon, zoom);
             finite &= px.is_finite();
             let (t, floor) = split(px);

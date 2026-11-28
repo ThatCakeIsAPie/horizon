@@ -75,7 +75,7 @@ fn defaults_round_trip_through_json() {
     back.validate().unwrap();
 
     let e = OreGenSettings::earth_defaults();
-    let mut earth = EarthSettings::at(10.0, 20.0);
+    let mut earth = EarthSettings::local_at(10.0, 20.0);
     earth.ore_gen = Some(e.clone());
     let back = EarthSettings::from_json(&earth.to_json_pretty()).unwrap();
     assert_eq!(back.ore_gen, Some(e));
@@ -334,7 +334,7 @@ fn a_cwg_json_with_a_bad_oregen_fails_validation() {
 
 #[test]
 fn earth_settings_validate_their_oregen() {
-    let mut s = EarthSettings::at(10.0, 20.0);
+    let mut s = EarthSettings::local_at(10.0, 20.0);
     s.ore_gen = Some(OreGenSettings::earth_defaults());
     s.validate().unwrap();
     s.ore_gen.as_mut().unwrap().richness_strength = 5.0;

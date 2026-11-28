@@ -288,10 +288,17 @@ impl ElevationField {
         ids
     }
 
-    /// Fractional world pixels of the point, with x not wrapped.
+    /// Fractional world pixels of the point, with x not wrapped (continuous across the antimeridian, for
+    /// rectangle spans).
     fn pixel_of(&self, x: f64, z: f64, zoom: u8) -> (f64, f64) {
         let at = self.projection.to_lat_lon_unwrapped(x, z);
         latlon_to_pixel(at.lat, at.lon, zoom)
+    }
+
+    /// Fractional world pixels of one sample point: from the canonical copy of `x` on the world map, so every
+    /// lap of the map reads bit-identical heights ([`Projection::canonical_x`]; `x` itself on a local map).
+    fn sample_pixel_of(&self, x: f64, z: f64, zoom: u8) -> (f64, f64) {
+        self.pixel_of(self.projection.canonical_x(x), z, zoom)
     }
 
     fn sample<E>(
@@ -302,7 +309,7 @@ impl ElevationField {
         get: &mut dyn FnMut(TileId) -> Result<Option<Arc<Tile>>, E>,
     ) -> Result<Option<f32>, E> {
         let zoom = zoom.min(self.max_zoom);
-        let (px, py) = self.pixel_of(x, z, zoom);
+        let (px, py) = self.sample_pixel_of(x, z, zoom);
         if !(px.is_finite() && py.is_finite()) {
             return Ok(None);
         }

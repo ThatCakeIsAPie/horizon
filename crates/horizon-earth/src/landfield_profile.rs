@@ -96,8 +96,8 @@ fn read_stage(
     let Some(tile_no) = level.tile_index(col, row) else {
         return Ok(4);
     };
-    let salt =
-        ((u64::from(file.south as u16) << 32) | (u64::from(file.west as u16) << 16)) ^ (level_no as u64);
+    let salt = ((u64::from(file.south as u16) << 32) | (u64::from(file.west as u16) << 16))
+        ^ (level_no as u64);
     let tile_of = |no: usize| match cache {
         None => store.tile_of(file, level_no, level, no),
         Some(c) => c.borrow_mut().tile(store, file, level_no, level, no),
@@ -195,19 +195,39 @@ impl LandCoverField {
                 }
                 let (wx, wz) = self.warped(x, z, metres_per_sample);
                 if stage == 1 {
-                    acc = fold(acc, black_box(wx).to_bits() ^ black_box(wz).to_bits().rotate_left(1));
+                    acc = fold(
+                        acc,
+                        black_box(wx).to_bits() ^ black_box(wz).to_bits().rotate_left(1),
+                    );
                     continue;
                 }
                 let at = self.projection.to_lat_lon(wx, wz);
                 if stage == 2 {
-                    acc = fold(acc, black_box(at.lat).to_bits() ^ black_box(at.lon).to_bits().rotate_left(1));
+                    acc = fold(
+                        acc,
+                        black_box(at.lat).to_bits() ^ black_box(at.lon).to_bits().rotate_left(1),
+                    );
                     continue;
                 }
                 let got = match stage {
                     3 => read_stage(&self.store, at.lat, at.lon, metres_per_sample, false, None),
                     4 => read_stage(&self.store, at.lat, at.lon, metres_per_sample, true, None),
-                    5 => read_stage(&self.store, at.lat, at.lon, metres_per_sample, false, Some(&cache)),
-                    _ => read_stage(&self.store, at.lat, at.lon, metres_per_sample, true, Some(&cache)),
+                    5 => read_stage(
+                        &self.store,
+                        at.lat,
+                        at.lon,
+                        metres_per_sample,
+                        false,
+                        Some(&cache),
+                    ),
+                    _ => read_stage(
+                        &self.store,
+                        at.lat,
+                        at.lon,
+                        metres_per_sample,
+                        true,
+                        Some(&cache),
+                    ),
                 };
                 match got {
                     Ok(v) => acc = fold(acc, black_box(v)),

@@ -215,6 +215,61 @@ impl Ticks {
         self.block_events.retain(keep);
         self.block_event_keys = self.block_events.iter().copied().collect();
     }
+    /// The world map's wrap: the chunks `moved` (keys before the move) go `dcx` chunks along
+    /// x with everything this level keeps of the blocks in them: scheduled block and fluid
+    /// ticks (delays, priorities and order as they were), queued block events, moving
+    /// pistons, comparator outputs, torch toggles, the pushes under way and the neighbour
+    /// updates still waiting. Counters and the random tick value are not positions and stay.
+    pub fn shift_columns<S: std::hash::BuildHasher>(
+        &mut self,
+        dcx: i32,
+        moved: &std::collections::HashSet<(i32, i32), S>,
+    ) {
+        if dcx == 0 || moved.is_empty() {
+            return;
+        }
+        let dx = dcx.wrapping_mul(16);
+        let moves = |pos: BlockPos| moved.contains(&(pos.x >> 4, pos.z >> 4));
+        let shifted = |pos: BlockPos| {
+            if moves(pos) {
+                pos.offset(dx, 0, 0)
+            } else {
+                pos
+            }
+        };
+        self.blocks.shift_columns(dcx, moved);
+        self.fluids.shift_columns(dcx, moved);
+        self.comparator_outputs = self
+            .comparator_outputs
+            .drain()
+            .map(|(pos, output)| (shifted(pos), output))
+            .collect();
+        for (pos, _) in &mut self.torch_toggles {
+            *pos = shifted(*pos);
+        }
+        // Their order is by id and stays.
+        for (pos, _) in &mut self.moving_pistons {
+            *pos = shifted(*pos);
+        }
+        self.moving_piston_ids = self
+            .moving_piston_ids
+            .drain()
+            .map(|(pos, id)| (shifted(pos), id))
+            .collect();
+        for (pos, _, _) in &mut self.piston_pushes {
+            *pos = shifted(*pos);
+        }
+        for event in &mut self.block_events {
+            event.pos = shifted(event.pos);
+        }
+        self.block_event_keys = self.block_events.iter().copied().collect();
+        if let Some(captured) = &mut self.capture {
+            for tick in captured {
+                tick.pos = shifted(tick.pos);
+            }
+        }
+        self.updater.shift_x(dx, &moves);
+    }
     /// Register a chunk without saved ticks.
     pub fn add_empty_chunk(&mut self, pos: ChunkPos) -> Result<(), TickError> {
         self.add_chunk(pos, ChunkTicks::default(), ChunkTicks::default())

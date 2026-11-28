@@ -96,6 +96,10 @@ impl EarthGenerator {
         }
         let stride = stride.max(1);
         let (sx, sz) = (x0.saturating_add(stride / 2), z0.saturating_add(stride / 2));
+        // Past a pole there is no ground, and nothing to read.
+        if self.polar_rows(sz, 16, stride).all_past {
+            return Ok(vec![super::polar::VOID_SURFACE_Y; 256]);
+        }
         let zoom = self.zoom_for_step(zoom_step);
         self.field
             .surface_ys_strided(sx, sz, 16, 16, stride, zoom)
@@ -139,6 +143,9 @@ impl EarthGenerator {
     ) -> Result<NodeColumns, NotReady> {
         let stride = stride.max(1);
         let (sx, sz) = (x0.saturating_add(stride / 2), z0.saturating_add(stride / 2));
+        if self.polar_rows(sz, width, stride).all_past {
+            return Ok(self.void_columns([sx, sz], [width, width], stride));
+        }
         let zoom = self.zoom_for_step(zoom_step);
         let span = (width as i32 - 1) * stride;
         let rect = Rect {
@@ -211,6 +218,9 @@ impl EarthGenerator {
         zoom_step: i32,
     ) -> Option<NodeColumns> {
         let stride = stride.max(1);
+        if self.polar_rows(z0, depth, stride).all_past {
+            return Some(self.void_columns([x0, z0], [width, depth], stride));
+        }
         let zoom = self.zoom_for_step(zoom_step);
         let span = |n: usize| (n.saturating_sub(1) as i64 * i64::from(stride)) as i32;
         let rect = Rect {
@@ -246,6 +256,28 @@ impl EarthGenerator {
                 decor: None,
             })
         })
+    }
+
+    /// Columns wholly past a pole: no ground, nothing read ([`super::polar`]).
+    fn void_columns(
+        &self,
+        origin: [i32; 2],
+        [width, depth]: [usize; 2],
+        stride: i32,
+    ) -> NodeColumns {
+        let n = width * depth;
+        NodeColumns {
+            step: stride,
+            width,
+            origin,
+            surfaces: vec![super::polar::VOID_SURFACE_Y; n],
+            kinds: vec![SurfaceKind::Void; n],
+            classes: self
+                .land_source()
+                .is_some()
+                .then(|| vec![LandClass::NoData; n]),
+            decor: None,
+        }
     }
 
     /// [`EarthGenerator::columns_at`] for the far node at `level` whose column index is `(x, z)`: voxels `1 <<

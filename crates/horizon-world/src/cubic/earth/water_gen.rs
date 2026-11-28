@@ -122,6 +122,8 @@ impl EarthGenerator {
     }
 
     /// The river index of the atlas cell `(lat, lon)` (its south west corner, whole degrees), built on first use.
+    /// On the world map `lon` may be past +-180 (a cell of the next lap east or west of the canonical map): its
+    /// rivers are the atlas cell's at the longitude wrapped into `[-180, 180)`, a whole period of blocks away.
     fn river_cell(&self, atlas: &WaterAtlas, cell: (i32, i32)) -> Arc<RiverIndex> {
         if let Some(index) = self
             .water
@@ -132,14 +134,26 @@ impl EarthGenerator {
         {
             return Arc::clone(index);
         }
-        let (lat, lon) = (f64::from(cell.0), f64::from(cell.1));
-        let reaches = atlas.reaches_in(lat, lon, lat + 1.0, lon + 1.0);
         let projection = self.field.projection();
+        // The lap of the cell (0 on a local map) and its longitude on the canonical map.
+        let (lap, lon_cell) = match projection.period() {
+            Some(_) => {
+                let wrapped = (cell.1 + 180).rem_euclid(360) - 180;
+                (i64::from((cell.1 - wrapped) / 360), wrapped)
+            }
+            None => (0, cell.1),
+        };
+        let shift = (lap * projection.period().unwrap_or(0)) as f64;
+        let (lat, lon) = (f64::from(cell.0), f64::from(lon_cell));
+        let reaches = atlas.reaches_in(lat, lon, lat + 1.0, lon + 1.0);
         let mpb = projection.metres_per_block();
         let vpm = vertical_blocks_per_metre(self.field.vertical());
         let index = Arc::new(RiverIndex::build(
             &reaches,
-            |p| projection.from_lat_lon(p.lat, p.lon),
+            |p| {
+                let (x, z) = projection.from_lat_lon(p.lat, p.lon);
+                (x + shift, z)
+            },
             mpb,
             vpm,
         ));
@@ -154,12 +168,24 @@ impl EarthGenerator {
         Arc::clone(rivers.entry(cell).or_insert(index))
     }
 
-    /// The latitude and longitude box `(south, west, north, east)` of the block rectangle `r`.
+    /// The latitude and longitude box `(south, west, north, east)` of the block rectangle `r`. On the world map
+    /// the longitudes are continuous (`west <= east`, either may be past +-180 for a rectangle across the seam
+    /// or laps away) and the latitudes stop at the poles.
     pub(super) fn lat_lon_box(&self, r: Rect) -> (f64, f64, f64, f64) {
         let projection = self.field.projection();
         let (mut s, mut w, mut n, mut e) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for (x, z) in [(r.x0, r.z0), (r.x1, r.z0), (r.x0, r.z1), (r.x1, r.z1)] {
-            let p = projection.to_lat_lon(f64::from(x) + 0.5, f64::from(z) + 0.5);
+            let (x, z) = (f64::from(x) + 0.5, f64::from(z) + 0.5);
+            let p = match projection.as_world_map() {
+                Some(m) => {
+                    let p = m.to_lat_lon_unwrapped(x, z);
+                    horizon_earth::LatLon {
+                        lat: p.lat.clamp(-90.0, 90.0),
+                        lon: p.lon,
+                    }
+                }
+                None => projection.to_lat_lon(x, z),
+            };
             s = s.min(p.lat);
             n = n.max(p.lat);
             w = w.min(p.lon);
@@ -195,7 +221,12 @@ impl EarthGenerator {
 
     /// The nearest river at block `(x, z)` for a lattice of `step` over `indexes`: the hit whose channel edge
     /// is nearest, ties to the lower reach id ([`RiverIndex::nearest`]'s choice).
-    pub(super) fn river_hit(indexes: &[Arc<RiverIndex>], x: f64, z: f64, step: f64) -> Option<RiverHit> {
+    pub(super) fn river_hit(
+        indexes: &[Arc<RiverIndex>],
+        x: f64,
+        z: f64,
+        step: f64,
+    ) -> Option<RiverHit> {
         let mut best: Option<RiverHit> = None;
         for index in indexes {
             if let Some(hit) = index.nearest(x, z, step) {
@@ -218,6 +249,7 @@ impl EarthGenerator {
         if self.land_source().is_none() || self.water.atlas.is_none() {
             return None;
         }
+        let x = self.canonical_i32(x);
         let r = self.point_rect(x, z, 1);
         let indexes = self.rivers_at_point(r);
         Self::river_hit(&indexes, f64::from(x) + 0.5, f64::from(z) + 0.5, 1.0)
@@ -346,7 +378,12 @@ impl EarthGenerator {
                     Some(result) if result.heights_m.len() == expected => {
                         let classes = class.zip(result.class_codes).and_then(|(c, codes)| {
                             (codes.len() == c.width * c.depth && codes.len() == expected)
-                                .then(|| codes.into_iter().map(LandClass::from_code).collect::<Option<Vec<_>>>())
+                                .then(|| {
+                                    codes
+                                        .into_iter()
+                                        .map(LandClass::from_code)
+                                        .collect::<Option<Vec<_>>>()
+                                })
                                 .flatten()
                         });
                         Ok((self.plan_surfaces(&result.heights_m), classes))
@@ -376,6 +413,9 @@ impl EarthGenerator {
         stride: i32,
         zoom_step: i32,
     ) -> Result<WaterColumns, Gap> {
+        // On the world map the window is read at its canonical copy (its answers are per column, not where), so
+        // every lap of the map has exactly the same water.
+        let x0 = self.canonical_i32(x0);
         let stride = stride.max(1);
         let pad = WINDOW_PAD as i32 * stride;
         let (px, pz) = (x0.saturating_sub(pad), z0.saturating_sub(pad));
@@ -384,6 +424,11 @@ impl EarthGenerator {
         // The classes go to the hook with the elevation when their plan can be made (every tile it may read is
         // held); otherwise, or without a hook, they are read here, on the CPU.
         let class_plan = || {
+            // The hook's class plan bakes the local tangent projection's formula in: a world map's classes are
+            // read on the CPU (the elevation plan is per column and projection-free, so it still goes there).
+            if self.field.projection().as_world_map().is_some() {
+                return None;
+            }
             let metres = f64::from(zoom_step.max(1)) * self.field.projection().metres_per_block();
             land.field()
                 .class_window_plan(px, pz, w, h, stride, metres)
@@ -443,7 +488,7 @@ impl EarthGenerator {
             Some(atlas) if class.contains(&LandClass::Water) => {
                 let (s, w_, n, e) = self.lat_lon_box(r);
                 let m = LAKE_BOX_MARGIN_DEG;
-                atlas.lakes_in(s - m, w_ - m, n + m, e + m)
+                lakes_in_box(atlas, s - m, w_ - m, n + m, e + m)
             }
             _ => Vec::new(),
         };
@@ -537,4 +582,45 @@ impl EarthGenerator {
     fn temperature_c(&self, a: Access, x: i32, z: i32) -> Result<Option<f64>, Gap> {
         Ok(self.dry_column(a, x, z)?.map(|d| d.temperature_c))
     }
+}
+
+impl EarthGenerator {
+    /// Block x at its canonical copy on the world map ([`horizon_earth::Projection::canonical_block_x`]), `x`
+    /// itself on a local map.
+    pub(super) fn canonical_i32(&self, x: i32) -> i32 {
+        self.field.projection().canonical_block_x(i64::from(x)) as i32
+    }
+}
+
+/// The lakes of the atlas in the box `south..north` by `west..east` whose longitudes may be continuous past
+/// +-180 (a box across the seam of the world map): the box wrapped into `[-180, 180)`, in two parts when it
+/// crosses the seam. A lake is listed once.
+pub(super) fn lakes_in_box(
+    atlas: &WaterAtlas,
+    south: f64,
+    west: f64,
+    north: f64,
+    east: f64,
+) -> Vec<Arc<Lake>> {
+    let parts: Vec<(f64, f64)> = if !(west.is_finite() && east.is_finite()) || east - west >= 360.0
+    {
+        vec![(-180.0, 180.0)]
+    } else {
+        let w = (west + 180.0).rem_euclid(360.0) - 180.0;
+        let e = w + (east - west);
+        if e <= 180.0 {
+            vec![(w, e)]
+        } else {
+            vec![(w, 180.0), (-180.0, e - 360.0)]
+        }
+    };
+    let mut out: Vec<Arc<Lake>> = Vec::new();
+    for (w, e) in parts {
+        for lake in atlas.lakes_in(south, w, north, e) {
+            if !out.iter().any(|l| Arc::ptr_eq(l, &lake)) {
+                out.push(lake);
+            }
+        }
+    }
+    out
 }

@@ -67,7 +67,7 @@ fn rig_with(settings: EarthSettings) -> Rig {
 }
 
 fn rig() -> Rig {
-    rig_with(EarthSettings::at(LAT0, LON0))
+    rig_with(EarthSettings::local_at(LAT0, LON0))
 }
 
 impl Rig {
@@ -236,7 +236,7 @@ fn a_cube_follows_the_terrain_rule_at_the_coast_on_a_slope_and_deep_underground(
 #[test]
 fn a_column_of_known_height_is_made_of_the_blocks_the_rule_says() {
     // Elevation 20 m everywhere, sea level at 30: the ground is under water.
-    let mut settings = EarthSettings::at(LAT0, LON0);
+    let mut settings = EarthSettings::local_at(LAT0, LON0);
     settings.sea_level_y = 30;
     let dir = TempDir::new();
     let fetcher = Arc::new(MemoryFetcher::new(|_, _| 20.0));
@@ -840,7 +840,7 @@ fn the_earth_kind_of_the_custom_generator_delegates_to_the_earth_generator() {
 fn settings_shape_the_world() {
     // Half a block per metre of height and double the relief: elevation 100 m at 2 m a block is 50 up, 100 with
     // the exaggeration; sea level at 10.
-    let mut settings = EarthSettings::at(LAT0, LON0);
+    let mut settings = EarthSettings::local_at(LAT0, LON0);
     settings.metres_per_block = 2.0;
     settings.vertical_exaggeration = 2.0;
     settings.sea_level_y = 10;
@@ -873,7 +873,7 @@ fn flat(
     metres_per_block: f64,
     elevation: impl Fn(f64) -> f64 + Send + Sync + 'static,
 ) -> (EarthGenerator, EarthBlocks, TempDir) {
-    let mut settings = EarthSettings::at(lat0, LON0);
+    let mut settings = EarthSettings::local_at(lat0, LON0);
     settings.metres_per_block = metres_per_block;
     let dir = TempDir::new();
     let store = Arc::new(TileStore::new(

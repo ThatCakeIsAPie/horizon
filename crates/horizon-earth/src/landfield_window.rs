@@ -161,8 +161,14 @@ impl Octave {
         };
         Some(Tables {
             noises: [build(salts[0]), build(salts[1])],
-            at_col: cols.iter().map(|c| (i128::from(c.i) - x_lo) as usize).collect(),
-            at_row: rows.iter().map(|c| (i128::from(c.i) - z_lo) as usize).collect(),
+            at_col: cols
+                .iter()
+                .map(|c| (i128::from(c.i) - x_lo) as usize)
+                .collect(),
+            at_row: rows
+                .iter()
+                .map(|c| (i128::from(c.i) - z_lo) as usize)
+                .collect(),
         })
     }
 
@@ -294,10 +300,7 @@ impl<'a> Reader<'a> {
         {
             return Ok(*last);
         }
-        if let Some(found) = tiles
-            .iter()
-            .position(|s| s.file == at.slot && s.no == no)
-        {
+        if let Some(found) = tiles.iter().position(|s| s.file == at.slot && s.no == no) {
             *last = found;
             return Ok(found);
         }
@@ -427,8 +430,12 @@ impl LandCoverField {
             return Ok(out);
         }
         let pixel = self.pixel_blocks(metres_per_sample);
+        // Canonical copies on the world map, as `class_at` takes them.
         let xs: Vec<f64> = (0..width)
-            .map(|i| f64::from(x0) + (i as f64) * f64::from(stride) + 0.5)
+            .map(|i| {
+                self.projection
+                    .canonical_x(f64::from(x0) + (i as f64) * f64::from(stride) + 0.5)
+            })
             .collect();
         let zs: Vec<f64> = (0..depth)
             .map(|j| f64::from(z0) + (j as f64) * f64::from(stride) + 0.5)

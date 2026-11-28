@@ -289,7 +289,7 @@ fn grow(
     code: u8,
     seed: i64,
 ) -> (usize, usize, usize) {
-    let mut settings = EarthSettings::at(LAT0, LON0);
+    let mut settings = EarthSettings::local_at(LAT0, LON0);
     settings.land_cover = true;
     settings.vegetation = true;
     let (elevation_dir, land_dir) = (TempDir::new(), TempDir::new());

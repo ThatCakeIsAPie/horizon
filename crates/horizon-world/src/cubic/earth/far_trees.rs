@@ -391,7 +391,7 @@ impl EarthGenerator {
 
     /// Whether the top of a column of `kind` is water.
     fn water_top(&self, kind: SurfaceKind) -> bool {
-        kind.is_water() || kind == SurfaceKind::Marsh
+        kind.is_water() || matches!(kind, SurfaceKind::Marsh | SurfaceKind::Void)
     }
 
     /// The trees of the jittered grids in the block of columns `cols` (stride 1): each candidate is kept
@@ -409,44 +409,80 @@ impl EarthGenerator {
         spacings.sort_unstable();
         spacings.dedup();
         let mut trees = Vec::new();
+        let runs = self.tree_grid_runs(ox, w);
         for sp in spacings {
-            let (c0x, c1x) = (ox.div_euclid(sp), (ox + w - 1).div_euclid(sp));
             let (c0z, c1z) = (oz.div_euclid(sp), (oz + w - 1).div_euclid(sp));
-            for cz in c0z..=c1z {
-                for cx in c0x..=c1x {
-                    let h = mix(cx, cz, sp as u64);
-                    let x = cx * sp + (h & 0xFFFF) as i32 % sp;
-                    let z = cz * sp + (h >> 16 & 0xFFFF) as i32 % sp;
-                    if x < ox || z < oz || x >= ox + w || z >= oz + w {
-                        continue;
+            for &(start, len, offset, base) in &runs {
+                let (c0x, c1x) = (
+                    (start - base).div_euclid(sp),
+                    (start + len - 1 - base).div_euclid(sp),
+                );
+                for cz in c0z..=c1z {
+                    for cx in c0x..=c1x {
+                        let h = mix(cx, cz, sp as u64);
+                        // The candidate in the grid's own (canonical) columns, then where it is in `cols`.
+                        let xc = base + cx * sp + (h & 0xFFFF) as i32 % sp;
+                        let z = cz * sp + (h >> 16 & 0xFFFF) as i32 % sp;
+                        if xc < start || xc >= start + len || z < oz || z >= oz + w {
+                            continue;
+                        }
+                        let x = xc + offset;
+                        let i = ((z - oz) * w + (x - ox)) as usize;
+                        let Some(style) = style(biomes[i]).filter(|s| s.spacing == sp) else {
+                            continue;
+                        };
+                        if !matches!(
+                            cols.kind(i),
+                            SurfaceKind::Grass
+                                | SurfaceKind::Scrub(_)
+                                | SurfaceKind::Moss(_)
+                                | SurfaceKind::Marsh
+                        ) || !allowed(classes[i], FeatureKind::Tree, xc, z)
+                        {
+                            continue;
+                        }
+                        let (species, height) = pick(&style, h);
+                        trees.push(Tree {
+                            x,
+                            z,
+                            s: cols.surfaces[i],
+                            style,
+                            species,
+                            h: height,
+                        });
                     }
-                    let i = ((z - oz) * w + (x - ox)) as usize;
-                    let Some(style) = style(biomes[i]).filter(|s| s.spacing == sp) else {
-                        continue;
-                    };
-                    if !matches!(
-                        cols.kind(i),
-                        SurfaceKind::Grass
-                            | SurfaceKind::Scrub(_)
-                            | SurfaceKind::Moss(_)
-                            | SurfaceKind::Marsh
-                    ) || !allowed(classes[i], FeatureKind::Tree, x, z)
-                    {
-                        continue;
-                    }
-                    let (species, height) = pick(&style, h);
-                    trees.push(Tree {
-                        x,
-                        z,
-                        s: cols.surfaces[i],
-                        style,
-                        species,
-                        h: height,
-                    });
                 }
             }
         }
         trees
+    }
+
+    /// The runs of columns `ox..ox + w` the jittered tree grids are laid over, as `(start, len, offset, base)`:
+    /// columns `start..start + len` of the grid (whose cells start at `base`), at `start + offset` in the
+    /// block of columns. On a local map one run, the columns themselves, cells from 0. On the world map the grid
+    /// lies over the canonical columns (`-period / 2..period / 2`, cells from `-period / 2`, the last one cut
+    /// at the seam), so every lap and both sides of the seam have the same trees; a block of columns across the
+    /// seam is two runs.
+    fn tree_grid_runs(&self, ox: i32, w: i32) -> Vec<(i32, i32, i32, i32)> {
+        let projection = self.field().projection();
+        let Some(period) = projection.period() else {
+            return vec![(ox, w, 0, 0)];
+        };
+        let half = period / 2;
+        let start = projection.canonical_block_x(i64::from(ox));
+        let offset = i64::from(ox) - start;
+        let first = (half - start).min(i64::from(w));
+        let mut runs = vec![(start as i32, first as i32, offset as i32, (-half) as i32)];
+        if first < i64::from(w) {
+            // The rest goes on from the west end of the map.
+            runs.push((
+                (-half) as i32,
+                (i64::from(w) - first) as i32,
+                (offset + period) as i32,
+                (-half) as i32,
+            ));
+        }
+        runs
     }
 
     /// Draws the far view's trees and snow of the cube `cube` into `out` (as [`EarthGenerator::generate`] made
@@ -594,7 +630,7 @@ impl EarthGenerator {
             });
             if let Some(style) = styled {
                 let cover = tree_share(classes[i]) * style.cover();
-                let h = mix(x, z, 0xFA57_0000 + u64::from(level));
+                let h = mix(self.hash_x(x), z, 0xFA57_0000 + u64::from(level));
                 let covered = if step >= SOLID_FROM_STEP {
                     cover >= SOLID_COVER
                 } else {

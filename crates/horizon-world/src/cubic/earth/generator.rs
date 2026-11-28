@@ -39,8 +39,8 @@
 //! box called uniform is the same block everywhere.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use horizon_core::position::SectionPos;
@@ -96,6 +96,8 @@ pub struct EarthBlocks {
     /// The glacier ice and the wet bare rock tops ([`SurfaceKind::Glacier`], [`SurfaceKind::Basalt`]).
     pub packed_ice: u32,
     pub blue_ice: u32,
+    /// The world map's pole wall ([`super::polar::pole_wall_rows`]): invisible, and nothing passes it.
+    pub barrier: u32,
     pub basalt: u32,
     pub smooth_basalt: u32,
     pub tuff: u32,
@@ -131,6 +133,7 @@ impl EarthBlocks {
             light_gray_terracotta: get("light_gray_terracotta")?,
             packed_ice: get("packed_ice")?,
             blue_ice: get("blue_ice")?,
+            barrier: get("barrier")?,
             basalt: get("basalt")?,
             smooth_basalt: get("smooth_basalt")?,
             tuff: get("tuff")?,
@@ -450,6 +453,9 @@ impl EarthGenerator {
     pub fn block_for(&self, y: i32, s: i32, kind: SurfaceKind) -> u32 {
         let (y, s) = (i64::from(y), i64::from(s));
         let b = &self.blocks;
+        if kind == SurfaceKind::Void {
+            return b.air;
+        }
         let ground = s - kind.sink();
         let depth = match kind {
             // A stone bed is stone from its top block down.
@@ -464,9 +470,17 @@ impl EarthGenerator {
             return b.stone;
         }
         if y > ground {
-            return if y <= s { b.water } else { b.air };
+            if y > s {
+                return b.air;
+            }
+            if let SurfaceKind::SeaIce { .. } = kind {
+                return super::polar::sea_ice_block(b, s - y);
+            }
+            return b.water;
         }
         match kind {
+            SurfaceKind::SeaIce { .. } => b.sand,
+            SurfaceKind::Void => b.air,
             SurfaceKind::Water { bed, .. } => match bed {
                 Bed::Sand => b.sand,
                 Bed::Gravel => b.gravel,
@@ -565,7 +579,13 @@ impl EarthGenerator {
     /// voxel above the real ground: a sandy shore a block over the sea stood as a box a voxel tall out of the
     /// water. Water and marsh keep their surface: it is the water's top, level with the near water.
     pub fn far_surface(s: i32, step: i32, kind: SurfaceKind) -> i32 {
-        if step <= 2 || kind.is_water() || kind == SurfaceKind::Marsh {
+        if step <= 2
+            || kind.is_water()
+            || matches!(
+                kind,
+                SurfaceKind::Marsh | SurfaceKind::SeaIce { .. } | SurfaceKind::Void
+            )
+        {
             s
         } else {
             s.saturating_sub(step / 2 - 1)
@@ -600,6 +620,13 @@ impl EarthGenerator {
             .projection()
             .to_lat_lon(f64::from(x) + 0.5, f64::from(z) + 0.5);
         (p.lat, p.lon)
+    }
+
+    /// The column x the per-column hashes (surface mixes, plant and tree shares) take: on the world map the
+    /// canonical copy of `x` ([`horizon_earth::Projection::canonical_block_x`]), so every lap of the map and
+    /// both sides of the seam pick the same; `x` itself on a local map.
+    pub fn hash_x(&self, x: i32) -> i32 {
+        self.field.projection().canonical_block_x(i64::from(x)) as i32
     }
 
     /// The latitude of the centre of block `(x, z)`.
@@ -718,6 +745,17 @@ impl EarthGenerator {
         zoom_step: i32,
         surfaces: &mut [i32],
     ) -> Result<(Vec<SurfaceKind>, Option<Vec<LandClass>>), Gap> {
+        // Polar rows of the world map are generalised from the last data row, without reading anything else.
+        if self.polar_rows(z0, depth, stride).any {
+            return self.polar_kinds_classes(
+                a,
+                [x0, z0],
+                [width, depth],
+                stride,
+                zoom_step,
+                surfaces,
+            );
+        }
         let at = |i: usize| {
             (
                 x0.saturating_add((i % width) as i32 * stride),
@@ -772,7 +810,9 @@ impl EarthGenerator {
         step: i32,
     ) -> Result<(i32, SurfaceKind), Gap> {
         if self.land.is_none() {
-            return Ok(self.surface_column(x, z, s0));
+            return Ok(self
+                .polar_column(z, s0)
+                .unwrap_or_else(|| self.surface_column(x, z, s0)));
         }
         let mut s = [s0];
         let kind = self.kinds_core(a, [x, z], [1, 1], step, step, &mut s)?[0];
@@ -808,7 +848,7 @@ impl EarthGenerator {
             self.latitude_at(x, z),
             s0 < self.sea_level,
             dry,
-            [x, z],
+            [self.hash_x(x), z],
             || self.slope_at(a, x, z, s0, stride, zoom_step),
         )?;
         Ok(if kind.is_water() && s0 < self.sea_level {
@@ -842,7 +882,7 @@ impl EarthGenerator {
                 .climate_at_blocking(fx, fz, BIOME_SAMPLE_M)
                 .map_err(|e| Gap::Load(LoadError::Fetch(e)))?,
         };
-        Ok(climate.map(|c| DryColumn::new(c, x, z)))
+        Ok(climate.map(|c| DryColumn::new(c, self.hash_x(x), z)))
     }
 
     /// `r` grown by what the kinds of its columns read beyond it (the water rules' window of
@@ -1048,6 +1088,10 @@ impl EarthGenerator {
     }
 
     pub(super) fn surface_core(&self, a: Access, x: i32, z: i32, step: i32) -> Result<i32, Gap> {
+        // Nothing is past the pole: no ground to read.
+        if self.polar_row(z) == super::polar::PolarRow::Past {
+            return Ok(super::polar::VOID_SURFACE_Y);
+        }
         let zoom = self.zoom_for_step(step);
         let got = match a {
             Access::Local => self.field.surface_y(x, z, zoom),
@@ -1095,7 +1139,16 @@ impl EarthGenerator {
         max: [i32; 3],
         step: i32,
     ) -> Result<Fill, Gap> {
-        self.box_core_up(a, min, max, step, 0)
+        let fill = self.box_core_up(a, min, max, step, 0)?;
+        // A box of blocks holding a pole wall row is not air ([`Self::cube_core`]); far samples skip the wall.
+        let walled = step <= 1
+            && super::polar::pole_wall_rows(self.field().projection())
+                .is_some_and(|rows| rows.iter().any(|&z| (min[2]..=max[2]).contains(&z)));
+        Ok(if walled && fill == Fill::Air {
+            Fill::Mixed
+        } else {
+            fill
+        })
     }
 
     /// [`EarthGenerator::box_core`] where the air counts only from `up` blocks over the highest ground: what
@@ -1115,6 +1168,11 @@ impl EarthGenerator {
             z1: max[2],
             zoom: self.zoom_for_step(step),
         };
+        // Past a pole there is nothing; a box partly past one reads the map's part of it.
+        let (inside, polar) = self.map_part(r);
+        let Some(r) = inside else {
+            return Ok(Fill::Air);
+        };
         let (lo, hi) = self.range_of(a, r)?;
         // The voxels the box touches, whole: a voxel is one block, whatever part of it the box holds.
         let step = step.max(1);
@@ -1123,8 +1181,13 @@ impl EarthGenerator {
         let s_hi = self.vertical_block(hi).saturating_add(up);
         // A land voxel holding the surface is drawn as air when the ground fills less than half of it
         // ([`Self::far_surface`]): solid only under the lowest top that can be drawn.
-        let s_lo = Self::far_surface(self.vertical_block(lo), step, SurfaceKind::Grass);
-        Ok(self.classify_heights(ymin, ymax, s_lo, s_hi))
+        let s_lo = if polar.any_past {
+            super::polar::VOID_SURFACE_Y
+        } else {
+            Self::far_surface(self.vertical_block(lo), step, SurfaceKind::Grass)
+        };
+        let fill = self.classify_heights(ymin, ymax, s_lo, s_hi);
+        Ok(self.polar_fill(fill, polar, ymax, s_lo))
     }
 
     pub(super) fn node_core(
@@ -1146,14 +1209,49 @@ impl EarthGenerator {
         cube: SectionPos,
         out: &mut [u32; 4096],
     ) -> Result<Option<u32>, Gap> {
+        let uniform = self.cube_terrain(a, cube, out)?;
+        // The world map's poles: a wall of barrier the whole height of the world, one row past each pole line.
+        let walls = super::polar::pole_wall_rows(self.field().projection());
+        let mut walled = false;
+        for z in walls.into_iter().flatten() {
+            if z >> 4 == cube.z {
+                let lz = (z & 15) as usize;
+                for y in 0..16 {
+                    for x in 0..16 {
+                        out[y << 8 | lz << 4 | x] = self.blocks.barrier;
+                    }
+                }
+                walled = true;
+            }
+        }
+        Ok(if walled { None } else { uniform })
+    }
+
+    fn cube_terrain(
+        &self,
+        a: Access,
+        cube: SectionPos,
+        out: &mut [u32; 4096],
+    ) -> Result<Option<u32>, Gap> {
         let r = cube_rect(cube, self.base_zoom);
         let y0 = cube.y * 16;
-        let (lo, hi) = self.range_of(a, r)?;
-        let fill = self.classify_heights(
-            y0,
+        // Past a pole there is nothing; a cube partly past one proves only from the map's part of it.
+        let (inside, polar) = self.map_part(r);
+        let Some(inner) = inside else {
+            out.fill(self.blocks.air);
+            return Ok(Some(self.blocks.air));
+        };
+        let (lo, hi) = self.range_of(a, inner)?;
+        let s_lo = if polar.any_past {
+            super::polar::VOID_SURFACE_Y
+        } else {
+            self.vertical_block(lo)
+        };
+        let fill = self.polar_fill(
+            self.classify_heights(y0, y0 + 15, s_lo, self.vertical_block(hi)),
+            polar,
             y0 + 15,
-            self.vertical_block(lo),
-            self.vertical_block(hi),
+            s_lo,
         );
         if let Some(id) = self.fill_block(fill) {
             out.fill(id);
@@ -1180,16 +1278,27 @@ impl EarthGenerator {
     }
 
     pub(super) fn tops_core(&self, a: Access, cx: i32, cz: i32) -> Result<Vec<i32>, Gap> {
-        self.surfaces_of(
-            a,
-            Rect {
-                x0: cx * 16,
-                z0: cz * 16,
-                x1: cx * 16 + 15,
-                z1: cz * 16 + 15,
-                zoom: self.base_zoom,
-            },
-        )
+        let r = Rect {
+            x0: cx * 16,
+            z0: cz * 16,
+            x1: cx * 16 + 15,
+            z1: cz * 16 + 15,
+            zoom: self.base_zoom,
+        };
+        // Past a pole there is no ground: its rows are not read.
+        let polar = self.polar_span(r.z0, r.z1);
+        if polar.all_past {
+            return Ok(vec![super::polar::VOID_SURFACE_Y; 256]);
+        }
+        let mut tops = self.surfaces_of(a, r)?;
+        if polar.any_past {
+            for (j, row) in tops.chunks_mut(16).enumerate() {
+                if self.polar_row(r.z0 + j as i32) == super::polar::PolarRow::Past {
+                    row.fill(super::polar::VOID_SURFACE_Y);
+                }
+            }
+        }
+        Ok(tops)
     }
 
     fn vertical_block(&self, elevation_m: f32) -> i32 {
@@ -1304,7 +1413,11 @@ impl EarthGenerator {
     /// proves stone with, so a node's sky cover can be known without reading its columns.
     pub fn ground_floor(&self, level: u32, x: i32, z: i32) -> Result<i32, NotReady> {
         let r = self.node_rect(level, x, z);
-        let (lo, _) = self.ready(r, self.range_of(Access::Local, r))?;
+        let (inside, polar) = self.map_part(r);
+        let Some(inner) = inside.filter(|_| !polar.any_past) else {
+            return Ok(super::polar::VOID_SURFACE_Y);
+        };
+        let (lo, _) = self.ready(r, self.range_of(Access::Local, inner))?;
         let carve = if self.land.is_some() {
             MAX_CARVE
         } else {

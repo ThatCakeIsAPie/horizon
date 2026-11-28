@@ -90,7 +90,9 @@ impl EarthOres {
         } else {
             super::Biome::Plains.name()
         };
-        let mut rand = coords_seed_random(self.seed ^ ORE_SALT, cube.x, cube.y, cube.z);
+        // The canonical cube on the world map, so every lap of the map has the same ores.
+        let cx = generator.hash_x(cube.x.saturating_mul(16)) >> 4;
+        let mut rand = coords_seed_random(self.seed ^ ORE_SALT, cx, cube.y, cube.z);
         let g = |x: i32, z: i32| ground.at(x, z);
         let lat_lon = |x: i32, z: i32| generator.lat_lon_at(x, z);
         let ctx = OreCtx {
@@ -125,7 +127,7 @@ impl EarthOres {
                 for y in min[1]..=high {
                     let depth = g - y;
                     let deep = depth >= DEEPSLATE_FULL
-                        || hash_unit(self.seed, DEEPSLATE_SALT, x, y, z)
+                        || hash_unit(self.seed, DEEPSLATE_SALT, ground.generator.hash_x(x), y, z)
                             < f64::from(depth - DEEPSLATE_TOP)
                                 / f64::from(DEEPSLATE_FULL - DEEPSLATE_TOP);
                     if deep && world.block([x, y, z]) == self.stone {

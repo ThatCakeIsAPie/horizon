@@ -30,7 +30,7 @@ fn water_rig(
     class: impl Fn(f64, f64) -> u8 + Clone,
     atlas: impl FnOnce(&EarthGenerator) -> WaterAtlas,
 ) -> LandRig {
-    let mut rig = LandRig::new(EarthSettings::at(lat0, LON0), elevation, class);
+    let mut rig = LandRig::new(EarthSettings::local_at(lat0, LON0), elevation, class);
     let atlas: &'static WaterAtlas = Box::leak(Box::new(atlas(&rig.generator)));
     rig.generator = EarthGenerator::new(&rig.settings, rig.store.clone(), rig.blocks)
         .unwrap()

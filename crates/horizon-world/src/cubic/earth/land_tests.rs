@@ -41,7 +41,7 @@ pub(super) struct LandRig {
 }
 
 /// The files a test near `(lat, lon)` can touch (about 0.7 degrees around it).
-fn files_near(lat: f64, lon: f64) -> BTreeSet<WorldCoverFile> {
+pub(super) fn files_near(lat: f64, lon: f64) -> BTreeSet<WorldCoverFile> {
     [-0.7, 0.7]
         .into_iter()
         .flat_map(|dlat| [-0.7, 0.7].into_iter().map(move |dlon| (dlat, dlon)))
@@ -65,7 +65,7 @@ impl LandRig {
     }
 
     /// The rig over a land-cover fetcher of the caller's.
-    fn over(
+    pub(super) fn over(
         settings: &mut EarthSettings,
         elevation: impl Fn(f64, f64) -> f64 + Send + Sync + 'static,
         land: Arc<MemoryLandCover>,
@@ -104,7 +104,7 @@ impl LandRig {
     /// A rig of one class over level ground of `metres` at `(lat0, LON0)`.
     pub(super) fn level(lat0: f64, metres: f64, class: u8) -> Self {
         Self::new(
-            EarthSettings::at(lat0, LON0),
+            EarthSettings::local_at(lat0, LON0),
             move |_, _| metres,
             move |_, _| class,
         )
@@ -179,7 +179,7 @@ fn blocks_of(g: &EarthGenerator, c: SectionPos) -> (Box<[u32; 4096]>, Option<u32
 }
 
 fn terrain_rig(class: impl Fn(f64, f64) -> u8 + Clone) -> LandRig {
-    LandRig::new(EarthSettings::at(LAT0, LON0), terrain, class)
+    LandRig::new(EarthSettings::local_at(LAT0, LON0), terrain, class)
 }
 
 // --- Off means off ---------------------------------------------------------------------------------------------
@@ -187,7 +187,7 @@ fn terrain_rig(class: impl Fn(f64, f64) -> u8 + Clone) -> LandRig {
 #[test]
 fn with_land_cover_off_or_no_source_the_terrain_is_bit_for_bit_the_elevation_only_terrain() {
     // A map that would change every column (all water) is handed in, but the setting is off.
-    let mut settings = EarthSettings::at(LAT0, LON0);
+    let mut settings = EarthSettings::local_at(LAT0, LON0);
     let mut land = MemoryLandCover::new();
     for file in files_near(LAT0, LON0) {
         land = land.with_classes(file, 384, 96, 2, |_, _| 80);
@@ -317,7 +317,7 @@ fn bare_steep_ground_and_bare_ground_in_the_alpine_band_is_stone() {
     let b = LandRig::level(45.0, 0.0, 60).blocks;
     // A slope of one block per block to the north, with a bare map.
     let steep = LandRig::new(
-        EarthSettings::at(45.0, LON0),
+        EarthSettings::local_at(45.0, LON0),
         |lat, _| 500.0 + (lat - 45.0) * 111_194.9,
         |_, _| 60,
     );
@@ -327,7 +327,7 @@ fn bare_steep_ground_and_bare_ground_in_the_alpine_band_is_stone() {
     band.check(0, 0, |y, s| if y <= s { b.stone } else { b.air });
     // A gentle slope (0.2 block per block) stays sand.
     let gentle = LandRig::new(
-        EarthSettings::at(45.0, LON0),
+        EarthSettings::local_at(45.0, LON0),
         |lat, _| 300.0 + (lat - 45.0) * 111_194.9 * 0.2,
         |_, _| 60,
     );
@@ -496,7 +496,7 @@ fn moss_takes_its_mixed_top() {
 /// about 2.6 km across at the origin when `town` is set. Without the town it is the control.
 fn town_rig(around: u8, town: bool) -> LandRig {
     LandRig::new(
-        EarthSettings::at(LAT0, LON0),
+        EarthSettings::local_at(LAT0, LON0),
         |_, _| 100.0,
         move |lat, lon| {
             let inside = (lat - LAT0).abs() < 0.012 && (lon - LON0).abs() < 0.012;
@@ -627,7 +627,7 @@ fn a_column_without_data_follows_the_elevation_rule() {
 #[test]
 fn a_file_the_source_does_not_have_is_no_data_asked_for_once_and_never_waited_for() {
     // Open ocean: the source has no file anywhere here.
-    let mut settings = EarthSettings::at(LAT0, LON0);
+    let mut settings = EarthSettings::local_at(LAT0, LON0);
     let land = Arc::new(MemoryLandCover::new());
     let rig = LandRig::over(&mut settings, terrain, land.clone());
     let start = std::time::Instant::now();
@@ -993,7 +993,7 @@ fn generation_with_land_cover_is_the_same_on_every_thread_in_every_order() {
 
 #[test]
 fn the_terrain_key_of_a_land_cover_world_never_matches_one_without() {
-    let mut off = EarthSettings::at(LAT0, LON0);
+    let mut off = EarthSettings::local_at(LAT0, LON0);
     let mut on = off.clone();
     on.land_cover = true;
     assert_ne!(off.terrain_key(), on.terrain_key());

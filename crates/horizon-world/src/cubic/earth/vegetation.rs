@@ -246,6 +246,10 @@ impl EarthVegetationMask {
 
 impl VegetationMask for EarthVegetationMask {
     fn allows(&self, x: i32, z: i32, feature: &str) -> bool {
+        // Nothing grows on polar ice or past the pole.
+        if self.generator.polar_row(z) != super::polar::PolarRow::Map {
+            return false;
+        }
         match self.class_at(x, z) {
             Some(class) => {
                 let kind = FeatureKind::of(feature);
@@ -254,7 +258,7 @@ impl VegetationMask for EarthVegetationMask {
                     && matches!(class, LandClass::Shrub | LandClass::Grass))
                 .then(|| self.biome_at(x, z))
                 .flatten();
-                allowed_in(class, kind, x, z, biome)
+                allowed_in(class, kind, self.generator.hash_x(x), z, biome)
             }
             None => false,
         }

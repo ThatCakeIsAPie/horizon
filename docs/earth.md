@@ -711,6 +711,47 @@ header and index once; each 1-degree cell is inflated and decoded the first time
   treats a pixel as the area it covers), and whether overview levels keep class boundaries well (they are taken as
   the file gives them). See the real-data check in the pull request for how the rules look at the Grand Canyon.
 
+## World map
+
+A new Earth world lies on one fixed map of the whole globe: block x is longitude and block z is latitude, at the
+same number of degrees per block everywhere (north is towards negative z). The origin only says where you spawn,
+so two worlds at the same scale have the same terrain wherever they start.
+
+- **It goes round.** Walk east for one *period* (the equator's length in blocks, rounded; about 40 million blocks
+  at 1 block = 1 m) and you are back where you started. The generator answers every column from its copy on the
+  main map, and every random choice (surface mixes, which plant goes where, far trees, ores) uses that copy's
+  coordinates, so each lap is the same block for block and the 180th meridian has no seam. The far view does the
+  same with each copy it draws.
+- **Crossing the seam.** The world keeps one copy of each place: block x runs from minus half a period to half a
+  period, and a cube east or west of that is stored, generated and populated at its copy there, so an edit near
+  the seam is seen from both sides (`cubic_wrap.rs`; a population whose region spans the seam writes the cubes of
+  the far side at their copies). When a player walks past the seam line the server moves them a whole period back
+  into the strip with the columns and entities near them, and tells their client, which moves everything it holds
+  by the same amount in one frame (`horizon:cubic_wrap`): nothing is reloaded and nothing jumps. The far view keeps
+  counting laps, so its terrain never moves either. Block positions kept inside a block entity's own data (a
+  beehive's flower) are not moved with it.
+- **East-west is stretched near the poles.** A block covers the same angle of longitude at every latitude, so at
+  latitude 60 it spans half as much real ground as at the equator, and the map is twice as wide as the ground.
+  Ground is stretched east-west in proportion, and slopes in that direction are gentler than they are in reality.
+  North-south is true. The elevation tiles are read at the zoom that gives one pixel per block east-west.
+  North-south they then give more detail than needed, which costs nothing in quality.
+- **The poles.** The elevation data stops at 85.05 degrees. From there to the pole, the map continues the
+  last row of data: where that row is sea, the sea freezes, with its top block ice and the two blocks under it
+  packed ice over the water (frozen ocean, or deep frozen ocean where the sea is deeper than 200 m). Where it is
+  land, an ice sheet sits at the same height: a snow block, packed ice six blocks deep, then stone (snowy plains,
+  snowy slopes from 1,500 m, frozen peaks from 3,000 m). Nothing grows there, and land cover and climate are not
+  read there, because they have no data. The pole itself is a line (z = minus or plus a quarter of the period).
+  Past it there is nothing at all: air down to the bottom of the world, near and far. One block past each pole
+  line stands a wall of barrier the whole height of the world: the map's north and south border.
+- **Spawn.** The place picked on the Earth page (typed or from the list) is where the world spawns: block
+  x = R times its longitude, z = minus R times its latitude (R = 6,378,137 m over the metres per block). The Map
+  row there switches a world back to a local map round that place (`"map": "local"` in `cubicgen.json`; the
+  world map is `"map": "world"`, the default for new worlds).
+- **Flying high.** In a cubic level creative flight gets faster with the height above the ground: vanilla up to
+  32 blocks over it, then in proportion (about 3,400 blocks a second at 10,000 up). Near the top of the world (8,387,583, just
+  under the top of the cube range) the whole map is crossed in about 14 seconds, and from there it reads as the
+  flat world map. Flight stops at that height (`altitude_flight.rs`).
+
 ## Known limits
 
 - **Elevation only, one biome (land cover off).** Without land cover there are no rivers. The surface is grass, bare stone or snow by height and

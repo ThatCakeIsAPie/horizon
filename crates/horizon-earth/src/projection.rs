@@ -143,11 +143,13 @@ impl LocalTangent {
     }
 }
 
-/// How world blocks map to the globe. One kind exists today; a whole-globe mapping can be added as another
-/// variant without changing the callers, which only use the methods below.
+/// How world blocks map to the globe: a local tangent map around a world's origin, or the fixed world map
+/// ([`crate::worldmap`], branch `earth/worldmap`). Callers only use the methods below.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Projection {
     Tangent(LocalTangent),
+    /// The fixed equirectangular world map, periodic east-west.
+    WorldMap(crate::worldmap::WorldMap),
 }
 
 impl Projection {
@@ -156,13 +158,76 @@ impl Projection {
         LocalTangent::new(lat0, lon0, metres_per_block).map(Self::Tangent)
     }
 
+    /// The fixed world map at `metres_per_block` ([`crate::worldmap::WorldMap`]).
+    pub fn world_map(metres_per_block: f64) -> Result<Self, ProjectionError> {
+        if !(metres_per_block.is_finite() && metres_per_block > 0.0) {
+            return Err(ProjectionError::BadScale(metres_per_block));
+        }
+        Ok(Self::WorldMap(crate::worldmap::WorldMap::new(
+            metres_per_block,
+        )))
+    }
+
+    /// The world map, when this is one.
+    pub fn as_world_map(&self) -> Option<&crate::worldmap::WorldMap> {
+        match self {
+            Self::WorldMap(m) => Some(m),
+            Self::Tangent(_) => None,
+        }
+    }
+
+    /// The east-west period in blocks of a map that wraps (the world map), `None` for a local one.
+    pub fn period(&self) -> Option<i64> {
+        self.as_world_map().map(|m| m.period())
+    }
+
     /// The world point `(x, z)` (fractional blocks) to latitude and longitude. The longitude wraps into
     /// `[-180, 180)`; the latitude is not clamped, so it may pass the poles far from the origin.
+    ///
+    /// On the world map the longitude is computed from the canonical copy of `x`
+    /// ([`Projection::canonical_x`]), so `x` and `x + k * period` give bit-identical answers, and the latitude is
+    /// clamped to +-90 (past the poles it stays at the pole, never NaN).
     pub fn to_lat_lon(&self, x: f64, z: f64) -> LatLon {
+        if let Self::WorldMap(m) = self {
+            return m.to_lat_lon(x, z);
+        }
         let at = self.to_lat_lon_unwrapped(x, z);
         LatLon {
             lat: at.lat,
             lon: wrap_longitude(at.lon),
+        }
+    }
+
+    /// The canonical copy of a fractional world x: on the world map `x` wrapped into `[-period / 2, period / 2)`
+    /// (exact for whole and half blocks), on a local map `x` itself. Per-point reads convert this to a longitude
+    /// so every lap of the map reads bit-identical data.
+    pub fn canonical_x(&self, x: f64) -> f64 {
+        match self {
+            Self::Tangent(_) => x,
+            Self::WorldMap(m) => m.wrap_x(x),
+        }
+    }
+
+    /// The canonical copy of a block column x ([`Projection::canonical_x`] for whole blocks).
+    pub fn canonical_block_x(&self, x: i64) -> i64 {
+        match self {
+            Self::Tangent(_) => x,
+            Self::WorldMap(m) => m.wrap_block_x(x),
+        }
+    }
+
+    /// The whole number of periods (in blocks, a multiple of the period; 0 on a local map) to add to block x to
+    /// reach its canonical copy: `canonical_block_x(x) - x`.
+    pub fn canonical_shift(&self, x: i64) -> i64 {
+        self.canonical_block_x(x) - x
+    }
+
+    /// Whether the block row `z` is past a pole of the world map (`z < -pole` or `z >= pole`, the pole line at
+    /// `period / 4`): nothing is generated there. Always false on a local map.
+    pub fn is_past_pole(&self, z: i64) -> bool {
+        match self {
+            Self::Tangent(_) => false,
+            Self::WorldMap(m) => m.is_past_pole(z),
         }
     }
 
@@ -178,6 +243,7 @@ impl Projection {
                     lon: t.origin.lon + east / t.metres_per_degree_lon(),
                 }
             }
+            Self::WorldMap(m) => m.to_lat_lon_unwrapped(x, z),
         }
     }
 
@@ -189,6 +255,16 @@ impl Projection {
                 let north = (lat - t.origin.lat).to_radians() * EARTH_RADIUS_M;
                 (east / t.metres_per_block, -north / t.metres_per_block)
             }
+            Self::WorldMap(m) => m.from_lat_lon(lat, lon),
+        }
+    }
+
+    /// Like [`Projection::from_lat_lon`], but on a map that wraps the copy of the point nearest `near_x` (so a
+    /// river point read for a place by the seam lands on the place's side). A local map has one copy.
+    pub fn from_lat_lon_near(&self, lat: f64, lon: f64, near_x: f64) -> (f64, f64) {
+        match self {
+            Self::Tangent(_) => self.from_lat_lon(lat, lon),
+            Self::WorldMap(m) => m.from_lat_lon_near(lat, lon, near_x),
         }
     }
 
@@ -196,13 +272,17 @@ impl Projection {
     pub fn metres_per_block(&self) -> f64 {
         match self {
             Self::Tangent(t) => t.metres_per_block,
+            Self::WorldMap(m) => m.metres_per_block(),
         }
     }
 
-    /// The latitude at which ground resolution is judged (the origin's).
+    /// The latitude at which ground resolution is judged (the origin's). On the world map a tile pixel spans
+    /// the same number of blocks east-west at every latitude (both are linear in longitude), and that is the
+    /// coarser direction, so it is judged as at the equator.
     pub fn reference_latitude(&self) -> f64 {
         match self {
             Self::Tangent(t) => t.origin.lat,
+            Self::WorldMap(_) => 0.0,
         }
     }
 }
@@ -379,6 +459,44 @@ mod tests {
         assert!(Projection::local(0.0, 0.0, f64::NAN).is_err());
         assert!(Projection::local(89.0, 0.0, 1.0).is_err());
         assert!(Projection::local(0.0, f64::INFINITY, 1.0).is_err());
+    }
+
+    #[test]
+    fn the_world_map_puts_lat_lon_straight_onto_blocks_and_back() {
+        let p = Projection::world_map(1.0).unwrap();
+        let m = *p.as_world_map().unwrap();
+        let r = m.radius_blocks();
+        // x = R lon, z = -R lat (radians).
+        for (lat, lon) in [
+            (0.0, 0.0),
+            (36.1, -112.1),
+            (43.73, 7.42),
+            (-33.9, 151.2),
+            (60.0, 179.9),
+        ] {
+            let (x, z) = p.from_lat_lon(lat, lon);
+            assert!(
+                (x - r * f64::to_radians(lon)).abs() < 1e-6,
+                "{lat},{lon}: x {x}"
+            );
+            assert!(
+                (z + r * f64::to_radians(lat)).abs() < 1e-6,
+                "{lat},{lon}: z {z}"
+            );
+            let back = p.to_lat_lon(x, z);
+            assert!((back.lat - lat).abs() < 1e-12 && (back.lon - lon).abs() < 1e-12);
+        }
+        // At 1 block = 1 m the map spans about +-20.05 M blocks east-west and +-10.03 M north-south.
+        let half = m.period() as f64 / 2.0;
+        assert!((20_000_000.0..20_100_000.0).contains(&half));
+        assert!((m.pole_z() - half / 2.0).abs() < 1e-9);
+        assert!((p.to_lat_lon(0.0, -m.pole_z()).lat - 90.0).abs() < 1e-12);
+        // One period east is the same place.
+        let a = p.to_lat_lon(1234.5, -777.0);
+        let b = p.to_lat_lon(1234.5 + m.period() as f64, -777.0);
+        assert!((a.lon - b.lon).abs() < 1e-9 && (a.lat - b.lat).abs() < 1e-12);
+        assert_eq!(p.reference_latitude(), 0.0);
+        assert!(Projection::world_map(0.0).is_err());
     }
 
     #[test]

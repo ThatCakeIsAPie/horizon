@@ -450,6 +450,26 @@ pub enum LevelEvent {
     },
 }
 
+impl LevelEvent {
+    /// The block the event is at, for moving it (the world map's wrap).
+    pub fn pos_mut(&mut self) -> &mut BlockPos {
+        match self {
+            Self::LevelEvent { pos, .. }
+            | Self::Sound { pos, .. }
+            | Self::ContainerLootTable { pos, .. }
+            | Self::DropResources { pos, .. }
+            | Self::FallingBlock { pos, .. }
+            | Self::GrowTree { pos, .. }
+            | Self::PlaceFeature { pos, .. }
+            | Self::PrimeTnt { pos, .. }
+            | Self::BlockEvent { pos, .. }
+            | Self::BlockEntityEvent { pos, .. }
+            | Self::Player { pos, .. }
+            | Self::GameEvent { pos, .. } => pos,
+        }
+    }
+}
+
 /// What spreads from one block to another (`LevelAccess::allow_spread`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spread {

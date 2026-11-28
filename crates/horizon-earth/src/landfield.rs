@@ -971,7 +971,12 @@ impl LandCoverField {
     /// The class at the world point `(x, z)` (fractional blocks; add 0.5 for a block's centre), read at the
     /// overview level that suits `metres_per_sample` of ground, after the warp and with the pixels' corners
     /// rounded (see [`LandCoverField`]). The store's [`LandCoverStore::lookup`] is the same read without either.
+    ///
+    /// On the world map the point is first brought to its canonical copy ([`Projection::canonical_x`]), so
+    /// the warp (noise over block coordinates) and the read are the same on every lap; the warp jumps once,
+    /// along the seam meridian.
     pub fn class_at(&self, x: f64, z: f64, metres_per_sample: f64) -> Lookup {
+        let x = self.projection.canonical_x(x);
         let (x, z) = self.warped(x, z, metres_per_sample);
         let at = self.projection.to_lat_lon(x, z);
         self.store.lookup_smooth(at.lat, at.lon, metres_per_sample)
@@ -1039,6 +1044,10 @@ impl LandCoverField {
         let reach = LAND_WARP_MAX_PX + 1.0;
         let (gx, gz) = (reach * px + 1.0, reach * pz + 1.0);
         let (xa, xb) = (f64::from(x0.min(x1)) - gx, f64::from(x0.max(x1)) + 1.0 + gx);
+        // On the world map the copy of the rectangle on the canonical map (whole periods away, so the same
+        // ground): its longitudes are then within a rectangle's width of [-180, 180).
+        let lap = self.projection.canonical_x(xa) - xa;
+        let (xa, xb) = (xa + lap, xb + lap);
         let (za, zb) = (f64::from(z0.min(z1)) - gz, f64::from(z0.max(z1)) + 1.0 + gz);
         let (xm, zm) = ((xa + xb) / 2.0, (za + zb) / 2.0);
         let mut south = f64::INFINITY;
@@ -1084,10 +1093,10 @@ pub mod gpu;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use crate::testing::{
         SyntheticTiff, TempDir, TiffSpec, encode_tiff, encode_tiff_u16, serve_range,
     };
+    use std::collections::HashMap;
 
     const CODES: [u8; 12] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100, 0];
 

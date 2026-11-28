@@ -816,6 +816,10 @@ impl ClimateField {
         metres_per_sample: f64,
     ) -> Vec<ClimateFetch> {
         let (xa, xb) = (f64::from(x0.min(x1)), f64::from(x0.max(x1)) + 1.0);
+        // On the world map the copy of the rectangle on the canonical map (whole periods away, so the same
+        // ground): its longitudes are then within a rectangle's width of [-180, 180).
+        let lap = self.projection.canonical_x(xa) - xa;
+        let (xa, xb) = (xa + lap, xb + lap);
         let (za, zb) = (f64::from(z0.min(z1)), f64::from(z0.max(z1)) + 1.0);
         let (xm, zm) = ((xa + xb) / 2.0, (za + zb) / 2.0);
         let mut south = f64::INFINITY;

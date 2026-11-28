@@ -115,7 +115,7 @@ impl EarthGenerator {
             Some(atlas) if class.contains(&LandClass::Water) => {
                 let (s, w_, n, e) = self.lat_lon_box(r);
                 let m = LAKE_BOX_MARGIN_DEG;
-                atlas.lakes_in(s - m, w_ - m, n + m, e + m)
+                super::water_gen::lakes_in_box(atlas, s - m, w_ - m, n + m, e + m)
             }
             _ => Vec::new(),
         };
