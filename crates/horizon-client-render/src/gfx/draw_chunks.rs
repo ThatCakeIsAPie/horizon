@@ -32,15 +32,16 @@ fn chunk(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-/// Largest count of a chunk: `HORIZON_DRAW_CHUNK=<n>` (0: the whole region in one draw, as
-/// before). 4096 by default: a few dozen draws a frame at 90k records.
+/// Largest count of a chunk: `HORIZON_DRAW_CHUNK=<n>`, e.g. 4096 (a few dozen draws a frame
+/// at 90k records). Opt-in until the bench measures it: 0 (the default) draws each region
+/// in one call, as before.
 pub fn chunk_env() -> u32 {
     static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CHUNK.get_or_init(|| {
         std::env::var("HORIZON_DRAW_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4096)
+            .unwrap_or(0)
     })
 }
 

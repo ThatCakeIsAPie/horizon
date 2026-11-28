@@ -724,8 +724,8 @@ pub(super) struct FarCull {
     /// apply, cull, count, scan, scatter.
     pipelines: [wgpu::ComputePipeline; 5],
     phase2: Option<Phase2>,
-    /// Each page's count draw cut into chunks with a count each (`draw_chunks`), unless
-    /// `HORIZON_DRAW_CHUNK=0`.
+    /// Each page's count draw cut into chunks with a count each (`draw_chunks`), with
+    /// `HORIZON_DRAW_CHUNK=<n>` above 0.
     chunks: Option<super::draw_chunks::DrawChunks>,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
