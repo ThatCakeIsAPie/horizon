@@ -86,6 +86,8 @@ pub fn default_block_names() -> Vec<String> {
         "gray_concrete",
         "light_gray_concrete",
         "stone_bricks",
+        // The world map's pole walls.
+        "barrier",
     ] {
         let name = format!("minecraft:{n}");
         if !names.contains(&name) {

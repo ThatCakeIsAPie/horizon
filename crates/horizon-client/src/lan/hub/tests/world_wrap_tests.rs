@@ -173,11 +173,30 @@ fn world_wrap_cross_moves_a_guest_past_the_seam_with_one_wrap_and_nothing_sent_a
         later.extend(seen(&rx));
     }
     assert!(
-        !later
-            .iter()
-            .any(|s| matches!(s, Seen::Forget(..) | Seen::Wrap { .. })),
-        "nothing forgotten, no second wrap: {later:?}"
+        !later.iter().any(|s| matches!(s, Seen::Wrap { .. })),
+        "no second wrap: {later:?}"
     );
+    // Crossing x = P/2 is also a step of one chunk east (chunk P/32 - 1 to -P/32), so the view's west
+    // edge may drop out as on any step: a column forgotten is one held that the step took farther away,
+    // never one the wrap itself lost.
+    let old_centre = ((start[0].floor() as i32 >> 4) + (dx >> 4), 0);
+    let new_centre = (((crossed - P as f64).floor() as i32) >> 4, 0);
+    assert_eq!(new_centre.0, old_centre.0 + 1);
+    let d2 = |(x, z): (i32, i32), (cx, cz): (i32, i32)| {
+        i64::from(x - cx).pow(2) + i64::from(z - cz).pow(2)
+    };
+    for s in &later {
+        if let Seen::Forget(x, z) = *s {
+            assert!(
+                shifted.contains(&(x, z)),
+                "forgot a column not held: {x},{z}"
+            );
+            assert!(
+                d2((x, z), new_centre) > d2((x, z), old_centre),
+                "forgot a column the step did not take away: {x},{z}"
+            );
+        }
+    }
     let resent: Vec<_> = later
         .iter()
         .filter_map(|s| match s {
