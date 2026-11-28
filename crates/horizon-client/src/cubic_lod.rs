@@ -356,6 +356,12 @@ impl CubicLodSampler {
     /// then generate there, and the renderer can mesh and draw the nodes
     /// without reading them back). Without compute shaders there it stays
     /// the CPU reference.
+    // world map wrap hook (earth/worldmap): the far planner's world follows the camera east-west.
+    /// The level's east-west period in blocks when it repeats (the world map), else `None`.
+    pub fn wrap_period(&self) -> Option<i64> {
+        self.level.wrap_period()
+    }
+
     pub fn with_device(mut self, device: wgpu::Device, queue: wgpu::Queue) -> Self {
         if let Some(earth) = self.wg.generator.earth_generator() {
             earth_window::install(earth, &device, &queue);

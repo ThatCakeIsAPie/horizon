@@ -435,6 +435,22 @@ impl<'a> SectionLists<'a> {
         count: u32,
         pulled: bool,
     ) {
+        let flat = self.flat;
+        self.draw_grouped(pass, indirect, (base, first, count), pulled, |page| {
+            flat.and_then(|f| f.page_group(page))
+        });
+    }
+
+    /// `draw` with the pages' group 1 from `group` (the flat draws' page groups, or the
+    /// terrain visibility buffer's).
+    pub(super) fn draw_grouped<'g>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        indirect: &wgpu::Buffer,
+        (base, first, count): (u32, u32, u32),
+        pulled: bool,
+        group: impl Fn(u32) -> Option<&'g wgpu::BindGroup>,
+    ) {
         let (draws, pages) = (self.draws, self.pages);
         let (mut i, end) = (first as usize, (first + count) as usize);
         while i < end {
@@ -462,7 +478,7 @@ impl<'a> SectionLists<'a> {
             // ones, and the translucent ones without an arena of their own.
             if pulled
                 && (index_page.is_none() || self.translucent_arena.is_none())
-                && let Some(group) = self.flat.and_then(|f| f.page_group(page))
+                && let Some(group) = group(page)
             {
                 pass.set_bind_group(1, group, &[]);
             }
@@ -546,6 +562,8 @@ pub use frame_export::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT};
 mod far_cull;
 pub(crate) mod frame_targets;
 mod frustum;
+/// Earth's sub-pixel far tiles rasterized in compute into the terrain visibility buffer.
+mod far_raster;
 mod gpu_culling;
 mod hdr;
 mod hdr_icc;
@@ -631,6 +649,9 @@ mod upload_retry;
 use upload_retry::UploadRetries;
 mod view;
 mod view_sections;
+mod vis_terrain;
+#[cfg(test)]
+mod vis_terrain_tests;
 mod visbuffer;
 mod wgsl_prefix;
 mod world_handover;
@@ -806,6 +827,10 @@ struct Globals {
     /// A mod's world view's own (`world_views::ViewCamera`), zero outside one: x -1 when it is
     /// mirrored, else 1; y the clip-space depth its entities come forward; z 1 with a clip plane.
     world_view: [f32; 4],
+    /// The far view's air (`crate::fog::Atmosphere::uniform`, terrain.wgsl's
+    /// `atmosphere_fade`): the eye's height over sea level, the haze per block at sea level,
+    /// 1 / scale height, the strength (0 without a far view or with a shader pack).
+    atmosphere: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1671,6 +1696,16 @@ pub struct Renderer {
     /// The visibility buffer for flat frames' solid terrain (`visbuffer`,
     /// `HORIZON_VISBUFFER=1`).
     visbuf: Option<visbuffer::Visbuffer>,
+    /// The terrain visibility buffer of the frames drawn per section (`vis_terrain`), and its
+    /// same-session A/B knob.
+    vis_terrain: Option<vis_terrain::VisTerrain>,
+    vis_toggle: vis_terrain::Toggle,
+    /// The terrain visibility buffer's default (`vis_terrain::env_default`).
+    vis_default: bool,
+    /// Part C's compute raster's default (`far_raster::env_default`).
+    raster_default: bool,
+    /// The far tiles' compute raster into the terrain visibility buffer (`far_raster`).
+    far_raster: Option<far_raster::FarRaster>,
     /// Hardware task+mesh solid terrain (`mesh_shader`, `HORIZON_MESH_SHADER=1`).
     mesh_terrain: Option<surface_setup::mesh_shader::MeshTerrain>,
     /// Reusable per-frame scratch of `(page, solid_base, fading)` for visible Phase 1 mesh sections.
@@ -4649,6 +4684,27 @@ impl Renderer {
                     &sprite_constants,
                 )
             });
+        // The terrain visibility buffer of the frames drawn per section: the pulled solid
+        // pipelines' vertex stage and `SolidPipeline`'s two sets of fragment constants.
+        let vis_terrain = flat
+            .as_ref()
+            .filter(|_| vis_terrain::env_allows())
+            .and_then(|_| {
+                let origins = [None, terrain_buffers[1].clone()];
+                let frame = linear_blend::frame_constants(frame_format, linear_light);
+                let plain = [&plain_constants[..], &frame[..]].concat();
+                let lit = [&sprite_constants[..], &frame[..]].concat();
+                vis_terrain::VisTerrain::new(
+                    &device,
+                    &vis_terrain::SectionSetup {
+                        terrain: &bindings,
+                        buffers: &origins,
+                        format: frame_format,
+                        plain_constants: &plain,
+                        hdr_constants: hdr_output.is_some().then_some(&lit[..]),
+                    },
+                )
+            });
         let mesh_terrain = flat.as_ref().and_then(|f| {
             surface_setup::mesh_shader::MeshTerrain::new(
                 &device,
@@ -4822,6 +4878,8 @@ impl Renderer {
         );
         let views = world_views::Kept::new(flipped, translucent_flipped, entity_pipeline_with);
         bound.kept = true;
+        // Earth's sub-pixel far tiles in compute, with the terrain visibility buffer.
+        let far_raster = vis_terrain.as_ref().and_then(|_| far_raster::FarRaster::new(&device));
         Ok(Self {
             msaa,
             display: None,
@@ -4882,6 +4940,11 @@ impl Renderer {
             cull,
             flat,
             visbuf,
+            vis_terrain,
+            vis_toggle: vis_terrain::Toggle::from_env(),
+            vis_default: vis_terrain::env_default(),
+            raster_default: far_raster::env_default(),
+            far_raster,
             mesh_terrain,
             mesh_visible_scratch: Vec::new(),
             sky,
@@ -6121,6 +6184,43 @@ impl Renderer {
     /// then bind each page's group, as `draw_solid_sections` does.
     fn translucent_pulled(&self) -> bool {
         translucent_pulled(&self.info, self.multi_draw, self.flat.is_some())
+    }
+    /// `draw_sections_from`, or with `vis` its draws into the terrain visibility buffer's IDs
+    /// (its page groups, which tag the IDs with the page).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sections_vis(
+        &self,
+        vis: Option<&vis_terrain::VisTerrain>,
+        pass: &mut wgpu::RenderPass<'_>,
+        indirect: &wgpu::Buffer,
+        base: u32,
+        first: u32,
+        count: u32,
+        pulled: bool,
+    ) {
+        match vis {
+            Some(vis) => self.section_lists().draw_grouped(
+                pass,
+                indirect,
+                (base, first, count),
+                true,
+                |page| vis.page_group(vis_terrain::id::SECTION, page),
+            ),
+            None => self.draw_sections_from(pass, indirect, base, first, count, pulled),
+        }
+    }
+    fn section_lists(&self) -> SectionLists<'_> {
+        SectionLists {
+            draws: &self.draws,
+            pages: &self.draw_pages,
+            arena: &self.arena,
+            translucent_arena: self.translucent_arena.as_ref(),
+            sorted_indices: &self.sorted_indices,
+            indices: &self.indices,
+            flat: self.flat.as_ref(),
+            multi_draw: self.multi_draw,
+            looks: self.look_groups.as_ref(),
+        }
     }
     fn draw_sections_from(
         &self,
@@ -7907,9 +8007,28 @@ impl Renderer {
             .taa_render_size([self.config.width, self.config.height]);
         self.asked_world_views(taa_frustum(views.cull().view_proj(bob), size))
     }
-    fn screen_view(&self, fov_degrees: f32, yaw: f32, pitch: f32, far: f32) -> View {
+    fn screen_view(&self, fov_degrees: f32, yaw: f32, pitch: f32, depth_far: f32) -> View {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-        View::screen(yaw, pitch, fov_degrees, aspect, far)
+        View::screen(yaw, pitch, fov_degrees, aspect, self.lens_far(depth_far))
+    }
+    /// Whether far terrain is drawn: the column LOD's tiles, the cube octree's (CPU-meshed or
+    /// GPU-meshed nodes) or surface tiles. The far view's air (`Globals::atmosphere`) is on
+    /// only then, so a world without one looks as it did.
+    fn far_view_drawn(&self) -> bool {
+        !self.lods.is_empty()
+            || !self.lod_cubes.is_empty()
+            || self.cube_far.as_ref().is_some_and(|c| c.has_nodes())
+            || self.surface_tiles.as_ref().is_some_and(|s| s.keys().next().is_some())
+    }
+    /// The far plane the world is drawn with (`world_projection`): `depth_far` while a shader
+    /// pack runs, which reads the world's depth and matrices with the finite lens it always
+    /// had; else none (`WORLD_FAR`), for terrain out to the planet's far side.
+    fn lens_far(&self, depth_far: f32) -> f32 {
+        if self.shader_pack_kind().is_some() {
+            depth_far
+        } else {
+            WORLD_FAR
+        }
     }
     fn update_lightmap(
         &mut self,
@@ -8689,6 +8808,10 @@ impl Renderer {
             hdr_settings,
             view_origin: [0.0; 4],
             world_view: [0.0; 4],
+            atmosphere: crate::fog::Atmosphere::configured().uniform(
+                frame.camera.y,
+                self.far_view_drawn() && self.shader_pack_kind().is_none(),
+            ),
         };
         self.uploads
             .buffer(&mut encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
@@ -8893,6 +9016,11 @@ impl Renderer {
         if let Some(far) = &mut self.far_cull
             && let Some(stats) = far.collect(&self.device)
         {
+            if crate::geometry_stats::on() {
+                use crate::geometry_stats as g;
+                g::FRAME_FAR_TRIANGLES.set(u64::from(stats.triangles[0] + stats.triangles[1]));
+                g::FRAME_FAR_ALL_TRIANGLES.set(u64::from(stats.all_triangles));
+            }
             self.far_stats = Some(stats);
         }
         // The walk reads the graph GPU culling is given (checked after it).
@@ -9383,6 +9511,9 @@ impl Renderer {
         // Listed sections whose solid quads the pass draws: it counts them among the
         // sections it kept.
         let mut gpu_solid = 0;
+        // `geometry_stats`: the near solid triangles listed, and with every face direction.
+        let stats = crate::geometry_stats::on();
+        let (mut near_triangles, mut near_all_triangles) = (0u64, 0u64);
         for (i, v) in visible.iter().enumerate() {
             let s = self.sections.get(v.slot);
             if gpu_frame
@@ -9430,6 +9561,10 @@ impl Renderer {
                 });
                 *run = (group, start, draws.len() - start);
             }
+            if stats {
+                near_triangles += u64::from(indices) / 3;
+                near_all_triangles += u64::from(s.solid) * 2;
+            }
             let runs = &runs[..parts.len()];
             if first_phase {
                 for &(group, start, len) in runs {
@@ -9467,6 +9602,10 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if stats {
+            crate::geometry_stats::FRAME_NEAR_TRIANGLES.set(near_triangles);
+            crate::geometry_stats::FRAME_NEAR_ALL_TRIANGLES.set(near_all_triangles);
         }
         // Distant terrain tiles are occlusion tested as sections are, with their meshes'
         // bounds, but for those fading or with a stand-in (`lod::Tile::cull_bounds`).
@@ -11117,6 +11256,34 @@ impl Renderer {
                 vis.fit(&self.device, [depth.width(), depth.height()], flat)
             };
         }
+        // Solid terrain through the terrain visibility buffer (`vis_terrain`) on the frames
+        // drawn per section, where nothing else owns the solid terrain or its look.
+        self.vis_toggle.poll(Instant::now());
+        let vis_terrain_frame = vis_terrain::frame_uses(&vis_terrain::Facts {
+            built: self.vis_terrain.is_some(),
+            wanted: self.vis_toggle.vis().unwrap_or(self.vis_default),
+            flat_frame: flat_frame || mesh_frame,
+            pulled: self.flat.is_some(),
+            msaa: msaa_on,
+            title: frame.title,
+            pack_terrain: pack_terrain || pack_draws_terrain,
+            material: material.is_some(),
+            surface: surface.is_some(),
+            shadow: shadow_view.is_some(),
+            looks: self.look_groups.is_some(),
+            executor: self.executor.is_some(),
+            gpu_culling: gpu_frame && self.gpu_culling.is_some(),
+            pages: (self.arena.page_buffers())
+                .map(|(page, _)| page + 1)
+                .max()
+                .unwrap_or(0),
+        }) && self.vis_terrain.as_mut().is_some_and(|vis| {
+            let depth = world_depth.texture();
+            vis.fit(&self.device, [depth.width(), depth.height()])
+        });
+        if vis_terrain_frame && let Some(vis) = &mut self.vis_terrain {
+            vis.bind_pages(&self.device, self.arena.page_buffers());
+        }
         {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: world_view,
@@ -11147,6 +11314,7 @@ impl Renderer {
                             || far_occluding
                             || keep_depth
                             || vis_frame
+                            || vis_terrain_frame
                         {
                             wgpu::StoreOp::Store
                         } else {
@@ -11583,6 +11751,52 @@ impl Renderer {
                         ],
                         _ => &[(solid_pipeline, 0..phase1_draws, phase1_draws..solid_draws)],
                     };
+                    // The terrain visibility buffer: the same draws, their IDs into its ID
+                    // passes (the occlusion test in a pass of its own), resolved below.
+                    let vis = self.vis_terrain.as_ref().filter(|_| vis_terrain_frame);
+                    let vis_passes;
+                    let passes = match vis {
+                        Some(vis) => {
+                            let ids = vis.section_ids();
+                            vis_passes = [(ids, 0..phase1_draws, phase1_draws..solid_draws)];
+                            &vis_passes[..]
+                        }
+                        None => passes,
+                    };
+                    // Earth's sub-pixel far tiles in compute (`far_raster`), on the frames
+                    // with the terrain visibility buffer and far_cull's lists: phase 1's
+                    // before its ID pass, phase 2's after far_cull's test.
+                    let mut raster_frame = false;
+                    if let Some(vis) = vis {
+                        drop(pass);
+                        if far_gpu_frame
+                            && self.vis_toggle.raster().unwrap_or(self.raster_default)
+                            && let (Some(raster), Some(far)) = (&mut self.far_raster, self.far_cull.as_ref())
+                        {
+                            let depth = world_depth.texture();
+                            let arena = &self.arena;
+                            raster_frame = raster.prepare(
+                                &self.device,
+                                &self.queue,
+                                &mut encoder,
+                                &far.raster_inputs(&self.globals),
+                                [depth.width(), depth.height()],
+                                arena.page_vertices(),
+                                |page| arena.buffer(page),
+                            );
+                            if raster_frame {
+                                raster.dispatch(&mut encoder, 0, self.own_timing.as_mut());
+                            }
+                        }
+                        pass = vis.id_pass(
+                            &mut encoder,
+                            world_depth,
+                            true,
+                            self.own_timing.as_mut(),
+                        );
+                        pass.set_bind_group(0, &self.group, &[]);
+                    }
+                    let raster = self.far_raster.as_ref().filter(|_| raster_frame);
                     // The solid pipelines, a native material's too, read the page themselves.
                     let pulled = self.flat.is_some();
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -11592,10 +11806,11 @@ impl Renderer {
                     // phase 0 in the first pass, phase 1 (what its Hi-Z test saw) in the next.
                     let far = self.far_cull.as_ref().filter(|_| far_gpu_frame);
                     // Pulled pipelines read the page's vertices through its flat group.
-                    let far_group = |page: u32| {
-                        pulled
+                    let far_group = |page: u32| match vis {
+                        Some(vis) => vis.page_group(vis_terrain::id::FAR_TILE, page),
+                        None => (pulled)
                             .then(|| self.flat.as_ref()?.page_group(page))
-                            .flatten()
+                            .flatten(),
                     };
                     match cull {
                         Some(cull) => {
@@ -11605,7 +11820,8 @@ impl Renderer {
                             // both targets (it reads the test's results).
                             for (pipeline, draws, _) in passes {
                                 pass.set_pipeline(pipeline);
-                                self.draw_sections_from(
+                                self.draw_sections_vis(
+                                    vis,
                                     &mut pass,
                                     &self.indirect,
                                     0,
@@ -11621,11 +11837,17 @@ impl Renderer {
                                         0,
                                         self.look_groups.as_ref(),
                                     );
+                                    // Their sub-pixel tiles' compute raster (`far_raster`): what it left to the ID
+                                    // pipeline, then its plots merged.
+                                    if let Some(raster) = raster {
+                                        raster.ids(&mut pass, 0, far_group, far.instance_buffer());
+                                        pass.set_bind_group(0, &self.group, &[]);
+                                    }
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                 }
                             }
                             if cull.early() {
-                                if surface.is_some() {
+                                if surface.is_some() || vis.is_some() {
                                     drop(pass);
                                     pass = plain_pass(&mut encoder);
                                 }
@@ -11643,9 +11865,20 @@ impl Renderer {
                             }
                             if let (Some(far), Some(hiz)) = (far_test, cull.hiz_read_group()) {
                                 far.test(&mut encoder, hiz, self.own_timing.as_mut());
+                                if let Some(raster) = raster {
+                                    raster.dispatch(&mut encoder, 1, self.own_timing.as_mut());
+                                }
                             }
                             pass = match &surface {
                                 Some(surface) => terrain_pass(&mut encoder, surface, false),
+                                None if let Some(vis) = vis => {
+                                    vis.id_pass(
+                                        &mut encoder,
+                                        world_depth,
+                                        false,
+                                        self.own_timing.as_mut(),
+                                    )
+                                }
                                 None => world_pass_after_culling(
                                     &mut encoder,
                                     world_view,
@@ -11666,7 +11899,8 @@ impl Renderer {
                             pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
                             for (pipeline, _, draws) in passes {
                                 pass.set_pipeline(pipeline);
-                                self.draw_sections_from(
+                                self.draw_sections_vis(
+                                    vis,
                                     &mut pass,
                                     &cull.phase2,
                                     phase1_draws,
@@ -11682,6 +11916,12 @@ impl Renderer {
                                         1,
                                         self.look_groups.as_ref(),
                                     );
+                                    // Their sub-pixel tiles' compute raster (`far_raster`): what it left to the ID
+                                    // pipeline, then its plots merged.
+                                    if let Some(raster) = raster {
+                                        raster.ids(&mut pass, 1, far_group, far.instance_buffer());
+                                        pass.set_bind_group(0, &self.group, &[]);
+                                    }
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                 }
                             }
@@ -11710,7 +11950,8 @@ impl Renderer {
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                 }
                                 if !occluding {
-                                    self.draw_sections_from(
+                                    self.draw_sections_vis(
+                                        vis,
                                         &mut pass,
                                         &self.indirect,
                                         0,
@@ -11727,6 +11968,12 @@ impl Renderer {
                                         0,
                                         self.look_groups.as_ref(),
                                     );
+                                    // Their sub-pixel tiles' compute raster (`far_raster`): what it left to the ID
+                                    // pipeline, then its plots merged.
+                                    if let Some(raster) = raster {
+                                        raster.ids(&mut pass, 0, far_group, far.instance_buffer());
+                                        pass.set_bind_group(0, &self.group, &[]);
+                                    }
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                 }
                             }
@@ -11745,11 +11992,10 @@ impl Renderer {
                                                 self.own_timing.as_mut(),
                                             );
                                             if let Some(far) = far_test {
-                                                far.test(
-                                                    &mut encoder,
-                                                    hiz,
-                                                    self.own_timing.as_mut(),
-                                                );
+                                                far.test(&mut encoder, hiz, self.own_timing.as_mut());
+                                                if let Some(raster) = raster {
+                                                    raster.dispatch(&mut encoder, 1, self.own_timing.as_mut());
+                                                }
                                             }
                                         }
                                     }
@@ -11766,6 +12012,14 @@ impl Renderer {
                                 gpu.compact(&mut encoder, self.own_timing.as_mut());
                                 pass = match &surface {
                                     Some(surface) => terrain_pass(&mut encoder, surface, false),
+                                    None if let Some(vis) = vis => {
+                                        vis.id_pass(
+                                            &mut encoder,
+                                            world_depth,
+                                            false,
+                                            self.own_timing.as_mut(),
+                                        )
+                                    }
                                     None => world_pass_after_culling(
                                         &mut encoder,
                                         world_view,
@@ -11793,7 +12047,8 @@ impl Renderer {
                                         self.look_groups.as_ref(),
                                     );
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
-                                    self.draw_sections_from(
+                                    self.draw_sections_vis(
+                                        vis,
                                         &mut pass,
                                         &self.indirect,
                                         0,
@@ -11809,6 +12064,12 @@ impl Renderer {
                                             1,
                                             self.look_groups.as_ref(),
                                         );
+                                        // Their sub-pixel tiles' compute raster (`far_raster`): what it left to the ID
+                                        // pipeline, then its plots merged.
+                                        if let Some(raster) = raster {
+                                            raster.ids(&mut pass, 1, far_group, far.instance_buffer());
+                                            pass.set_bind_group(0, &self.group, &[]);
+                                        }
                                         pass.set_vertex_buffer(1, self.instances.slice(..));
                                     }
                                 }
@@ -11821,10 +12082,21 @@ impl Renderer {
                                     cull.build_hiz(&mut encoder, self.own_timing.as_mut());
                                     if let Some(hiz) = cull.hiz_read_group() {
                                         far.test(&mut encoder, hiz, self.own_timing.as_mut());
+                                        if let Some(raster) = raster {
+                                            raster.dispatch(&mut encoder, 1, self.own_timing.as_mut());
+                                        }
                                     }
                                 }
                                 pass = match &surface {
                                     Some(surface) => terrain_pass(&mut encoder, surface, false),
+                                    None if let Some(vis) = vis => {
+                                        vis.id_pass(
+                                            &mut encoder,
+                                            world_depth,
+                                            false,
+                                            self.own_timing.as_mut(),
+                                        )
+                                    }
                                     None => world_pass_after_culling(
                                         &mut encoder,
                                         world_view,
@@ -11851,6 +12123,12 @@ impl Renderer {
                                         1,
                                         self.look_groups.as_ref(),
                                     );
+                                    // Their sub-pixel tiles' compute raster (`far_raster`): what it left to the ID
+                                    // pipeline, then its plots merged.
+                                    if let Some(raster) = raster {
+                                        raster.ids(&mut pass, 1, far_group, far.instance_buffer());
+                                        pass.set_bind_group(0, &self.group, &[]);
+                                    }
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                 }
                             }
@@ -11858,14 +12136,79 @@ impl Renderer {
                     }
                 }
             }
-            if !frame.title
-                && !pack_draws_terrain
-                && material.is_none()
-                && let Some(far) = &self.cube_far
-            {
+            let cube_far = (self.cube_far.as_ref())
+                .filter(|_| !frame.title && !pack_draws_terrain && material.is_none());
+            let surface_tiles = cube_far.and(self.surface_tiles.as_ref());
+            // The terrain visibility buffer: the GPU far nodes' and surface tiles' IDs too, then
+            // the resolve shades the solid terrain, and the world pass goes on over it. What
+            // has no ID pipelines draws forward after it.
+            if vis_terrain_frame && let Some(vis) = &mut self.vis_terrain {
                 pass.set_bind_group(0, &self.group, &[]);
-                far.draw(&mut pass, false);
-                if let Some(tiles) = &self.surface_tiles {
+                if let Some(far) = cube_far {
+                    far.draw_ids(&mut pass);
+                }
+                if let Some(tiles) = surface_tiles {
+                    tiles.draw_ids(&mut pass);
+                }
+                drop(pass);
+                let sections = vis.group(&self.device, &self.instances);
+                let far = self.far_cull.as_ref().filter(|_| far_gpu_frame);
+                let far_instances = far.map(|f| vis.group(&self.device, f.instance_buffer()));
+                let mut resolve = vis.resolve_pass(
+                    &mut encoder,
+                    world_view,
+                    world_pixels,
+                    self.own_timing.as_mut(),
+                );
+                resolve.set_bind_group(0, &self.group, &[]);
+                let drawn = &self.draw_pages[..(solid_draws as usize).min(self.draw_pages.len())];
+                let pages = vis_terrain::distinct_pages(drawn.iter().map(|&(page, _)| page));
+                vis.resolve_arena(
+                    &mut resolve,
+                    hdr,
+                    vis_terrain::id::SECTION,
+                    pages.into_iter(),
+                    &sections,
+                );
+                if let (Some(far), Some(group)) = (far, &far_instances) {
+                    let pages = vis_terrain::distinct_pages(far.drawn_pages());
+                    vis.resolve_arena(
+                        &mut resolve,
+                        hdr,
+                        vis_terrain::id::FAR_TILE,
+                        pages.into_iter(),
+                        group,
+                    );
+                }
+                if let Some(far) = cube_far {
+                    far.resolve(&mut resolve, hdr, &sections);
+                }
+                if let Some(tiles) = surface_tiles {
+                    tiles.resolve(&mut resolve, hdr, &sections);
+                }
+                drop(resolve);
+                pass = world_pass_after_culling(
+                    &mut encoder,
+                    world_view,
+                    world_depth,
+                    keep_depth,
+                    self.own_timing.as_mut(),
+                    "World after visibility buffer",
+                    world_pixels,
+                );
+                pass.set_bind_group(0, &self.group, &[]);
+                pack_frame(&mut pass);
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_vertex_buffer(1, self.instances.slice(..));
+            }
+            if let Some(far) = cube_far {
+                pass.set_bind_group(0, &self.group, &[]);
+                if !vis_terrain_frame || !far.draws_ids() {
+                    far.draw(&mut pass, false);
+                }
+                if let Some(tiles) = surface_tiles
+                    && (!vis_terrain_frame || !tiles.draws_ids())
+                {
                     tiles.draw(&mut pass, false);
                 }
             }
@@ -12736,7 +13079,7 @@ impl Renderer {
                 jitter: self.world_post.jitter_pixels(),
                 reproject: self.frame_gen.camera_motion(view_proj, frame.camera),
                 near: NEAR_PLANE,
-                far: frame.depth_far,
+                far: self.lens_far(frame.depth_far),
                 fov_y: frame.fov_degrees.to_radians(),
             };
             let overlay = Overlay {
@@ -13656,9 +13999,21 @@ struct Overlay {
     hand_view_proj: Mat4,
 }
 
+/// The world's lens: reversed-Z (the near plane at depth 1). An infinite `far`
+/// (`WORLD_FAR`, the game's own frames) has no far plane: depth is `NEAR_PLANE / distance`,
+/// above 0 at every finite distance (2.5e-9 at 2e7 blocks), 0 only for the sky's clear, with
+/// the same relative precision at every distance. A finite `far` is the lens shader packs
+/// read and rebuild positions with, as they always had it (`Renderer::lens_far`).
 pub(crate) fn world_projection(fov_degrees: f32, aspect: f32, far: f32) -> Mat4 {
-    Mat4::perspective_rh(fov_degrees.to_radians(), aspect, far, NEAR_PLANE)
+    if far.is_infinite() {
+        Mat4::perspective_infinite_reverse_rh(fov_degrees.to_radians(), aspect, NEAR_PLANE)
+    } else {
+        Mat4::perspective_rh(fov_degrees.to_radians(), aspect, far, NEAR_PLANE)
+    }
 }
+
+/// The far plane of the game's own world lens (`world_projection`): none.
+pub(crate) const WORLD_FAR: f32 = f32::INFINITY;
 
 /// Calls `draw(first, quads)` for each run of a mesh's solid quads that can
 /// face `eye` (`view::projection_center`), the mesh at the camera-relative
@@ -13710,6 +14065,40 @@ mod tests {
         assert!(!want_packed_layout(false, false, false, true));
         assert!(!want_packed_layout(true, false, false, false));
     }
+    /// The world's lens has no far plane (`WORLD_FAR`): reversed depth `0.05 / distance`
+    /// falls strictly between surfaces a block apart at 0.05, 100 and 1e5 blocks, and at 2e7
+    /// between surfaces `STEP_AT_2E7` apart (f32 holds 2e7 blocks to 2 blocks, and the depth to
+    /// 2^-24 of itself: a block there is 5e-8 of the distance, at that limit). The sky's clear
+    /// (0) stays farther than any terrain, which is above 0 out to 3e7 blocks. A finite far
+    /// keeps the lens shader packs had.
+    #[test]
+    fn the_world_lens_is_reversed_and_infinite() {
+        const STEP_AT_2E7: f32 = 4.0;
+        let lens = super::world_projection(70.0, 16.0 / 9.0, super::WORLD_FAR);
+        let depth = |d: f32| {
+            let clip = lens * glam::Vec4::new(0.3 * d, -0.2 * d, -d, 1.0);
+            clip.z / clip.w
+        };
+        assert_eq!(depth(super::NEAR_PLANE), 1.0);
+        for (from, step) in [(0.05f32, 1.0f32), (100.0, 1.0), (1e5, 1.0), (2e7, STEP_AT_2E7)] {
+            let mut last = depth(from);
+            for k in 1..64 {
+                let next = depth(from + k as f32 * step);
+                assert!(next < last && next.is_finite(), "{from} + {k} x {step}: {next} {last}");
+                last = next;
+            }
+        }
+        for d in [1e3f32, 2e7, 3e7] {
+            assert!(depth(d) > 0.0 && depth(d) < 1.0, "{d}");
+        }
+        assert!(lens.inverse().is_finite(), "positions rebuild from depth");
+        let packs = super::world_projection(70.0, 16.0 / 9.0, 512.0);
+        assert_eq!(
+            packs,
+            Mat4::perspective_rh(70f32.to_radians(), 16.0 / 9.0, 512.0, super::NEAR_PLANE)
+        );
+    }
+
     /// #16769: a graphics driver that never answers the device search must end the
     /// start with a message, not hold it on the boot screen forever.
     #[test]

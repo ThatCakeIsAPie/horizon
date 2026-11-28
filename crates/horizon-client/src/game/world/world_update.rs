@@ -66,11 +66,15 @@ impl Game<'_> {
                     }
                     None => sampler,
                 };
-                self.cube_lod = Some(horizon_client::lod::cube::CubeLod::new(
+                let wraps = sampler.wrap_period().is_some();
+                let mut cube_lod = horizon_client::lod::cube::CubeLod::new(
                     Box::new(sampler),
                     self.worker_context(),
                     air,
-                ));
+                );
+                // world map wrap hook (earth/worldmap): no east-west edge on a wrapping level.
+                cube_lod.set_wraps(wraps);
+                self.cube_lod = Some(cube_lod);
             }
             return;
         }
@@ -474,6 +478,8 @@ impl Game<'_> {
             }
             if let (Some(cube_lod), Some(player)) = (&mut self.cube_lod, &self.player) {
                 // Upstream dropped the integrated-GPU cap (#19678): the distance as set.
+                // World (Auto's choice in a cubic level) is `MAX_CHUNKS`: `WORLD_REACH`
+                // blocks below, which the planner takes as the whole world.
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
                 // world map wrap hook (earth/worldmap): the planner works in the far frame: its
                 // camera is the client's plus `far_frame.x`, and the cubes it asks about are

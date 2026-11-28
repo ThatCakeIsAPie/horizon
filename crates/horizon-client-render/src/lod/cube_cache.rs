@@ -50,14 +50,19 @@ use std::{
     time::SystemTime,
 };
 
-/// The coarsest level kept on disk (nodes 262,144 blocks wide): above the
-/// root of any far view (`lodDistance` 1024 chunks = 16,384 blocks needs
-/// level 10).
-pub const MAX_CACHED_LEVEL: u8 = 14;
+/// The coarsest level kept on disk: every level, up to the octree's root
+/// ([`MAX_CUBE_LEVEL`], 67,108,864 blocks wide), so a far view of the whole
+/// world (`lodDistance:world`, roots of that level) is cached to its top.
+/// Bucket coordinates are node coordinates over [`BUCKET`] rounded down
+/// (negative included), exact at every level.
+pub const MAX_CACHED_LEVEL: u8 = MAX_CUBE_LEVEL;
 const _: () = assert!(MAX_CACHED_LEVEL <= MAX_CUBE_LEVEL);
 /// A world's cache size when `HORIZON_FAR_DISK_MB` does not say.
 pub const DEFAULT_CAP_MB: u64 = 1024;
-const FORMAT: u32 = 4;
+/// 5: levels 15 to 22 are stored too (4 stopped at 14, and its coarser
+/// parents were never written), and the coarse far levels (voxels of 4 km and up) read the
+/// whole-world coarse set, not WorldCover, so their nodes differ.
+const FORMAT: u32 = 5;
 const FINGERPRINT: &str = "fingerprint.txt";
 /// Nodes along one side of a bucket file.
 const BUCKET: i32 = 8;
@@ -184,6 +189,10 @@ impl Bucket {
                 }
                 let int = |at: usize| i32::from_le_bytes(head[at..at + 4].try_into().unwrap());
                 let key = CubeKey::new(head[1], int(2), int(6), int(10));
+                // No level past the root: the record is not one of ours.
+                if key.level > MAX_CACHED_LEVEL {
+                    break;
+                }
                 match head[0] {
                     NODE => index.insert(key, Some((content, length, false))),
                     COARSE => index.insert(key, Some((content, length, true))),
@@ -480,19 +489,24 @@ impl CubeLodCache {
     }
 
     // world map wrap hook (earth/worldmap): the level repeats east-west every `period`
-    /// blocks (`CubicLevel::wrap_period`; `None`: it does not). A cached level's node is then
-    /// stored under its canonical copy (x modulo the period in nodes), so the far view reads
-    /// on a later lap what it stored on an earlier one, and a cube saved at any copy erases
-    /// the nodes over every copy. Every cached level's node width (16 << level blocks, up to
-    /// level [`MAX_CACHED_LEVEL`]) must divide the period: a period it does not divide turns
-    /// the cache off for wrapping (nothing read or stored then).
+    /// blocks (`CubicLevel::wrap_period`; `None`: it does not). A cached level's node whose
+    /// width (16 << level blocks) divides the period is then stored under its canonical copy
+    /// (x modulo the period in nodes), so the far view reads on a later lap what it stored on
+    /// an earlier one. A wider node (above the period's power-of-two granule, e.g. the
+    /// whole-world levels 15 to 22 on the world map) does not tile the period: it is stored
+    /// under its own key (its columns are sampled at x modulo the period, so a key always
+    /// holds the same terrain; only the sharing across laps is lost). A cube saved at any
+    /// copy erases the nodes over every copy.
     pub fn set_wrap_period(&self, period: Option<i64>) {
         let cubes = period
             .filter(|p| *p > 0 && p % 16 == 0)
             .map_or(0, |p| p / 16);
-        let tiles = cubes == 0 || cubes % (1i64 << MAX_CACHED_LEVEL) == 0;
-        self.wrap_cubes
-            .store(if tiles { cubes } else { -1 }, Relaxed);
+        self.wrap_cubes.store(cubes, Relaxed);
+    }
+
+    /// Whether nodes of `level` tile a wrapping level of `cubes` cubes around.
+    fn tiles(cubes: i64, level: u8) -> bool {
+        (cubes >> level) << level == cubes
     }
 
     /// The key `key` is stored under: its canonical copy on a wrapping level
@@ -502,13 +516,17 @@ impl CubeLodCache {
             return None;
         }
         match self.wrap_cubes.load(Relaxed) {
-            0 => Some(key),
-            cubes if cubes < 0 => None,
+            cubes if cubes <= 0 => Some(key),
             cubes => {
-                let lap = (i64::from(key.x) << key.level).div_euclid(cubes);
-                self.laps_seen[0].fetch_min(lap, Relaxed);
-                self.laps_seen[1].fetch_max(lap, Relaxed);
-                Some(canonical_node(key, cubes))
+                let first = i64::from(key.x) << key.level;
+                let last = ((i64::from(key.x) + 1) << key.level) - 1;
+                self.laps_seen[0].fetch_min(first.div_euclid(cubes), Relaxed);
+                self.laps_seen[1].fetch_max(last.div_euclid(cubes), Relaxed);
+                Some(if Self::tiles(cubes, key.level) {
+                    canonical_node(key, cubes)
+                } else {
+                    key
+                })
             }
         }
     }
@@ -685,18 +703,29 @@ impl CubeLodCache {
     /// level, and an appended record only for a node that is stored. The save
     /// calls this from any thread, when it queues the cube's write.
     pub fn invalidate(&self, cube: SectionPos) {
+        let cubes = self.wrap_cubes.load(Relaxed);
+        let mut copies = Vec::new();
         for level in 0..=MAX_CACHED_LEVEL {
-            let Some(key) = self.stored_key(CubeKey::containing(level, cube)) else {
-                continue;
-            };
-            self.with_bucket(key, false, |b| {
-                if matches!(b.index.get(&key), Some(Some(_)))
-                    && let Err(e) = b.append_many(&[(ERASE, key, &[])])
-                {
-                    log::warn!("Horizon: dropping cube far terrain: {e}");
-                }
-                Some(())
-            });
+            // A node wider than the wrap granule is stored per lap: erase it over every copy.
+            copies.clear();
+            if cubes > 0 && !Self::tiles(cubes, level) {
+                self.copies(cube, &mut copies);
+            } else {
+                copies.push(cube);
+            }
+            for &at in &copies {
+                let Some(key) = self.stored_key(CubeKey::containing(level, at)) else {
+                    continue;
+                };
+                self.with_bucket(key, false, |b| {
+                    if matches!(b.index.get(&key), Some(Some(_)))
+                        && let Err(e) = b.append_many(&[(ERASE, key, &[])])
+                    {
+                        log::warn!("Horizon: dropping cube far terrain: {e}");
+                    }
+                    Some(())
+                });
+            }
         }
         let Ok(mut log) = self.changes.lock() else {
             return;
@@ -1321,6 +1350,39 @@ mod tests {
     }
 
     #[test]
+    fn the_top_levels_round_trip_with_negative_keys() {
+        let dir = scratch("top");
+        // The whole world's roots and their children: level 22 at -1 (blocks
+        // -67,108,864 up), level 21 at the world's far corners.
+        let keys = [
+            CubeKey::new(MAX_CUBE_LEVEL, -1, -1, -1),
+            CubeKey::new(MAX_CUBE_LEVEL, 0, -1, 0),
+            CubeKey::new(MAX_CUBE_LEVEL - 1, -1, 0, 1),
+            CubeKey::new(15, -57, -16, 56),
+        ];
+        assert_eq!(BucketId::of(keys[0]).file(), "n22.-1.-1.-1.bin");
+        assert_eq!(BucketId::parse("n22.-1.-1.-1.bin").map(|b| b.0), Some(22));
+        {
+            let cache = CubeLodCache::open(&dir, "a").unwrap();
+            for (i, &key) in keys.iter().enumerate() {
+                cache.put(&dense(key, i as u32 + 1));
+            }
+        }
+        let cache = CubeLodCache::open(&dir, "a").unwrap();
+        for (i, &key) in keys.iter().enumerate() {
+            assert!(cache.contains(key), "{key:?}");
+            same(&cache.get(key).unwrap(), &dense(key, i as u32 + 1));
+        }
+        // A neighbour in the same bucket is not there.
+        assert!(
+            cache
+                .get(CubeKey::new(MAX_CUBE_LEVEL, -2, -1, -1))
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bucket_file_names_parse_back_and_nothing_else_does() {
         assert_eq!(DEFAULT_CAP_MB, 1024);
         assert_eq!(
@@ -1376,7 +1438,8 @@ mod tests {
         let cache = CubeLodCache::open_with_cap(&dir, "w", 0).unwrap();
         cache.set_wrap_period(Some(WORLD_MAP_PERIOD));
         let cubes = (WORLD_MAP_PERIOD / 16) as i32;
-        for level in 0..=MAX_CACHED_LEVEL {
+        // Levels whose nodes tile the period (up to 14 on the world map) share one entry per copy.
+        for level in 0..=14 {
             let lap = cubes >> level;
             let at = |x| cache.stored_key(CubeKey::new(level, x, -1, 2));
             assert_eq!(at(3), at(3 + lap), "level {level}");
@@ -1388,9 +1451,11 @@ mod tests {
             cache.stored_key(CubeKey::new(MAX_CACHED_LEVEL + 1, 0, 0, 0)),
             None
         );
-        // A period the cached levels do not tile: nothing cached.
-        cache.set_wrap_period(Some(16 * 1000));
-        assert_eq!(cache.stored_key(CubeKey::new(0, 3, 0, 0)), None);
+        // Wider nodes (the whole-world levels) do not tile it: each keeps its own key.
+        for level in 15..=MAX_CACHED_LEVEL {
+            let key = CubeKey::new(level, 1, -1, 2);
+            assert_eq!(cache.stored_key(key), Some(key), "level {level}");
+        }
         // No wrap: keys as they are.
         cache.set_wrap_period(None);
         let key = CubeKey::new(4, 3 + cubes, 0, 0);
