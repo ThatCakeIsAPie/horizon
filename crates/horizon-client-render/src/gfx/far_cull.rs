@@ -374,9 +374,16 @@ impl FarRecords {
         match (class, tile) {
             (FarClass::Gpu, Some(tile)) => {
                 self.cpu.remove(&key);
-                let record = Record::of(key, tile);
-                let layers = &*tile.drawn().animated_layers;
-                self.set(key, record, layers);
+                // A mesh of translucent quads alone (water over nothing solid, the split arena)
+                // holds no page of the section arena: its page is a stand-in 0 that may not be
+                // live, so it gets no record (the pass would bind that page).
+                if tile.drawn().solid == 0 {
+                    self.remove(key);
+                } else {
+                    let record = Record::of(key, tile);
+                    let layers = &*tile.drawn().animated_layers;
+                    self.set(key, record, layers);
+                }
                 if tile.drawn().sorted_indices.is_some() {
                     self.water.insert(key);
                 } else {
@@ -561,6 +568,15 @@ impl FarRecords {
         for (&key, tile) in tiles {
             match tile.far_class(key.level, now) {
                 FarClass::Gpu => {
+                    let wet = tile.drawn().sorted_indices.is_some();
+                    assert_eq!(self.water.contains(&key), wet, "{key:?}'s water");
+                    water += usize::from(wet);
+                    assert!(!self.cpu.contains(&key), "{key:?} is also the CPU's");
+                    // Translucent quads alone hold no arena page: no record (see `sync`).
+                    if tile.drawn().solid == 0 {
+                        assert!(!self.ids.contains_key(&key), "{key:?} has a record");
+                        continue;
+                    }
                     gpu += 1;
                     let id = self
                         .ids
@@ -570,10 +586,6 @@ impl FarRecords {
                         self.records[*id as usize].same(&Record::of(key, tile)),
                         "{key:?}'s record is stale"
                     );
-                    assert!(!self.cpu.contains(&key), "{key:?} is also the CPU's");
-                    let wet = tile.drawn().sorted_indices.is_some();
-                    assert_eq!(self.water.contains(&key), wet, "{key:?}'s water");
-                    water += usize::from(wet);
                 }
                 FarClass::Cpu => {
                     cpu += 1;
@@ -587,7 +599,11 @@ impl FarRecords {
                 }
             }
         }
-        assert_eq!(self.ids.len(), gpu, "records of tiles that are not Gpu");
+        assert_eq!(
+            self.ids.len(),
+            gpu,
+            "records of tiles that are not Gpu with solid quads"
+        );
         assert_eq!(self.cpu.len(), cpu);
         assert_eq!(self.water.len(), water);
         self.check_tables();
@@ -1129,6 +1145,10 @@ impl FarCull {
         }
         pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
         for &(page, first, size) in &self.pages {
+            // A page the arena returned since the records were read: nothing of it to draw.
+            if !arena.has_page(page) {
+                continue;
+            }
             if let Some(group) = group(page) {
                 pass.set_bind_group(1, group, &[]);
             } else {
@@ -2139,7 +2159,7 @@ mod tests {
         let draws = compact(&far.records, &culled, far.page_records(), pages, |_| true);
         let gpu = tiles
             .iter()
-            .filter(|(k, t)| t.far_class(k.level, now) == FarClass::Gpu)
+            .filter(|(k, t)| t.far_class(k.level, now) == FarClass::Gpu && t.drawn().solid != 0)
             .count();
         assert_eq!(culled.len(), gpu);
         for (page, list) in draws.iter().enumerate() {
