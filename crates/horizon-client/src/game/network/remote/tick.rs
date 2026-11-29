@@ -148,7 +148,14 @@ impl Game<'_> {
             (player.position.x.floor() as i32) >> 4,
             (player.position.z.floor() as i32) >> 4,
         );
-        if !self.streaming.is_lit(cx, cz) {
+        // A player flying high over a cubic level does not wait (`altitude_flight::NO_WAIT_HEIGHT`):
+        // at its speed every tick ends over a column not loaded yet.
+        let waits = horizon_client::altitude_flight::waits_for_its_column(
+            self.world.shape.cubic,
+            player.flying,
+            player.position.y,
+        );
+        if waits && !self.streaming.is_lit(cx, cz) {
             // LocalPlayer.tick can wait for chunks, but Minecraft.tick still
             // calls sendChanges: rotations and the 20-tick position reminder
             // must continue, as well as moves into the unloaded area.

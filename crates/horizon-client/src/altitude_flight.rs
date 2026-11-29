@@ -55,9 +55,39 @@ pub fn ground_y(top_of_loaded: Option<i32>, fallback: i32) -> i32 {
     top_of_loaded.unwrap_or(fallback)
 }
 
+/// The height (over 0, where [`ground_y`] puts a column not loaded) from which a flying player in a
+/// cubic level stops waiting for the column under it before it moves. `LocalPlayer.tick` waits until the player's chunk is there; at the scaled speed a
+/// tick's move (about 1.1 x the scale, 560 blocks at this height, 10^5 at 6 million up) lands past every
+/// loaded column, so the player waited for a new one every tick and stood still for seconds at a time
+/// (Lyle's "couldn't move" at Y 6.2 million). Up here there is nothing to land on: Earth's ground is
+/// within 9 km of the sea.
+pub const NO_WAIT_HEIGHT: f64 = 16_384.0;
+
+/// Whether the player's tick waits for its column (`LocalPlayer.tick`'s `hasChunkAt`): always, but for
+/// a flying player in a cubic level whose feet are at [`NO_WAIT_HEIGHT`] or higher.
+pub fn waits_for_its_column(cubic: bool, flying: bool, feet_y: f64) -> bool {
+    !(cubic && flying && feet_y >= NO_WAIT_HEIGHT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_high_flyer_in_a_cubic_level_does_not_wait_for_its_column() {
+        // Lyle's spot over Europe on the World Map.
+        assert!(!waits_for_its_column(true, true, 6_185_189.0));
+        assert!(!waits_for_its_column(true, true, 16_384.0));
+        // Near the ground, walking, or in a level with a height limit: vanilla's wait.
+        assert!(waits_for_its_column(true, true, 9_000.0));
+        assert!(waits_for_its_column(true, false, 6_185_189.0));
+        assert!(waits_for_its_column(false, true, 6_185_189.0));
+        assert!(waits_for_its_column(true, true, f64::NAN));
+        // Up there a tick's sprint-flight move is past any loaded column (a view of 32 chunks is 512
+        // blocks): this is where the wait would hold the player every tick.
+        let tick_move = 0.1 / (1.0 - 0.91) * f64::from(flight_speed_scale(NO_WAIT_HEIGHT));
+        assert!(tick_move > 512.0, "{tick_move}");
+    }
 
     #[test]
     fn flight_is_vanilla_near_the_ground_and_scales_with_height_above_it() {
