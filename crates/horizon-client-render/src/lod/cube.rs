@@ -2270,7 +2270,9 @@ pub struct CubeLodStats {
     /// Each level the wave started, with the seconds since the far view
     /// started (or last jumped) when it did; the last entry with `None`
     /// once every node in view is at its target.
-    pub wave_times: Vec<(Option<u8>, f32)>,
+    pub wave_times: [Option<f32>; MAX_CUBE_LEVEL as usize + 1],
+    /// Seconds from the same start until no node in view was over its target.
+    pub sharp_s: Option<f32>,
     /// Walking away: near sections let go once the far node over them was
     /// drawn whole, and those let go by the time limit ([`handover_limit`]).
     pub handover_ready: u64,
@@ -4594,7 +4596,8 @@ impl CubeLod {
             self.jumped = Some(now);
             self.wave_since = Some(now);
             self.wave_logged = None;
-            self.stats.wave_times.clear();
+            self.stats.wave_times = Default::default();
+            self.stats.sharp_s = None;
         }
         // With the descent on, the first plan waits for its first answer, and
         // a plan after a jump for a moment: a plan of nothing but unclassified
@@ -5050,8 +5053,13 @@ impl CubeLod {
             return;
         }
         let at = now.saturating_duration_since(since).as_secs_f32();
-        if self.stats.wave_times.len() < 64 {
-            self.stats.wave_times.push((wave, at));
+        match wave {
+            Some(level) => {
+                self.stats.wave_times[usize::from(level.min(MAX_CUBE_LEVEL))].get_or_insert(at);
+            }
+            None => {
+                self.stats.sharp_s.get_or_insert(at);
+            }
         }
         match wave {
             Some(level) => log::info!(

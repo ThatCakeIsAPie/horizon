@@ -64,9 +64,17 @@ fn plan_of(
     })
 }
 
+/// Whether the split that made `leaf` is under the wave rule: its parent
+/// is outside the near ring and holds nothing drawn (the planner splits
+/// those freely: the near ring leads, built pieces stay).
+fn under_wave(leaf: CubeKey, camera: [f64; 3], refined: &FxHashSet<CubeKey>) -> bool {
+    let parent = leaf.parent();
+    parent.distance(camera) > NEAR && !parent.children().iter().any(|c| refined.contains(c))
+}
+
 /// The wave rule on one plan: the plan's wave is the coarsest level an
-/// in-view leaf outside the near ring not drawn yet has reached, and no leaf
-/// being built outside the near ring is finer than the level below it.
+/// in-view leaf outside the near ring not drawn yet has reached, and no split
+/// under the wave rule started a level finer than the one below it.
 fn check_wave(plan: &Plan, rule: &Rule, camera: [f64; 3], drawn: &FxHashSet<CubeKey>) {
     let list: Vec<CubeKey> = drawn.iter().copied().collect();
     let refined = refined_set(&list);
@@ -79,7 +87,7 @@ fn check_wave(plan: &Plan, rule: &Rule, camera: [f64; 3], drawn: &FxHashSet<Cube
         .max();
     assert_eq!(plan.wave, reached, "the wave is the coarsest level not reached");
     if let Some(wave) = plan.wave {
-        for k in &building {
+        for k in building.iter().filter(|&&k| under_wave(k, camera, &refined)) {
             assert!(
                 k.level + 1 >= wave,
                 "{k:?} is built at level {} while the view is still at {wave}",
@@ -194,7 +202,11 @@ fn turning_keeps_the_finer_pieces_and_catches_the_coarse_ones_up() {
         assert!(kept.contains(k), "{k:?} built and kept without waves, merged by one");
     }
     // Everything new is coarse: nothing finer than the wave starts.
-    for k in plan.leaves.iter().filter(|k| !drawn.contains(k) && k.distance(CAMERA) > NEAR) {
+    let list: Vec<CubeKey> = drawn.iter().copied().collect();
+    let refined = refined_set(&list);
+    for k in (plan.leaves.iter())
+        .filter(|&&k| !drawn.contains(&k) && under_wave(k, CAMERA, &refined))
+    {
         assert!(k.level + 1 >= wave, "{k:?} starts before the west caught up to {wave}");
     }
     let mut previous = plan.leaves;
@@ -369,8 +381,11 @@ fn the_single_cut_holds_at_every_step_of_waves_and_merges() {
                 assert!(all, "frame {frame}: a probe went uncovered");
             }
             covered_once |= all;
-            let settled = building.is_empty() && swap.is_idle() && frame % 4 == 3;
-            quiet = if settled { quiet + 1 } else { 0 };
+            if frame % 4 == 3 {
+                // Settled across plans: nothing building, no swap pending.
+                let settled = building.is_empty() && swap.is_idle();
+                quiet = if settled { quiet + 1 } else { 0 };
+            }
             assert!(frame < 20_000, "never settles");
         }
     }
@@ -420,17 +435,18 @@ fn walk(meshed_rule: bool) -> (usize, usize) {
         // Chunks load and unload.
         for c in center - RADIUS..=center + RADIUS {
             lit.entry(c).or_insert(frame);
-            held.remove(&c);
         }
         let gone: Vec<i32> = lit.keys().copied().filter(|c| (c - center).abs() > RADIUS).collect();
         for c in gone {
             let meshed = frame >= lit[&c] + MESH_FRAMES;
             lit.remove(&c);
             if meshed_rule && meshed {
-                held.insert(c, frame);
+                held.entry(c).or_insert(frame);
             }
         }
         let meshed = |c: i32| lit.get(&c).is_some_and(|&f| frame >= f + MESH_FRAMES);
+        // Loaded again: a held column's sections stay drawn until the new mesh replaces them.
+        held.retain(|&c, _| !meshed(c));
         let loaded = |p: SectionPos| {
             p.z == 0 && if meshed_rule { meshed(p.x) } else { lit.contains_key(&p.x) }
         };

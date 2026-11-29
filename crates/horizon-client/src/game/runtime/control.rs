@@ -1822,6 +1822,7 @@ impl Game<'_> {
                     "wave": s.wave,
                     "wave_held": s.wave_held,
                     "wave_times": s.wave_times,
+                    "sharp_s": s.sharp_s,
                     // Walking away: near sections let go over drawn far nodes, and by the time limit.
                     "handover_ready": s.handover_ready,
                     "handover_timeout": s.handover_timeout,
