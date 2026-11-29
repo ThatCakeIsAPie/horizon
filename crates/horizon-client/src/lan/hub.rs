@@ -1158,6 +1158,21 @@ impl Hub {
             .filter(move |g| self.watches(g) && loads(g))
             .map(Guest::chunk)
     }
+    /// Whether a player waits for cubes a slid window brought (`send_cubes`).
+    pub fn cubes_pending(&self) -> bool {
+        self.guests.iter().any(|g| !g.cube_queue.is_empty())
+    }
+    /// [`Self::loading_chunks`] with each player's UUID and position (x, z): what the velocity-led
+    /// prefetch follows (`flight_lead`).
+    pub fn loading_players(
+        &self,
+        loads: impl Fn(&Guest) -> bool,
+    ) -> impl Iterator<Item = (u128, [f64; 2], (i32, i32))> {
+        self.guests
+            .simulation_iter()
+            .filter(move |g| self.watches(g) && loads(g))
+            .map(|g| (g.uuid, [g.position[0], g.position[2]], g.chunk()))
+    }
     /// `PlayerList.broadcastAll(packet, dimension)`: the players in the level in place.
     pub fn broadcast_level(&self, packet: &C) {
         let mut body = None;
@@ -2200,6 +2215,7 @@ impl Hub {
     /// `ServerGamePacketListenerImpl.teleport` alone (a refused or too fast
     /// move, a teleport sent again): the flying ticks go on.
     pub(super) fn resend_teleport(&mut self, i: usize, position: Option<[f64; 3]>) {
+        crate::flight_stats::SERVER_RESENDS.bump();
         self.teleport_relative(i, position, 0);
     }
 
@@ -4850,6 +4866,7 @@ impl Hub {
                             horizon_core::java_number::double_to_string(d[1]),
                             horizon_core::java_number::double_to_string(d[2])
                         )));
+                        crate::flight_stats::SERVER_TOO_QUICKLY.bump();
                         return std::ops::ControlFlow::Break(true);
                     }
                 }
@@ -4871,6 +4888,7 @@ impl Hub {
             events.push(HostEvent::Warn(line));
         }
         if refused {
+            crate::flight_stats::SERVER_REFUSED.bump();
             self.guests.update(i, |g| (g.yaw, g.pitch) = (yaw, pitch));
             self.resend_teleport(i, Some(start));
             return;
@@ -5740,6 +5758,8 @@ impl Hub {
             }
             g.batch_quota -= columns as f32;
             g.send(&C::ChunkBatchStart(horizon_protocol::packets::Empty));
+            crate::flight_stats::CUBES_SENT.add(bodies.len() as u64);
+            crate::flight_stats::CUBE_BYTES_SENT.add(bodies.iter().map(|b| b.len() as u64).sum());
             for data in bodies {
                 g.send(&C::CustomPayload(
                     horizon_protocol::packets::configuration::CustomPayload {
