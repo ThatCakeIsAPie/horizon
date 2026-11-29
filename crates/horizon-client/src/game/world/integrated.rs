@@ -1121,6 +1121,11 @@ impl Game<'_> {
         view.start(Stage::LoadInitialChunks, 0);
         startup::time("server.prepare_levels", || self.prepare_levels())?;
         view.finish(Stage::LoadInitialChunks);
+        // Pregenerate Spawn (a new cubic world): terrain and far view saved
+        // before the player drops in.
+        if launch.create.as_ref().is_some_and(|c| c.pregen_spawn()) {
+            startup::time("server.pregen_spawn", || self.pregen_spawn(view));
+        }
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
         startup::time("server.settle_spawn", || self.settle_spawn())
     }

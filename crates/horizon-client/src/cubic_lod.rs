@@ -137,6 +137,9 @@ pub struct CubicLodSampler {
     /// and draw path (`CubeLod::set_gpu_path`). `None` elsewhere (a Custom
     /// world's backend is its far generator's) and without a usable device.
     pool: Option<GpuBackend>,
+    /// Pregeneration's sampler ([`Self::for_pregen`]): its writes wait for room
+    /// in the writer's queue rather than being dropped.
+    wait_writes: bool,
 }
 
 /// The inputs of the far generator: parameters and the node columns.
@@ -349,7 +352,50 @@ impl CubicLodSampler {
             structures,
             refine,
             pool: None,
+            wait_writes: false,
         }
+    }
+
+    /// The sampler pregeneration (`cubic_pregen`) builds the far cache with:
+    /// every node it makes is whole (no coarse first pass to refine) and
+    /// every write is kept, waiting for the writer when its queue is full.
+    pub fn for_pregen(mut self) -> Self {
+        self.refine = None;
+        self.wait_writes = true;
+        self
+    }
+
+    /// Another sampler of the same level, sharing the cache and its writer,
+    /// for another thread ([`CubeSampler::fork`]'s, unboxed).
+    pub fn fork_sampler(&self) -> Option<Self> {
+        Some(Self {
+            level: self.level.clone(),
+            wg: self.wg.clone(),
+            vanilla: self.vanilla.fork()?,
+            air: self.air,
+            stone: self.stone,
+            deepslate: self.deepslate,
+            fluids: self.fluids.clone(),
+            grids: VecDeque::new(),
+            cursor: self.cache.as_ref().map_or(0, |c| c.cursor()),
+            cache: self.cache.clone(),
+            keeper: self.keeper.clone(),
+            far: match &self.far {
+                Some(far) => Some(far.fork()?),
+                None => None,
+            },
+            far_setup: self.far_setup.clone(),
+            plains: self.plains,
+            structures: self.structures.clone(),
+            refine: self.refine.clone(),
+            pool: self.pool.clone(),
+            wait_writes: self.wait_writes,
+        })
+    }
+
+    /// The far cache this sampler reads and writes, if the level has one.
+    pub fn far_cache(&self) -> Option<&Arc<CubeLodCache>> {
+        self.cache.as_ref()
     }
 
     /// The far generator on the renderer's device and queue (levels 2 and up
@@ -708,7 +754,11 @@ impl CubicLodSampler {
     fn keep(&mut self, node: &CubeNode, since: u64) {
         let started = std::time::Instant::now();
         if let Some(keeper) = &self.keeper {
-            keeper.queue(node.clone(), since);
+            if self.wait_writes {
+                keeper.send_or_wait((node.clone(), since, false), true);
+            } else {
+                keeper.queue(node.clone(), since);
+            }
         }
         if crate::lod::cube::profile::on() {
             crate::lod::cube::profile::add(&crate::lod::cube::profile::S_KEEP, started);
@@ -720,7 +770,11 @@ impl CubicLodSampler {
     /// final (the whole node replaces it once made).
     fn keep_coarse(&mut self, node: &CubeNode, since: u64) {
         if let Some(keeper) = &self.keeper {
-            keeper.queue_coarse(node.clone(), since);
+            if self.wait_writes {
+                keeper.send_or_wait((node.clone(), since, true), true);
+            } else {
+                keeper.queue_coarse(node.clone(), since);
+            }
         }
     }
 
@@ -880,6 +934,15 @@ impl Keeper {
     /// [`Self::queue`] for a coarse node (stored as coarse).
     fn queue_coarse(&self, node: CubeNode, since: u64) -> bool {
         self.send((node, since, true))
+    }
+
+    /// [`Self::send`], or when `wait` a send that waits for room (nothing
+    /// is dropped).
+    fn send_or_wait(&self, item: Queued, wait: bool) -> bool {
+        if !wait {
+            return self.send(item);
+        }
+        self.tx.as_ref().is_some_and(|tx| tx.send(item).is_ok())
     }
 
     fn send(&self, item: Queued) -> bool {
@@ -1223,28 +1286,7 @@ impl CubeSampler for CubicLodSampler {
     }
 
     fn fork(&self) -> Option<Box<dyn CubeSampler>> {
-        Some(Box::new(Self {
-            level: self.level.clone(),
-            wg: self.wg.clone(),
-            vanilla: self.vanilla.fork()?,
-            air: self.air,
-            stone: self.stone,
-            deepslate: self.deepslate,
-            fluids: self.fluids.clone(),
-            grids: VecDeque::new(),
-            cursor: self.cache.as_ref().map_or(0, |c| c.cursor()),
-            cache: self.cache.clone(),
-            keeper: self.keeper.clone(),
-            far: match &self.far {
-                Some(far) => Some(far.fork()?),
-                None => None,
-            },
-            far_setup: self.far_setup.clone(),
-            plains: self.plains,
-            structures: self.structures.clone(),
-            refine: self.refine.clone(),
-            pool: self.pool.clone(),
-        }))
+        Some(Box::new(self.fork_sampler()?))
     }
 
     fn late(&self) -> Option<Arc<dyn crate::lod::cube::LateContent>> {

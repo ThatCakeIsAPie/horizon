@@ -55,3 +55,28 @@ players see the pregenerated chunks past `view_distance` as well: that ring only
 
 The chunks of the band's outer ring are finished (FULL) but not lit, as at the edge of what a player has
 loaded; they light when their neighbours load later.
+
+## Cubic worlds (Custom Cubic, Earth, Flat Cubic)
+
+A cubic world has no fixed columns, so `/pregen` there is its own job
+(`crates/horizon-client/src/cubic_pregen.rs`), with the same commands:
+
+1. Earth: the area's map tiles (elevation, land cover, climate) are fetched first.
+2. Terrain: each cube column's band, from the generator's proven-air ceiling (the
+   highest ground around it plus 32 blocks for trees, structures and meteors) down
+   to `pregenDepth` blocks under its lowest ground (the Extras file, default 64),
+   is generated, populated and saved, strip by strip. Cubes the generator proves
+   air or rock with all their neighbours are skipped: nothing can be placed there.
+3. Far view: the far terrain over the area at every level is built from the saved
+   cubes and stored in the far cache, so the area opens sharp.
+
+It runs behind the game at the idle priority on half the cores. `/pregen status`
+says the phase, the percent, cubes done of total and skipped, the rate and the time
+left; the pause menu shows a row while it runs. Hybrid worlds keep the column job.
+
+### Pregenerate Spawn
+
+Create New World, World tab, a cubic type other than Hybrid: Pregenerate Spawn
+runs the same job before the player drops in, over the render distance round the
+spawn, then the far view out to the LOD Distance at the Cubic Far Detail. The
+loading screen shows its bar, one line, and Skip (drop in now with what is done).

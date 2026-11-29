@@ -71,6 +71,7 @@ pub mod cubic_convert;
 pub mod cubic_far_structures;
 pub mod cubic_gen;
 pub mod cubic_lod;
+pub mod cubic_pregen;
 pub mod cubic_prefetch;
 pub mod cubic_settings;
 pub mod cubic_shards;
