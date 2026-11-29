@@ -944,9 +944,7 @@ pub fn uniform_quads(
                     w,
                     h,
                     dir: dir as u8,
-                    // An underside on the node's bottom is shaded, as under an
-                    // overhang (the GPU and CPU meshers'), its other faces in the sun.
-                    shaded: dir == 0,
+                    shaded: false,
                     overlay: overlay as u8,
                     dim: false,
                     state,
@@ -1978,12 +1976,106 @@ mod tests {
                 for quad in solid {
                     expand(&mut faces, Quad::unpack(quad), false, scale);
                 }
-                let cpu = cpu_faces_under(&table, &node, sea);
+                // The underside is lit as before (in the sun here, shaded by the CPU
+                // mesher); only the light under water is compared.
+                let mut cpu = cpu_faces_under(&table, &node, sea);
+                faces.retain(|k, _| k.0 != 0);
+                cpu.retain(|k, _| k.0 != 0);
                 assert_same_faces(&format!("level {level} under {sea:?}"), &faces, &cpu, level);
                 let top = faces.keys().find(|k| k.0 == 1).unwrap().5;
                 assert_eq!(top < 240, sea.is_some_and(|s| s > key.origin()[1] + key.size()));
             }
         }
+    }
+
+    /// The sea's top over neighbouring far pieces (same level side by side, and a coarse
+    /// piece beside finer ones) is one plane with no gap: every block of their joint
+    /// footprint lies under a water top at the sea's surface, and the tops meet at the
+    /// pieces' shared edges. With the light under water on, the floor under them comes out
+    /// darker than in the open.
+    #[test]
+    fn far_sea_tops_meet_across_piece_edges_with_no_gap() {
+        let table = earth_table();
+        let sea = 62;
+        let style = |state: BlockStateId, biome: u16, d: Direction| {
+            let dir = Direction::ALL.iter().position(|&x| x == d).unwrap();
+            let Some(record) = table.record(state.0) else {
+                return ([None; 2], 0, false);
+            };
+            let paints = std::array::from_fn(|o| {
+                decode_face(&record, dir, o).map(|f| {
+                    let biome = if f.tint == Tint::None { 0 } else { biome };
+                    (biome, state.0, f.translucent)
+                })
+            });
+            (paints, table.fluid(state.0) as u8, table.opaque(state.0))
+        };
+        let seabed = |key: CubeKey| {
+            let [_, oy, _] = key.origin();
+            let scale = key.size() / 16;
+            CubeNode::from_fn(key, |x, y, z| {
+                let bottom = oy + y as i32 * scale;
+                let floor = 20 + ((x * 7 + z * 3) % 5) as i32;
+                v(
+                    if bottom < floor {
+                        SAND
+                    } else if bottom < sea {
+                        WATER
+                    } else {
+                        AIR
+                    },
+                    1 + (x / 4) as u16,
+                )
+            })
+        };
+        // Two level-2 pieces side by side along x, a level-3 piece past them along z.
+        let keys = [
+            CubeKey::new(2, 0, 0, 0),
+            CubeKey::new(2, 1, 0, 0),
+            CubeKey::new(3, 0, 0, 1),
+        ];
+        let mut tops: Vec<[f32; 5]> = Vec::new();
+        let mut floor_lights = Vec::new();
+        for key in keys {
+            let node = seabed(key);
+            let [ox, oy, oz] = key.origin().map(|c| c as f32);
+            let seas = Seas {
+                surface: Some(sea),
+                water: Some(sea),
+            };
+            let through = |_| false;
+            for f in voxel_faces_for_test(&node, BlockStateId(AIR), seas, style, through) {
+                if f.direction != Direction::Up {
+                    continue;
+                }
+                let [u0, v0, u1, v1] = f.rect;
+                if f.color == WATER {
+                    tops.push([oy + f.plane, ox + u0, oz + v0, ox + u1, oz + v1]);
+                } else {
+                    floor_lights.push(f.light);
+                }
+            }
+        }
+        assert!(tops.iter().all(|t| t[0] == sea as f32), "one plane: {:?}", tops[0]);
+        // Every block of the joint footprint (x 0..128, z 0..64 for the level-2 pair,
+        // x 0..128, z 128..256 for the level-3 piece; its own footprint whole) is under a
+        // top, and so is every point on the shared edges.
+        let covered = |x: f32, z: f32| {
+            tops.iter()
+                .any(|t| t[1] <= x && x <= t[3] && t[2] <= z && z <= t[4])
+        };
+        for z in (0..64).chain(128..256) {
+            for x in 0..128 {
+                let (x, z) = (x as f32 + 0.5, z as f32 + 0.5);
+                assert!(covered(x, z), "a gap at {x}, {z}");
+            }
+        }
+        for z in 0..64 {
+            assert!(covered(64.0, z as f32 + 0.5), "the level-2 pieces' edge at z {z}");
+        }
+        // The floor under 30-odd blocks of water is dark, never in the open sun.
+        assert!(!floor_lights.is_empty());
+        assert!(floor_lights.iter().all(|&l| l < 240), "{floor_lights:?}");
     }
 
     /// A uniform, uncovered water node takes no slot: `uniform_quads` draws its

@@ -196,6 +196,25 @@ mod tests {
     }
 
     #[test]
+    fn a_sampled_columns_ground_under_water_takes_its_light() {
+        use crate::lod::{Column, Surface};
+        use horizon_world::registry::BlockStateId;
+        let column = |water| {
+            Column::from_surface(Some(Surface {
+                height: 50,
+                state: BlockStateId(1),
+                water,
+                biome: 0,
+            }))
+        };
+        let dry = column(None);
+        assert_eq!(dry.spans.iter().next().unwrap().light, 240);
+        let wet = column(Some((55, BlockStateId(2))));
+        let lights: Vec<u16> = wet.spans.iter().map(|s| s.light).collect();
+        assert_eq!(lights, vec![10 << 4, 240], "the floor under five blocks; the water open");
+    }
+
+    #[test]
     fn the_shaders_hold_the_same_knobs() {
         let mesh = include_str!("../gfx/cube_mesh.wgsl");
         let far = include_str!("../gfx/cube_far.wgsl");

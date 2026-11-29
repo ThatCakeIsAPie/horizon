@@ -25,8 +25,12 @@
 // 67 million blocks, and only between levels that overlap anyway.
 const CF_LEVEL_DEPTH: f32 = 2e-5;
 // Sky light levels a block of water takes off what lies under it (lod/water_depth.rs
-// `WATER_LIGHT_PER_BLOCK`; surface_draw.wgsl reads it).
+// `WATER_LIGHT_PER_BLOCK`, a test checks; surface_draw.wgsl uses it too).
 const WATER_LIGHT_PER_BLOCK: f32 = 1.0;
+// How far a far fluid top reaches past its edges, a fraction of its distance from the
+// camera (1e-4: about a 7th of a pixel at 1080p), closing the cracks where water quads
+// meet. For Lyle to tune (0 turns it off).
+const WATER_SEAM_OVERLAP: f32 = 1e-4;
 // The packed sky light (level << 4, 0 to 14) `depth` blocks under the water's surface
 // (lod/water_depth.rs `underwater_sky`).
 fn cf_water_sky(depth: f32) -> u32 {
@@ -137,6 +141,15 @@ fn cf_quad_vertex(vertex: u32, node: u32) -> TerrainOut {
         position.y = surface;
     }
     let uv = vec2<f32>(av - u0, v1 - bv);
+    // A fluid's top reaches a hair past its edges (WATER_SEAM_OVERLAP of its distance):
+    // where water meets water of another quad, node or level the shared edge is not one
+    // edge on screen (T-junctions, origins rounded apart), and through the sub-pixel
+    // cracks the bed showed as bright hairlines over the far sea.
+    if dir == 1u && ((cf_materials[state * 32u] >> 2u) & 3u) != 0u {
+        let eps = length(instance.xyz + position) * WATER_SEAM_OVERLAP;
+        position.x += select(-eps, eps, hi_a);
+        position.z += select(-eps, eps, hi_b);
+    }
 
     let f = cf_face(state, dir, overlay, biome);
     // Sky light 15 in the open, 13 under foliage (as under near trees), 4 under a roof
