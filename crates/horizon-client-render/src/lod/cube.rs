@@ -33,7 +33,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -3022,6 +3022,7 @@ fn bump(counter: &std::sync::atomic::AtomicU64, n: usize) {
 impl Shared {
     fn new() -> Self {
         Self {
+            live: Live::new(&LIVE_SHARED),
             classes: Mutex::default(),
             classes_wake: Condvar::new(),
             queue: Mutex::default(),
@@ -3089,6 +3090,33 @@ struct Shared {
     near_epoch: Instant,
     /// What the far view did and wasted ([`Waste`]).
     waste: Waste,
+    /// Counts this state in [`live_far_views`].
+    live: Live,
+}
+
+static LIVE_VIEWS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_SHARED: AtomicUsize = AtomicUsize::new(0);
+
+/// Far-view octrees alive in the process, and their shared states (the node pool, the classes and
+/// the queues, which a thread still holding one keeps): both 0 once every world was left.
+pub fn live_far_views() -> (usize, usize) {
+    (LIVE_VIEWS.load(Ordering::Relaxed), LIVE_SHARED.load(Ordering::Relaxed))
+}
+
+/// One of [`live_far_views`]' counts while it lives.
+struct Live(&'static AtomicUsize);
+
+impl Live {
+    fn new(count: &'static AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------- planner
@@ -3666,6 +3694,8 @@ struct TileState {
 ///
 /// [`removed`]: CubeLod::removed
 pub struct CubeLod {
+    /// Counts this octree in [`live_far_views`].
+    live: Live,
     shared: Arc<Shared>,
     results: mpsc::Receiver<Done>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -3890,6 +3920,7 @@ impl CubeLod {
     ) -> Self {
         let now = Instant::now();
         Self {
+            live: Live::new(&LIVE_VIEWS),
             shared,
             results,
             threads,
@@ -8895,6 +8926,79 @@ mod whole_world_tests {
 /// The far view's waste counters, and the late-refresh fixes that stop work
 /// being made for nothing (`HORIZON_FAR_LATE_EXACT`, `_SKIP_HELD`, `_DROP`,
 /// on by default, and `HORIZON_FAR_WHOLE_WHEN_COVERED`, off by default).
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    struct Nothing;
+    impl CubeSampler for Nothing {
+        fn node(&mut self, _key: CubeKey) -> Option<CubeNode> {
+            None
+        }
+    }
+
+    /// The far view with its classifier and planner threads running the real loops, as
+    /// `CubeLod::new` starts them; `done` counts the threads that returned.
+    fn running(done: &Arc<AtomicUsize>) -> CubeLod {
+        let shared = Arc::new(Shared::new());
+        let (_tx, results) = mpsc::channel();
+        let classifier = {
+            let (shared, done) = (shared.clone(), done.clone());
+            thread::spawn(move || {
+                classify_loop(&shared, &mut Nothing);
+                done.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let planner = {
+            let (shared, done) = (shared.clone(), done.clone());
+            thread::spawn(move || {
+                plan_loop(&shared);
+                done.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        // Something for the classifier: it keeps a key queued until it looks.
+        classify_cached(&shared, CubeKey::new(4, 0, 0, 0));
+        CubeLod::assemble(
+            shared,
+            results,
+            vec![classifier, planner],
+            None,
+            None,
+            BlockStateId(0),
+        )
+    }
+
+    /// Leaving a world drops its far view: the threads have returned when the drop does, and
+    /// nothing holds the shared state (node pool, classes, queues) after; twice over, as a
+    /// join, leave, join, leave would.
+    #[test]
+    fn a_dropped_far_view_leaves_no_thread_and_no_state() {
+        for _ in 0..2 {
+            let done = Arc::new(AtomicUsize::new(0));
+            let lod = running(&done);
+            let state = Arc::downgrade(&lod.shared);
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(done.load(Ordering::SeqCst), 0, "the threads run while it lives");
+            drop(lod);
+            assert_eq!(done.load(Ordering::SeqCst), 2, "every thread returned");
+            assert!(state.upgrade().is_none(), "nothing keeps the shared state");
+        }
+    }
+
+    /// A count goes up while what it counts lives, and back to 0 after (the process-wide
+    /// [`live_far_views`] are these; other tests make far views at the same time, so this one
+    /// counts its own).
+    #[test]
+    fn a_live_count_comes_back_to_zero() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let a = Live::new(&COUNT);
+        let b = Live::new(&COUNT);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 2);
+        drop((a, b));
+        assert_eq!(COUNT.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[cfg(test)]
 mod waste_tests {
     use super::*;

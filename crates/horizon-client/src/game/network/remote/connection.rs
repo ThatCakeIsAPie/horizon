@@ -861,6 +861,10 @@ impl Game<'_> {
         if transferring {
             return Ok(());
         }
+        // The GPU far terrain goes with the world (the next one makes its own).
+        if let Some(r) = self.renderer.as_mut() {
+            r.drop_cube_lods();
+        }
         // What the world read and held goes back over the next seconds, off this thread.
         super::super::world_loading::world_left();
         let saves = std::env::current_dir()?.join("saves");

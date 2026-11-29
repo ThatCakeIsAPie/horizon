@@ -525,6 +525,23 @@ mod tests {
         BiomeBlend::new(columns, BiomeResolver::new(blocks, Vec::new()))
     }
 
+    /// A thread's caches of a world's generator go when the thread gives memory back (after a
+    /// world was left), on a fresh thread so the test owns its caches.
+    #[test]
+    fn giving_memory_back_empties_the_threads_caches() {
+        std::thread::spawn(|| {
+            let b = blend(Arc::new(Split));
+            b.terrain_at(10, 10);
+            b.keep_corner((0, 0, 0), 1.0);
+            assert_eq!(thread_cache_count(), 1);
+            horizon_threads::release_free_memory();
+            assert_eq!(thread_cache_count(), 0);
+            assert_eq!(b.cached_corner((0, 0, 0)), None);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn a_fixed_biome_gives_its_own_height() {
         let b = blend(Arc::new(FixedBiome::new("plains")));

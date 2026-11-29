@@ -1758,6 +1758,8 @@ impl Game<'_> {
                 .map(|e| self.shown_name_tags(glam::DVec3::from_array(e))),
         });
         status["lod"] = lod;
+        // Memory by part: the process, the far view, the Earth stores, what the title keeps.
+        status["memory"] = self.memory_status();
         // Why `frames` stands still, if it does (#19436).
         let not_drawn = self.renderer.as_ref().and_then(|r| r.not_drawn());
         status["not_drawn"] = not_drawn.map(|n| n.as_str()).into();

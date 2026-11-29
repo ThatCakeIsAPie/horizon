@@ -169,6 +169,7 @@ pub struct ClimateStore {
     capacity: usize,
     grid: ClimateGrid,
     memory: Mutex<Memory>,
+    live: crate::live::Counted,
 }
 
 impl ClimateStore {
@@ -191,6 +192,7 @@ impl ClimateStore {
                 blank: HashSet::new(),
                 clock: 0,
             }),
+            live: crate::live::Counted::new(&crate::live::CLIMATE),
         }
     }
 
@@ -741,6 +743,7 @@ impl ClimateStore {
                 None => break,
             };
         }
+        self.live.set_tiles(memory.tiles.len());
     }
 
     /// How many decoded tiles are in memory.
