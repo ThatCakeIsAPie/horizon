@@ -366,6 +366,11 @@ impl Populator {
         })
     }
 
+    /// The ore meteors [`Self::populate`] places, when they are on.
+    pub fn meteors(&self) -> Option<&Meteors> {
+        self.meteors.as_ref().filter(|m| m.is_active())
+    }
+
     /// Populates `cube`; `biome_at(x, z)` gives the namespaced biome name of a
     /// block column.
     ///

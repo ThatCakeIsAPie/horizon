@@ -101,6 +101,11 @@ impl EarthOres {
         self.engine.place(cube, world, &mut rand, &ctx);
     }
 
+    /// The ore meteors [`Self::place_meteors`] places, when they are on.
+    pub fn meteors(&self) -> Option<&Meteors> {
+        Some(&self.meteors).filter(|m| m.is_active())
+    }
+
     /// The ore meteors `cube` owns (call after the vegetation).
     pub fn place_meteors(&self, cube: SectionPos, world: &mut dyn CubeWorld, ground: &EarthGround) {
         if self.meteors.is_active() {

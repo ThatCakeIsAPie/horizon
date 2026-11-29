@@ -655,6 +655,49 @@ impl Meteors {
         out
     }
 
+    /// The regions overlapping the block box `x0..=x1`, `z0..=z1` that hold a
+    /// meteor (one hash each, no ground read): what the far view's sketch
+    /// looks at (`cubic_far_structures`). Empty when meteors are off.
+    pub fn regions(&self, x0: i32, z0: i32, x1: i32, z1: i32) -> Vec<(i32, i32)> {
+        if !self.active {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for rx in x0.div_euclid(REGION)..=x1.div_euclid(REGION) {
+            for rz in z0.div_euclid(REGION)..=z1.div_euclid(REGION) {
+                if self.present(rx, rz) {
+                    out.push((rx, rz));
+                }
+            }
+        }
+        out
+    }
+
+    /// The meteor of region `(rx, rz)` and the cube whose population writes
+    /// it whole ([`Self::place`] in that cube places it), or `None` for a
+    /// region without one. `ground` as in [`Self::place`].
+    pub fn owner(
+        &self,
+        rx: i32,
+        rz: i32,
+        ground: &dyn Fn(i32, i32) -> i32,
+    ) -> Option<(SectionPos, MeteorSpot)> {
+        let p = self.plan(rx, rz, ground)?;
+        let spot = MeteorSpot {
+            x: p.x,
+            y: p.y_est,
+            z: p.z,
+            diameter: p.diameter,
+            kind: p.kind,
+            placement: match p.placement {
+                Placement::Surface => "surface",
+                Placement::Sunk => "sunk",
+                Placement::Buried => "buried",
+            },
+        };
+        Some((SectionPos::new(rx * 2, p.owner_cy, rz * 2), spot))
+    }
+
     /// Places, whole, every meteor `cube` owns. All writes stay inside the
     /// 2 x 2 x 2 cubes from `cube` up (the population window). `ground(x, z)`
     /// is the generator's estimate of the Y of the top solid block of a

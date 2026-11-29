@@ -330,8 +330,10 @@ it has structures, vegetation or ores.
 - **Needs the generator data.** Without 26.3's generator data the world has no structures and its settings in
   force say `structures` is false (`cubic_gen.rs`). The world option "generate structures" is not read for Cubic
   worlds (Custom Cubic ignores it too); `structures` is the switch.
-- **Far view shows none.** The distant terrain has no structures (Custom Cubic's far villages are Custom-only), so
-  they appear as the cubes around the player are made.
+- **The far view fills them in.** After the distant terrain is drawn, a background search sketches the structures
+  (and ore meteors) around the camera by Custom Cubic's rules (`cubic_far_structures.rs`): the same planner and
+  placement on the real ground, into a scratch copy of the generator's cubes, so the far pieces match the near
+  ones. Its blocking tile reads run on that thread only; nothing in the far view waits for them.
 - **Underground structures keep vanilla's depths.** Mineshafts, strongholds, ancient cities and trial chambers are
   placed against vanilla's bottom (y -64), not against the local ground: under a high mountain they are deep below
   the surface, and nothing moves them for the sea or for a trench.
