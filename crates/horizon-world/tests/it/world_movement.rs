@@ -247,3 +247,77 @@ fn moves_under_the_whole_sweep_limit_resolve_as_one_box() {
     assert!((resolved.x - (30.0 - 10.6)).abs() < 1e-6, "{resolved:?}");
     assert_eq!(resolved.z, 40.0);
 }
+
+/// Open air inside a world border, which answers as the client's and the server's worlds do:
+/// `WorldBorder.isInsideCloseToBorder` from where the entity stands, for the box it is asked about.
+struct Bordered {
+    air: Wall,
+    border: horizon_core::geometry::border::BorderGeometry,
+    at: [f64; 2],
+}
+impl BlockCollisionWorld for Bordered {
+    type Error = io::Error;
+    type Chunk = ();
+    fn collision_chunk(&mut self, p: ChunkPos) -> io::Result<Option<()>> {
+        self.air.collision_chunk(p)
+    }
+    fn collision_block(&mut self, c: (), p: BlockPos) -> io::Result<CollisionBlock> {
+        self.air.collision_block(c, p)
+    }
+    fn is_suffocating(&mut self, _: (), _: CollisionBlock, _: BlockPos) -> io::Result<bool> {
+        unreachable!()
+    }
+    fn context_shape(
+        &mut self,
+        _: CollisionBlock,
+        _: BlockPos,
+        _: &CollisionContext<'_>,
+    ) -> io::Result<VoxelShape> {
+        Ok(VoxelShape::block())
+    }
+}
+impl EntityMovementWorld for Bordered {
+    type Error = io::Error;
+    fn entity_collisions(&mut self, _: EntityIdentity, _: Aabb) -> io::Result<Vec<VoxelShape>> {
+        Ok(Vec::new())
+    }
+    fn movement_border(&mut self, _: EntityIdentity, bounds: Aabb) -> io::Result<Option<VoxelShape>> {
+        let [x, z] = self.at;
+        if !self.border.is_inside_close_to_border(x, z, bounds) {
+            return Ok(None);
+        }
+        self.border.collision_shape().map(Some).map_err(io::Error::other)
+    }
+}
+
+/// A tick's high-altitude flight toward the world border stops at it, as one vanilla sweep would:
+/// the split move asks for the border with the whole move's box, not each piece's (a piece's box
+/// is shorter than the distance to the border, so the flight went through it, out to Z -90 million).
+#[test]
+fn a_split_move_still_stops_at_the_world_border() {
+    let border = horizon_core::geometry::border::BorderGeometry::new([0.0, 0.0], 59_999_968.0, 29_999_984)
+        .expect("vanilla's border");
+    let feet = Vec3::new(500_000.0, 6_185_189.0, -29_900_000.0);
+    let movement = Vec3::new(-70_000.0, 0.0, -180_000.0);
+    let mut world = Bordered {
+        air: Wall { wall: None, cells: 0 },
+        border,
+        at: [feet.x + 0.3, feet.z + 0.3],
+    };
+    let resolved = resolve_world_movement(
+        &mut world,
+        MovementRequest {
+            entity: EntityIdentity(0),
+            context: CollisionContext::empty(false),
+            bounds: player_at(feet),
+            movement,
+            max_step: 0.6,
+            on_ground: false,
+            candidate_budget: 1_000_000,
+        },
+    )
+    .expect("resolves");
+    // The box's north face (its min z) stops on the border's line, z = -29,999,984.
+    assert!((feet.z + resolved.z - -29_999_984.0).abs() < 1e-6, "{resolved:?}");
+    assert_eq!(resolved.x, movement.x);
+}
