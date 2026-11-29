@@ -47,6 +47,7 @@ pub mod ores;
 mod ores_tests;
 #[cfg(test)]
 mod rules_tests;
+pub mod scale;
 pub mod settings;
 pub mod structure_ground;
 #[cfg(test)]

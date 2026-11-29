@@ -3316,7 +3316,8 @@ mod tests {
             .iter()
             .filter(|w| matches!(w.item.kind, Kind::Field(_)))
             .count();
-        assert_eq!(fields, 4, "latitude, longitude, scale and the tile address");
+        // The scale is a preset (its row), so its number box is not shown.
+        assert_eq!(fields, 3, "latitude, longitude and the tile address");
         // The starting values are the defaults: no server, downloads off.
         let defaults = earth_settings(&s).unwrap();
         assert_eq!(defaults, cubic_settings::default_earth());
@@ -3548,6 +3549,63 @@ mod tests {
         let (x, y, w, h) = absolute(at.rect, 0.0, (left, top));
         assert!(click(&mut s, (x + w / 2.0, y + h / 2.0), SIZE));
         assert_eq!(earth_settings(&s).unwrap().origin_latitude, 27.9881);
+    }
+
+    /// The Scale row's label, in English.
+    fn scale_row(state: &State) -> String {
+        english(|| {
+            let wanted = tr("horizon.cubic.earth.scale.heading");
+            page(state)
+                .widgets
+                .iter()
+                .find(|w| w.item.kind == Kind::Button && w.item.label.starts_with(&wanted))
+                .map(|w| w.item.label.clone())
+                .expect("a Scale row")
+        })
+    }
+    fn scale_box_shown(state: &State) -> bool {
+        page(state).widgets.iter().any(|w| w.item.kind == Kind::Field(2))
+    }
+
+    #[test]
+    fn the_scale_row_picks_1_1_to_1_8_or_custom_with_its_number_box() {
+        let mut s = earth_with(crate::earth_consent::Approved::of(&[]), None);
+        s.earth = s.earth.reload(r#"{"originLatitude":1,"originLongitude":2,"metresPerBlock":1}"#).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push((
+                scale_row(&s),
+                scale_box_shown(&s),
+                earth_settings(&s).unwrap().metres_per_block,
+            ));
+            press_button(&mut s, "horizon.cubic.earth.scale.heading");
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("Scale: 1:1".to_owned(), false, 1.0),
+                ("Scale: 1:2".to_owned(), false, 2.0),
+                ("Scale: 1:4".to_owned(), false, 4.0),
+                ("Scale: 1:8".to_owned(), false, 8.0),
+                ("Scale: Custom".to_owned(), true, 8.0),
+            ]
+        );
+        // Custom: the box takes any number; the row stays Custom even on a preset's number.
+        type_into(&mut s, 2, "2.5");
+        assert_eq!(earth_settings(&s).unwrap().metres_per_block, 2.5);
+        type_into(&mut s, 2, "4");
+        assert_eq!(scale_row(&s), "Scale: Custom");
+        // Round again to 1:1.
+        press_button(&mut s, "horizon.cubic.earth.scale.heading");
+        assert_eq!((scale_row(&s), scale_box_shown(&s)), ("Scale: 1:1".to_owned(), false));
+        // A world or preset read with a preset's scale shows it; any other scale shows Custom and its box.
+        for (scale, row, shown) in [(4.0, "Scale: 1:4", false), (16.0, "Scale: Custom", true), (0.5, "Scale: Custom", true)] {
+            let mut settings = earth_settings(&s).unwrap();
+            settings.metres_per_block = scale;
+            s.earth = s.earth.reload(&settings.to_json_compact()).unwrap();
+            assert_eq!((scale_row(&s).as_str(), scale_box_shown(&s)), (row, shown), "{scale}");
+            assert_eq!(earth_settings(&s).unwrap().metres_per_block, scale);
+        }
     }
 
     #[test]

@@ -1554,6 +1554,7 @@
   "horizon.cubic.earth.place.uluru": "Uluru",
   "horizon.cubic.earth.place.machu_picchu": "Machu Picchu",
   "horizon.cubic.earth.scale.heading": "Scale",
+  "horizon.cubic.earth.scale.custom": "Custom",
   "horizon.cubic.earth.scale.too_tall": "That does not fit this world's height range (y %s to %s): the tallest mountains or deepest trenches would be cut off. Use a larger scale.",
   "horizon.cubic.earth.credits.heading": "Data credits",
   "horizon.cubic.earth.consent.title": "Allow Earth downloads?",

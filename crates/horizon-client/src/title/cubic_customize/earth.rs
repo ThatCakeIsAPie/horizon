@@ -14,6 +14,7 @@ use crate::earth_consent::Approved;
 use crate::{cubic_settings, earth_net, text::Text};
 use horizon_earth::VerticalMap;
 use horizon_world::cubic::earth::EarthSettings;
+use horizon_world::cubic::earth::scale::{ScaleChoice, write_scale};
 use horizon_world::cubic::ores::OreGenSettings;
 use horizon_world::cubic::{MAX_Y, MIN_Y};
 
@@ -134,6 +135,8 @@ pub(super) struct Draft {
     latitude: String,
     longitude: String,
     scale: String,
+    /// The Scale row shows Custom (and the number box) even when the number is a preset's.
+    scale_custom: bool,
     url: String,
     /// The settings the page does not show, as they were read.
     rest: EarthSettings,
@@ -164,7 +167,8 @@ impl Draft {
         Self {
             latitude: settings.origin_latitude.to_string(),
             longitude: settings.origin_longitude.to_string(),
-            scale: settings.metres_per_block.to_string(),
+            scale: write_scale(settings.metres_per_block),
+            scale_custom: ScaleChoice::of(settings.metres_per_block) == ScaleChoice::Custom,
             url: settings.tile_url.clone(),
             rest: settings.clone(),
             ctx,
@@ -244,6 +248,27 @@ impl Draft {
         let mut hosts = self.hosts();
         hosts.retain(|h| !self.ctx.approved.contains(h));
         hosts
+    }
+
+    /// What the Scale row shows.
+    pub(super) fn scale_choice(&self) -> ScaleChoice {
+        if self.scale_custom {
+            ScaleChoice::Custom
+        } else {
+            ScaleChoice::of_text(&self.scale)
+        }
+    }
+
+    /// The Scale row's click: the next choice. A preset sets its scale; Custom keeps the number and shows its box.
+    pub(super) fn cycle_scale(&mut self) {
+        let next = self.scale_choice().next();
+        self.scale_custom = next == ScaleChoice::Custom;
+        if let Some(n) = next.metres_per_block() {
+            self.scale = write_scale(n);
+            if self.focus == Some(2) {
+                self.focus = None;
+            }
+        }
     }
 
     /// Fills the origin from place `n` of [`PLACES`].
@@ -456,9 +481,18 @@ pub(super) fn page(b: &mut Builder, state: &State) {
             .collect();
         b.row(items);
     }
-    b.heading(tr("horizon.cubic.earth.scale.heading"));
-    b.note(label(2));
-    field(b, 2);
+    b.space(4.0);
+    let choice = earth.scale_choice();
+    let shown = choice
+        .ratio()
+        .unwrap_or_else(|| tr("horizon.cubic.earth.scale.custom"));
+    b.row(vec![button(super::labelled("horizon.cubic.earth.scale.heading", shown), |s| {
+        s.earth.cycle_scale()
+    })]);
+    if choice == ScaleChoice::Custom {
+        b.note(label(2));
+        field(b, 2);
+    }
     scale_warning(b, earth);
     b.heading(tr("horizon.cubic.earth.tiles"));
     b.note(label(3));
