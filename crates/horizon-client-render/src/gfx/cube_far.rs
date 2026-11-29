@@ -815,6 +815,18 @@ impl CubeFar {
         self.overlaps.frame();
     }
 
+    /// Whether node `key` is drawn whole now: shown, faded in, not going
+    /// (`Renderer::cube_node_whole`).
+    pub fn whole(&self, key: CubeKey) -> bool {
+        let now = self.now_ms();
+        self.nodes.get(&key).is_some_and(|held| {
+            held.dying.is_none()
+                && held
+                    .shown
+                    .is_some_and(|since| since != NOT_SET && now.saturating_sub(since) >= FADE_MS.min(now))
+        })
+    }
+
     /// Whether any node is in the table (`Renderer::far_view_drawn`).
     pub fn has_nodes(&self) -> bool {
         !self.nodes.is_empty()

@@ -1973,6 +1973,14 @@ pub struct Renderer {
     lod_cutout: crate::fast_hash::FxHashSet<(i32, i32)>,
     /// Removed sections of `lod_cutout` columns, released once tiles cover them.
     lod_retiring: crate::fast_hash::FxHashSet<SectionKey>,
+    /// Cubic far terrain hands the near ground over (`set_cube_handover`): a
+    /// column that unloads keeps its sections drawn (in `lod_retiring`) until
+    /// the far node over each is drawn whole (`release_cube_held`). When each
+    /// was held.
+    cube_handover: bool,
+    cube_held: FxHashMap<SectionKey, std::time::Instant>,
+    /// Changes whenever a section's mesh comes in or goes (`section_meshed`).
+    meshed_revision: u64,
     /// Removed sections fading out over far terrain (`leave_section`).
     lod_leaving: Vec<(SectionKey, std::time::Instant)>,
     /// Finished tile meshes `upload_lods` has yet to upload.
@@ -5093,6 +5101,9 @@ impl Renderer {
             lod_cull_next: 0,
             lod_cutout: Default::default(),
             lod_retiring: Default::default(),
+            cube_handover: false,
+            cube_held: Default::default(),
+            meshed_revision: 0,
             lod_leaving: Vec::new(),
             lod_pending: None,
             lod_tracker: lod::LodTracker::default(),
@@ -6596,6 +6607,7 @@ impl Renderer {
         self.cube_overlap.clear();
         self.lod_cutout.clear();
         self.lod_retiring.clear();
+        self.cube_held.clear();
         self.lod_leaving.clear();
         self.lod_pending = None;
         self.lod_tracker.clear();
@@ -6694,6 +6706,10 @@ impl Renderer {
         self.lod_retiring = std::mem::take(&mut self.lod_retiring)
             .into_iter()
             .filter_map(map)
+            .collect();
+        self.cube_held = std::mem::take(&mut self.cube_held)
+            .into_iter()
+            .filter_map(|(key, since)| Some((map(key)?, since)))
             .collect();
         self.lod_leaving = std::mem::take(&mut self.lod_leaving)
             .into_iter()
@@ -6836,6 +6852,9 @@ impl Renderer {
         } else {
             next.remove(key.1 as usize);
         }
+        if next != mask {
+            self.meshed_revision += 1;
+        }
         let complete = self.complete_column();
         if (mask == complete) != (next == complete) {
             self.detail_revision += 1;
@@ -6888,6 +6907,9 @@ impl Renderer {
     }
     pub fn remove_columns(&mut self, columns: impl IntoIterator<Item = (i32, i32)>) {
         let columns: Vec<(i32, i32)> = columns.into_iter().collect();
+        if !columns.is_empty() {
+            self.meshed_revision += 1;
+        }
         if let Some(copies) = &mut self.capture_copies {
             copies.remove_columns(&columns);
         }
@@ -6919,6 +6941,12 @@ impl Renderer {
             let retiring = !self.lod_cutout.is_empty() && self.lod_cutout.contains(&(x, z));
             for sy in 0..self.layout.sections() as i32 {
                 let key = (x, sy, z);
+                // Cubic far terrain comes in under it: drawn until that is whole.
+                let cube_hold = self.cube_handover && self.sections.contains(key);
+                if cube_hold {
+                    self.cube_held.insert(key, std::time::Instant::now());
+                }
+                let retiring = retiring || cube_hold;
                 block_entities |= self.block_entities.remove(&key).is_some();
                 self.block_entity_section_revisions.remove(&key);
                 self.block_entity_membership_revisions.remove(&key);

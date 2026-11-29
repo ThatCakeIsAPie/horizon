@@ -1817,6 +1817,14 @@ impl Game<'_> {
                     "held": s.held,
                     "linger_nodes": s.linger_nodes,
                     "linger_ms": s.linger_ms,
+                    // Waves: the level the view is at now, the nodes waiting for it, and
+                    // when each level started (seconds from the far view's start).
+                    "wave": s.wave,
+                    "wave_held": s.wave_held,
+                    "wave_times": s.wave_times,
+                    // Walking away: near sections let go over drawn far nodes, and by the time limit.
+                    "handover_ready": s.handover_ready,
+                    "handover_timeout": s.handover_timeout,
                     // Surface tiles (counted in planned and ready too).
                     "surface": lod.surface_on(),
                     "tiles": s.tiles,
