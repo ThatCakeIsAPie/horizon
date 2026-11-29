@@ -76,7 +76,7 @@ where
     {
         return resolve_by_axis(world, request);
     }
-    resolve_whole(world, request)
+    resolve_whole(world, request, None)
 }
 
 /// A movement too big to scan as one box, resolved in `Entity.collideWithShapes`'s own axis order
@@ -92,6 +92,16 @@ where
     W: BlockCollisionWorld<Error = E> + EntityMovementWorld<Error = E>,
 {
     let movement = request.movement;
+    // The border is asked once, for the whole movement's sweep, as vanilla asks it: a piece's own
+    // sweep is shorter than the move, so `isInsideCloseToBorder` (measured from where the entity
+    // stands) would miss a border the whole move reaches, and a tick's 10^5-block flight passed it.
+    let sweep = request
+        .bounds
+        .expand_towards(movement)
+        .expand_towards(Vec3::new(0.0, f64::from(request.max_step.max(0.0)), 0.0));
+    let border = world
+        .movement_border(request.entity, sweep)
+        .map_err(CollisionScanError::World)?;
     let mut bounds = request.bounds;
     let mut on_ground = request.on_ground;
     let mut done = Vec3::ZERO;
@@ -116,6 +126,7 @@ where
                     on_ground,
                     candidate_budget: request.candidate_budget,
                 },
+                Some(border.as_ref()),
             )?;
             bounds = bounds.move_by(resolved);
             done = done.add_vector(resolved);
@@ -132,9 +143,12 @@ where
     Ok(done)
 }
 
+/// `border`: `None` asks the world for the border of each query's own box (vanilla); `Some` is the
+/// border decided for a whole movement split into pieces.
 fn resolve_whole<W, E>(
     world: &mut W,
     request: MovementRequest<'_>,
+    border: Option<Option<&VoxelShape>>,
 ) -> Result<Vec3, CollisionScanError<E>>
 where
     W: BlockCollisionWorld<Error = E> + EntityMovementWorld<Error = E>,
@@ -175,11 +189,16 @@ where
                 shapes.reserve(needed - shapes.len());
             }
             shapes.extend_from_slice(&entities);
-            if let Some(border) = world
-                .movement_border(request.entity, bounds)
-                .map_err(CollisionScanError::World)?
-            {
-                shapes.push(border);
+            match border {
+                Some(decided) => shapes.extend(decided.cloned()),
+                None => {
+                    if let Some(border) = world
+                        .movement_border(request.entity, bounds)
+                        .map_err(CollisionScanError::World)?
+                    {
+                        shapes.push(border);
+                    }
+                }
             }
             for hit in
                 BlockCollisionScan::new(world, request.context, bounds, false, candidate_budget)?
