@@ -1011,15 +1011,14 @@ fn meteor_kinds_add_cycle_and_delete() {
     tap(&mut s, at);
     assert_eq!(m(&s).kinds[2].ore, "coal");
     // Its weight is 0 to 50.
-    let kind_weight = met_nth(&s, "Weight: ", m(&s).size_curve.0.len() + 2);
+    let kind_weight = met_nth(&s, "Weight: ", 2);
     drag(&mut s, kind_weight, 0.25);
     near(m(&s).kinds[2].weight, 12.5);
     drag(&mut s, kind_weight, 1.0);
     assert_eq!(m(&s).kinds[2].weight, 50.0);
     // Delete the middle one: the kinds that are left keep their order.
     let ores_before: Vec<_> = m(&s).kinds.iter().map(|k| k.ore.clone()).collect();
-    let spline = m(&s).size_curve.0.len();
-    let at = met_nth(&s, "x", spline + 1);
+    let at = met_nth(&s, "x", 1);
     tap(&mut s, at);
     let ores_after: Vec<_> = m(&s).kinds.iter().map(|k| k.ore.clone()).collect();
     assert_eq!(ores_after, [ores_before[0].clone(), ores_before[2].clone()]);
