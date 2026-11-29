@@ -865,6 +865,9 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.drop_cube_lods();
         }
+        // Saplings' features hold the world's worldgen data; the next world installs its own.
+        self.res.behaviours().clear_live_features();
+        self.ui.registries.inline_feature = None;
         // What the world read and held goes back over the next seconds, off this thread.
         super::super::world_loading::world_left();
         let saves = std::env::current_dir()?.join("saves");

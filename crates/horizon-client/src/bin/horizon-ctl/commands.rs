@@ -185,6 +185,11 @@ const STATUS_REPLY: &[Field] = &[
         "object|null",
         "the connected server's address, name and state; null when not connected",
     ),
+    f(
+        "memory",
+        "object",
+        "memory by part: resident_mb, commit_mb, live_heap_mb, GPU allocated and reserved, cubic_levels, far (octrees, shared_states, the octree's pools), earth (generators, stores with their decoded tiles), kept (what the title keeps across worlds), threads by name; all back near a fresh start's at the title after a world was left",
+    ),
 ];
 
 pub struct Cmd {

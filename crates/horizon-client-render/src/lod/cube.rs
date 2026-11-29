@@ -3022,7 +3022,7 @@ fn bump(counter: &std::sync::atomic::AtomicU64, n: usize) {
 impl Shared {
     fn new() -> Self {
         Self {
-            live: Live::new(&LIVE_SHARED),
+            _live: Live::new(&LIVE_SHARED),
             classes: Mutex::default(),
             classes_wake: Condvar::new(),
             queue: Mutex::default(),
@@ -3090,8 +3090,8 @@ struct Shared {
     near_epoch: Instant,
     /// What the far view did and wasted ([`Waste`]).
     waste: Waste,
-    /// Counts this state in [`live_far_views`].
-    live: Live,
+    /// Counts this state in [`live_far_views`] (held for its drop).
+    _live: Live,
 }
 
 static LIVE_VIEWS: AtomicUsize = AtomicUsize::new(0);
@@ -3694,8 +3694,8 @@ struct TileState {
 ///
 /// [`removed`]: CubeLod::removed
 pub struct CubeLod {
-    /// Counts this octree in [`live_far_views`].
-    live: Live,
+    /// Counts this octree in [`live_far_views`] (held for its drop).
+    _live: Live,
     shared: Arc<Shared>,
     results: mpsc::Receiver<Done>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -3920,7 +3920,7 @@ impl CubeLod {
     ) -> Self {
         let now = Instant::now();
         Self {
-            live: Live::new(&LIVE_VIEWS),
+            _live: Live::new(&LIVE_VIEWS),
             shared,
             results,
             threads,

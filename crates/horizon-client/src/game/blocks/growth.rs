@@ -146,6 +146,25 @@ type Built = (
 );
 static LAST_BUILT: std::sync::Mutex<Option<Built>> = std::sync::Mutex::new(None);
 
+/// Lets go of the last bundle built, for a world left for the title: it holds the world's whole
+/// worldgen data (templates, structure starts, block tables; tens of MB). The next world builds
+/// its own (under a second, on the world loading thread).
+pub(crate) fn forget_live_features() {
+    let last = LAST_BUILT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(last);
+}
+
+/// Whether a bundle is kept for the next world (`horizon-ctl status`).
+pub(crate) fn live_features_kept() -> bool {
+    LAST_BUILT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
 /// The feature registry for a world with `overrides`: the cached one when the
 /// last build had the same ones, else a fresh build (which is then cached).
 fn live_features_for(

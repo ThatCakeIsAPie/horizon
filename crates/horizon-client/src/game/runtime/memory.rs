@@ -608,6 +608,7 @@ impl Game<'_> {
             "kept": {
                 "worldgen_bundles": horizon_client::vanillagen::shared_data_count(),
                 "loot_tables": horizon_client::structure_blocks::loot_data_kept(),
+                "live_features": super::growth::live_features_kept(),
             },
             "threads": thread_names(),
         })

@@ -478,6 +478,7 @@ fn give_memory_back(forget: bool) {
             if forget {
                 horizon_client::vanillagen::forget_shared_data();
                 horizon_client::structure_blocks::forget_loot_data();
+                super::growth::forget_live_features();
                 super::lan::sync::forget_sync_data();
                 super::lan::sync::forget_server_sources();
                 horizon_client::lan::conn::forget_shared_frames();

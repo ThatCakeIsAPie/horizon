@@ -259,8 +259,8 @@ pub struct EarthGenerator {
     pub(super) window_gpu: super::gpu_window::WindowGpuSlot,
     /// What the far view's coarse levels keep ([`super::coarse`]).
     pub(super) coarse: super::coarse::CoarseState,
-    /// Counts this generator in [`live_generators`].
-    live: LiveGenerator,
+    /// Counts this generator in [`live_generators`] (held for its drop).
+    _live: LiveGenerator,
 }
 
 static LIVE_GENERATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -367,7 +367,7 @@ impl EarthGenerator {
             column_memo: ColumnMemo::default(),
             window_gpu: super::gpu_window::WindowGpuSlot::default(),
             coarse: super::coarse::CoarseState::default(),
-            live: LiveGenerator::new(),
+            _live: LiveGenerator::new(),
         })
     }
 
