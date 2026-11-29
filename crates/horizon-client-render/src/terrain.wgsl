@@ -756,7 +756,28 @@ fn atmosphere_fade(distance: f32, rel_height: f32) -> f32 {
         density = (atmosphere_integral(eye + rise) - atmosphere_integral(eye)) / rise;
     }
     let depth = clamp(a.y * distance * density, 0.0, ATMOSPHERE_MAX_DEPTH);
-    return clamp((1.0 - exp(-depth)) * a.w, 0.0, 1.0);
+    let air = 1.0 - exp(-depth);
+    return clamp((1.0 - (1.0 - air) * (1.0 - atmosphere_limb(distance, rel_height))) * a.w, 0.0, 1.0);
+}
+// The planet's limb (fog.rs's `limb_fade`, the constants are its `FAR_LIMB_*` and
+// `FAR_PLANET_RADIUS`): from high up the flat air above is too thin to hide where the ground
+// ends, so ground farther along the ground than a round planet's horizon would be,
+// sqrt(h (2 R + h)) for an eye h up, melts into the fog colour. Nothing straight down, at any
+// height; nothing from low down, where the air's own haze does it.
+const LIMB_RADIUS: f32 = 6371000.0;
+const LIMB_FROM_HEIGHT: f32 = 20000.0;
+const LIMB_FULL_HEIGHT: f32 = 100000.0;
+const LIMB_START: f32 = 0.8;
+const LIMB_END: f32 = 1.4;
+fn atmosphere_limb(distance: f32, rel_height: f32) -> f32 {
+    let h = globals.atmosphere.x;
+    let high = smoothstep(LIMB_FROM_HEIGHT, LIMB_FULL_HEIGHT, h);
+    if high <= 0.0 {
+        return 0.0;
+    }
+    let horizon = sqrt(h * (2.0 * LIMB_RADIUS + h));
+    let ground = sqrt(max(distance * distance - rel_height * rel_height, 0.0));
+    return high * smoothstep(LIMB_START * horizon, LIMB_END * horizon, ground);
 }
 // How much of the fog colour every terrain path mixes in: the vanilla fog (`apply_fog`),
 // then the far view's air over what it left.
