@@ -9,6 +9,7 @@
 //! consent is the player's, not the world's (`earth_consent`): before this page opens, and again when Done
 //! finds a tile server the player has not approved, the title screen asks one question naming the hosts
 //! ([`Draft::pending_hosts`]); Yes approves them, Cancel leaves Earth unused.
+use super::earth_map::{self, SpawnMap};
 use super::{Builder, Item, Kind, ROW, State, WIDTH, Widget, button, tr};
 use crate::earth_consent::Approved;
 use crate::{cubic_settings, earth_net, text::Text};
@@ -145,6 +146,8 @@ pub(super) struct Draft {
     pub(super) focus: Option<usize>,
     /// The credits are shown instead of the settings.
     credits: bool,
+    /// The spawn picker's map.
+    pub(super) map: SpawnMap,
 }
 
 impl Default for Draft {
@@ -174,6 +177,7 @@ impl Draft {
             ctx,
             focus: None,
             credits: false,
+            map: SpawnMap::new(settings.origin_latitude, settings.origin_longitude),
         }
     }
 
@@ -184,7 +188,13 @@ impl Draft {
         if text.trim().is_empty() {
             return Ok(Self::start(ctx));
         }
-        EarthSettings::from_json(text).map(|settings| Self::of(&settings, ctx))
+        EarthSettings::from_json(text).map(|settings| {
+            let mut draft = Self::of(&settings, ctx);
+            draft.map = self
+                .map
+                .recentred(settings.origin_latitude, settings.origin_longitude);
+            draft
+        })
     }
 
     /// The ore settings the Ores page reads: none = this Earth world has no ores.
@@ -272,11 +282,45 @@ impl Draft {
     }
 
     /// Fills the origin from place `n` of [`PLACES`].
-    fn pick(&mut self, n: usize) {
+    pub(super) fn pick(&mut self, n: usize) {
         if let Some(&(_, lat, lon)) = PLACES.get(n) {
             self.latitude = lat.to_string();
             self.longitude = lon.to_string();
+            self.map.show(lat, lon, earth_map::PLACE_ZOOM);
         }
+    }
+
+    /// The place the lat/lon boxes hold, when they hold one: where the map's marker is.
+    pub(super) fn marker(&self) -> Option<(f64, f64)> {
+        earth_map::marker(&self.latitude, &self.longitude)
+    }
+
+    /// A click on the map: the boxes take the place clicked.
+    pub(super) fn set_place(&mut self, lat: f64, lon: f64) {
+        self.latitude = earth_map::write_degrees(lat);
+        self.longitude = earth_map::write_degrees(lon);
+        self.focus = None;
+    }
+
+    /// Draws the spawn picker's map at `rect`, clipped to the list's rows `clip`.
+    pub(super) fn draw_map(
+        &self,
+        batch: &mut crate::hud::HudBatch,
+        atlas: &crate::hud::HudAtlas,
+        rect: [f32; 4],
+        clip: (f32, f32),
+    ) {
+        earth_map::draw(
+            &self.map,
+            &self.rest,
+            &self.url,
+            &self.ctx.approved,
+            self.marker(),
+            batch,
+            atlas,
+            rect,
+            clip,
+        );
     }
 
     /// What the boxes say as settings, or what is wrong with them.
@@ -433,6 +477,21 @@ fn field(b: &mut Builder, n: usize) {
     b.y += ROW;
 }
 
+/// The spawn picker's map, the column's width.
+fn map(b: &mut Builder) {
+    b.y += 2.0;
+    b.widgets.push(Widget {
+        rect: [0.0, b.y, WIDTH, earth_map::HEIGHT],
+        item: Item {
+            kind: Kind::Map,
+            label: tr("horizon.cubic.earth.spawn_map"),
+            enabled: true,
+            set: None,
+        },
+    });
+    b.y += earth_map::HEIGHT + 6.0;
+}
+
 /// `text` in lines of at most `width` characters, broken between words.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -470,6 +529,7 @@ pub(super) fn page(b: &mut Builder, state: &State) {
         b.note(label(n));
         field(b, n);
     }
+    map(b);
     b.heading(tr("horizon.cubic.earth.places"));
     for pair in PLACES.chunks(2) {
         let items = pair
@@ -486,9 +546,10 @@ pub(super) fn page(b: &mut Builder, state: &State) {
     let shown = choice
         .ratio()
         .unwrap_or_else(|| tr("horizon.cubic.earth.scale.custom"));
-    b.row(vec![button(super::labelled("horizon.cubic.earth.scale.heading", shown), |s| {
-        s.earth.cycle_scale()
-    })]);
+    b.row(vec![button(
+        super::labelled("horizon.cubic.earth.scale.heading", shown),
+        |s| s.earth.cycle_scale(),
+    )]);
     if choice == ScaleChoice::Custom {
         b.note(label(2));
         field(b, 2);

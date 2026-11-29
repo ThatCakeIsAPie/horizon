@@ -1540,6 +1540,7 @@
   "horizon.cubic.earth.place": "Place",
   "horizon.cubic.earth.latitude": "Latitude",
   "horizon.cubic.earth.longitude": "Longitude",
+  "horizon.cubic.earth.spawn_map": "Spawn map",
   "horizon.cubic.earth.scale": "Metres per block",
   "horizon.cubic.earth.tiles": "Tiles",
   "horizon.cubic.earth.url": "Tile server address",
