@@ -38,9 +38,12 @@
 //! distance, like a start), the same scratch copy of the owner cube's
 //! population window, placed by the near terrain's own code
 //! ([`CustomCubicGenerator::place_meteors`]), the same voxels (the blocks it
-//! changes but to air: body, core and rim; the crater's dug air is not
-//! drawn, as a structure's is not), the same 1/64 rule and the same erase of
-//! the kept nodes. Buried meteors stay underground and are left out, like
+//! changes: body, core and rim), the same 1/64 rule and the same erase of
+//! the kept nodes. Its crater's dug air is drawn too, so the near world takes
+//! over with no jump: level 0 exactly, a coarser voxel when the dug air fills
+//! half of it (craters fade out with distance). Structures hand over no dug
+//! air (their digs are mostly underground, where they would only add hidden
+//! far faces). Buried meteors stay underground and are left out, like
 //! mineshafts.
 //!
 //! # Trees
@@ -240,6 +243,8 @@ struct Inner {
     count: AtomicUsize,
     refreshes: Mutex<Vec<([i32; 3], [i32; 3])>>,
     started: AtomicBool,
+    /// Meteors and structures logged so far (the first few, to find one).
+    said: [AtomicUsize; 2],
 }
 
 /// A cubic level's structures for its far view: the background search, the
@@ -286,6 +291,7 @@ impl FarStructures {
                 count: AtomicUsize::new(0),
                 refreshes: Mutex::default(),
                 started: AtomicBool::new(false),
+                said: Default::default(),
             }),
         }))
     }
@@ -590,7 +596,14 @@ fn search(inner: &Inner) {
         if moved {
             around = Some(view.camera);
             todo = candidates(inner, &view, &visited);
-            forget_far(inner, &view, &mut visited, &mut seen, &mut grown, &mut struck);
+            forget_far(
+                inner,
+                &view,
+                &mut visited,
+                &mut seen,
+                &mut grown,
+                &mut struck,
+            );
             cells = tree_cells(inner, &view, &grown);
             rocks = meteor_regions(inner, &view, &struck);
         }
@@ -605,8 +618,7 @@ fn search(inner: &Inner) {
                 && let Some(sketch) = sketch_meteor(inner, region)
             {
                 // The first few, to find one in game.
-                static SAID: AtomicUsize = AtomicUsize::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                if inner.said[0].fetch_add(1, Ordering::Relaxed) < 8 {
                     let mid = [0, 1, 2].map(|i| (sketch.min[i] + sketch.max[i]) / 2);
                     log::info!("Horizon: far meteor sketched near {mid:?}");
                 }
@@ -659,8 +671,7 @@ fn search(inner: &Inner) {
                 continue;
             }
             if let Some(sketch) = sketch(inner, start) {
-                static SAID: AtomicUsize = AtomicUsize::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
+                if inner.said[1].fetch_add(1, Ordering::Relaxed) < 12 {
                     let b = start.bounding_box;
                     log::info!(
                         "Horizon: far {} sketched at {:?}",
@@ -928,8 +939,8 @@ fn to_sketch(changed: HashMap<SectionPos, Vec<u32>>, trees: Option<(i32, i32)>) 
 }
 
 /// The meteor of the 32-block region `region` (the module docs' "Meteors"):
-/// the blocks its owner cube's placement changes, but to air, over the
-/// generator's terrain. `None` for none, a buried one, or one that changes
+/// the blocks its owner cube's placement changes over the generator's
+/// terrain, the crater's dug air too. `None` for none, a buried one, or one that changes
 /// nothing.
 fn sketch_meteor(inner: &Inner, region: (i32, i32)) -> Option<Sketch> {
     let (owner, spot) = inner.generator.meteor_of_region(region.0, region.1)?;
@@ -949,7 +960,7 @@ fn sketch_meteor(inner: &Inner, region: (i32, i32)) -> Option<Sketch> {
         let state = world.block(p);
         let pos = SectionPos::new(p[0] >> 4, p[1] >> 4, p[2] >> 4);
         let i = ((p[1] & 15) << 8 | (p[2] & 15) << 4 | (p[0] & 15)) as u32;
-        if state != inner.air && state != 0 && terrain[&pos][i as usize] != state {
+        if terrain[&pos][i as usize] != state {
             changed.entry(pos).or_default().push(i << 20 | state);
         }
     }
@@ -1124,14 +1135,23 @@ fn overlay(node: CubeNode, sketches: &[Arc<Sketch>], air: u32) -> (CubeNode, boo
     let mut dense: Box<[Voxel; VOLUME]> = Box::new(std::array::from_fn(|index| node.at(index)));
     let mut changed = false;
     for (index, states) in counts {
-        let total: u64 = states.iter().map(|s| u64::from(s.1)).sum();
+        // Dug air (a meteor's crater) empties a voxel it fills half of, when
+        // it is the most common; level 0 takes it exactly.
+        let dug = states
+            .iter()
+            .find(|s| s.0 == air)
+            .map_or(0, |s| u64::from(s.1));
+        if dug * 2 >= volume && states.iter().all(|s| u64::from(s.1) <= dug) {
+            dense[index].state = BlockStateId(air);
+            changed = true;
+            continue;
+        }
+        let built = states.iter().filter(|s| s.0 != air);
+        let total: u64 = built.clone().map(|s| u64::from(s.1)).sum();
         if total < need {
             continue;
         }
-        let Some(&(state, _)) = states.iter().max_by_key(|s| s.1) else {
-            continue;
-        };
-        if state != air {
+        if let Some(&(state, _)) = built.max_by_key(|s| s.1) {
             dense[index].state = BlockStateId(state);
             changed = true;
         }

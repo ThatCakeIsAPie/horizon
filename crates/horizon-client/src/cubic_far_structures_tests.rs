@@ -118,7 +118,11 @@ fn earth(registry: &'static BlockRegistry) -> (Arc<CustomCubicGenerator>, TempDi
 fn window(generator: &CustomCubicGenerator, cube: SectionPos) -> MapWorld {
     let mut world = MapWorld::new(0);
     for d in 0..8 {
-        let pos = SectionPos::new(cube.x + (d & 1), cube.y + (d >> 1 & 1), cube.z + (d >> 2 & 1));
+        let pos = SectionPos::new(
+            cube.x + (d & 1),
+            cube.y + (d >> 1 & 1),
+            cube.z + (d >> 2 & 1),
+        );
         let mut out = [0u32; 4096];
         generator.generate(pos, &mut out);
         world.insert([pos.x, pos.y, pos.z], out);
@@ -134,7 +138,11 @@ fn changes(before: &MapWorld, after: &MapWorld) -> HashMap<[i32; 3], u32> {
         for (i, (&b, &o)) in blocks.iter().zip(old.iter()).enumerate() {
             if b != o {
                 let i = i as i32;
-                let p = [c[0] * 16 + (i & 15), c[1] * 16 + (i >> 8), c[2] * 16 + (i >> 4 & 15)];
+                let p = [
+                    c[0] * 16 + (i & 15),
+                    c[1] * 16 + (i >> 8),
+                    c[2] * 16 + (i >> 4 & 15),
+                ];
                 out.insert(p, b);
             }
         }
@@ -144,13 +152,19 @@ fn changes(before: &MapWorld, after: &MapWorld) -> HashMap<[i32; 3], u32> {
 
 /// The far sketch of region `region`'s meteor is the near world's meteor:
 /// the owner cube's whole population over the generated terrain writes
-/// exactly the sketched blocks (but the crater's dug air), the core is there
-/// in both, and the crater is dug in the near world.
+/// exactly the sketched blocks, the crater's dug air too, and the core is
+/// there in both.
 fn meteor_matches_near(generator: &Arc<CustomCubicGenerator>, region: (i32, i32), what: &str) {
     let air = id("air");
     let far = FarStructures::new(None, None, generator.clone(), None, air).expect("meteors");
-    let (owner, spot) = generator.meteor_of_region(region.0, region.1).expect("a meteor");
-    assert_eq!((owner.x >> 1, owner.z >> 1), region, "{what}: its own region");
+    let (owner, spot) = generator
+        .meteor_of_region(region.0, region.1)
+        .expect("a meteor");
+    assert_eq!(
+        (owner.x >> 1, owner.z >> 1),
+        region,
+        "{what}: its own region"
+    );
     assert!(
         (region.0 * 32..region.0 * 32 + 32).contains(&spot.x)
             && (region.1 * 32..region.1 * 32 + 32).contains(&spot.z),
@@ -163,23 +177,33 @@ fn meteor_matches_near(generator: &Arc<CustomCubicGenerator>, region: (i32, i32)
     generator.populate(owner, &mut near);
     let near_changes = changes(&terrain, &near);
     let dug = near_changes.values().filter(|&&s| s == air).count();
-    let near_solid: HashMap<[i32; 3], u32> =
-        (near_changes.into_iter()).filter(|(_, s)| *s != air).collect();
 
     let (lo, hi) = (
         [owner.x * 16, owner.y * 16, owner.z * 16],
         [owner.x * 16 + 31, owner.y * 16 + 31, owner.z * 16 + 31],
     );
     let sketched: HashMap<[i32; 3], u32> = far.sketched(lo, hi).into_iter().collect();
-    assert!(sketched.len() > 1000, "{what}: a diameter-25 meteor ({} blocks)", sketched.len());
-    assert_eq!(sketched, near_solid, "{what}: the near world's blocks, where they are");
+    assert!(
+        sketched.len() > 1000,
+        "{what}: a diameter-25 meteor ({} blocks)",
+        sketched.len()
+    );
+    assert_eq!(
+        sketched, near_changes,
+        "{what}: the near world's blocks, where they are"
+    );
     let core = id("raw_iron_block");
     let has_core = |m: &HashMap<[i32; 3], u32>| {
         m.iter()
             .any(|(p, &s)| s == core && (p[0] - spot.x).abs() <= 3 && (p[2] - spot.z).abs() <= 3)
     };
-    assert!(has_core(&sketched) && has_core(&near_solid), "{what}: the raw core at the centre");
+    assert!(
+        has_core(&sketched) && has_core(&near_changes),
+        "{what}: the raw core at the centre"
+    );
     assert!(dug > 0, "{what}: a crater is dug in the near world");
+    let far_dug = sketched.values().filter(|&&s| s == air).count();
+    assert_eq!(far_dug, dug, "{what}: the same crater far");
     // Nothing of it leaves the region's columns.
     assert!(
         sketched
@@ -235,25 +259,43 @@ fn a_far_meteor_follows_the_one_in_64_rule_at_coarse_levels() {
                 .entry(s)
                 .or_default() += 1;
         }
-        let need = ((1u64 << (3 * level)) / 64).max(1);
-        let mut shown = 0;
+        let volume = 1u64 << (3 * level);
+        let need = (volume / 64).max(1);
+        let (mut shown, mut emptied) = (0, 0);
         for index in 0..VOLUME {
             let got = node.at(index).state.0;
             let Some(states) = counts.get(&index) else {
                 assert_eq!(got, base.state.0, "level {level}: untouched voxel");
                 continue;
             };
-            let total: u64 = states.values().map(|&c| u64::from(c)).sum();
+            let best = states.values().copied().max().unwrap();
+            let dug = u64::from(states.get(&air).copied().unwrap_or(0));
+            if dug * 2 >= volume && dug == u64::from(best) {
+                assert_eq!(got, air, "level {level}: half dug is emptied");
+                emptied += 1;
+                continue;
+            }
+            let built: HashMap<u32, u32> = (states.iter())
+                .filter(|e| *e.0 != air)
+                .map(|(&s, &c)| (s, c))
+                .collect();
+            let total: u64 = built.values().map(|&c| u64::from(c)).sum();
             if total < need {
                 assert_eq!(got, base.state.0, "level {level}: too few blocks");
                 continue;
             }
-            let best = states.values().copied().max().unwrap();
-            let top: Vec<u32> = (states.iter()).filter(|e| *e.1 == best).map(|e| *e.0).collect();
+            let best = built.values().copied().max().unwrap();
+            let top: Vec<u32> = (built.iter())
+                .filter(|e| *e.1 == best)
+                .map(|e| *e.0)
+                .collect();
             assert!(top.contains(&got), "level {level}: the most common block");
             shown += 1;
         }
-        assert!(shown > 0, "level {level}");
+        assert!(shown > 0, "level {level}: built blocks show");
+        if level == 2 {
+            assert!(emptied > 0, "level 2: the crater shows");
+        }
     }
 }
 
@@ -264,8 +306,7 @@ fn a_meteor_sketch_erases_the_kept_nodes_under_it() {
     let cache = CubeLodCache::open(dir.path(), "test").expect("cache");
     let generator = custom();
     let air = id("air");
-    let far =
-        FarStructures::new(None, None, generator.clone(), Some(cache.clone()), air).unwrap();
+    let far = FarStructures::new(None, None, generator.clone(), Some(cache.clone()), air).unwrap();
     let region = (2, -3);
     let (owner, _) = generator.meteor_of_region(region.0, region.1).unwrap();
     let stone = Voxel {
