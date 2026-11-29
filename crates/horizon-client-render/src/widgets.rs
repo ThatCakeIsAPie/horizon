@@ -143,6 +143,32 @@ thread_local! {
     /// The targets whose value left and right step ([`steps_value`]) since `end_frame`, and the
     /// last frame's.
     static STEPPERS: RefCell<(Vec<[f32; 4]>, Vec<[f32; 4]>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    /// The live values controls showed ([`record_value`]) since `end_frame`, and the last frame's.
+    static VALUES: RefCell<(Vec<(&'static str, String)>, Vec<(&'static str, String)>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// The most values a frame keeps ([`record_value`]).
+const MAX_VALUES: usize = 64;
+
+/// A live value the control with agent id `id` shows (a map's centre, zoom and marker...), for
+/// horizon-ctl's `ui` (its `value`). The last call for an id in a frame wins.
+pub fn record_value(id: &'static str, value: String) {
+    VALUES.with_borrow_mut(|(current, _)| {
+        if let Some(entry) = current.iter_mut().find(|(known, _)| *known == id) {
+            entry.1 = value;
+        } else if current.len() < MAX_VALUES {
+            current.push((id, value));
+        }
+    });
+}
+
+/// The value `record_value` gave control `id` in the last drawn frame.
+pub fn last_value(id: &str) -> Option<String> {
+    VALUES.with_borrow(|(_, last)| {
+        last.iter()
+            .find(|(known, _)| *known == id)
+            .map(|(_, value)| value.clone())
+    })
 }
 
 /// Splitscreen: one player's buttons and focus targets, kept aside while another player's game
@@ -521,6 +547,9 @@ pub fn end_frame(frames: u64) {
                 *last = std::mem::take(current);
             });
             STEPPERS.with_borrow_mut(|(current, last)| {
+                *last = std::mem::take(current);
+            });
+            VALUES.with_borrow_mut(|(current, last)| {
                 *last = std::mem::take(current);
             });
             NARRATION.with_borrow_mut(|(current, last)| {
@@ -1406,6 +1435,19 @@ mod tests {
             enabled: true,
             kind: Kind::Button,
         }
+    }
+
+    #[test]
+    fn a_recorded_value_is_the_last_frames_for_one_frame() {
+        record_value("map", "old".into());
+        record_value("map", "centre 1,2".into());
+        record_value("other", "x".into());
+        assert_eq!(last_value("map"), None, "not before the frame ends");
+        end_frame(1);
+        assert_eq!(last_value("map").as_deref(), Some("centre 1,2"));
+        assert_eq!(last_value("other").as_deref(), Some("x"));
+        end_frame(2);
+        assert_eq!(last_value("map"), None);
     }
 
     #[test]

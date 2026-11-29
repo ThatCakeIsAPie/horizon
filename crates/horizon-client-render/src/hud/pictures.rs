@@ -6,6 +6,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+/// The ids of pictures, resource-loaded and in-memory alike: never reused, so a texture
+/// is never mistaken for another picture's.
+static NEXT_PICTURE: AtomicU64 = AtomicU64::new(1);
+
 pub struct Picture {
     pub(super) id: u64,
     pub(super) width: u32,
@@ -13,6 +17,45 @@ pub struct Picture {
     pub(super) pixels: Vec<u8>,
     pub(super) flags: TextureFlags,
 }
+
+impl Picture {
+    /// A picture made in memory (a map tile...): `pixels` are `width * height` RGBA8, north row
+    /// first. `smooth` filters it linearly when scaled; it never repeats past its edges. A fresh
+    /// id each call: drop the Arc to free it (the renderer frees its texture once no frame
+    /// draws it). Never panics: `pixels` of another length are truncated or padded with
+    /// transparent black to `width * height * 4`, and a zero or absurd size makes a 1x1
+    /// transparent picture.
+    pub fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>, smooth: bool) -> Arc<Picture> {
+        let wanted = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n > 0 && n <= MAX_PICTURE_BYTES);
+        let (width, height, wanted) = match wanted {
+            Some(n) => (width, height, n),
+            None => (1, 1, 4),
+        };
+        pixels.resize(wanted, 0);
+        Arc::new(Picture {
+            id: NEXT_PICTURE.fetch_add(1, Ordering::Relaxed),
+            width,
+            height,
+            pixels,
+            flags: TextureFlags {
+                blur: smooth,
+                clamp: true,
+            },
+        })
+    }
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+/// The most RGBA bytes of an in-memory picture (16384 x 16384 texels); more is a mistake.
+const MAX_PICTURE_BYTES: usize = 16384 * 16384 * 4;
 
 #[derive(Default)]
 pub(super) struct Cache {
@@ -52,9 +95,8 @@ impl Cache {
                 Some((image, flags))
             })
             .map(|((width, height, pixels), flags)| {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
                 Arc::new(Picture {
-                    id: NEXT.fetch_add(1, Ordering::Relaxed),
+                    id: NEXT_PICTURE.fetch_add(1, Ordering::Relaxed),
                     width,
                     height,
                     pixels,
@@ -101,6 +143,39 @@ impl HudBatch {
         self.blend_since(start, Blend::Picture(picture.id));
         if !self.pictures.iter().any(|p| p.id == picture.id) {
             self.pictures.push(picture);
+        }
+    }
+
+    /// Draws part `uv` (`[u0, v0, u1, v1]`, 0..1 of the picture) of an in-memory picture over
+    /// `rect` (`[x, y, w, h]` GUI px), tinted, at its place in the HUD's ordered runs.
+    pub fn picture_part(
+        &mut self,
+        picture: &Arc<Picture>,
+        rect: [f32; 4],
+        uv: [f32; 4],
+        tint: u32,
+    ) {
+        let [x, y, w, h] = rect;
+        let [u0, v0, u1, v1] = uv;
+        let start = self.vertices.len();
+        self.rect_uv(
+            x,
+            y,
+            w,
+            h,
+            Rect {
+                u0,
+                v0,
+                u1,
+                v1,
+                w: picture.width,
+                h: picture.height,
+            },
+            tint,
+        );
+        self.blend_since(start, Blend::Picture(picture.id));
+        if !self.pictures.iter().any(|p| p.id == picture.id) {
+            self.pictures.push(picture.clone());
         }
     }
 
