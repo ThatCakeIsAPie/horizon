@@ -8923,9 +8923,7 @@ mod whole_world_tests {
     }
 }
 
-/// The far view's waste counters, and the late-refresh fixes that stop work
-/// being made for nothing (`HORIZON_FAR_LATE_EXACT`, `_SKIP_HELD`, `_DROP`,
-/// on by default, and `HORIZON_FAR_WHOLE_WHEN_COVERED`, off by default).
+/// A far view dropped (a world left) ends its threads and lets go of its state.
 #[cfg(test)]
 mod teardown_tests {
     use super::*;
@@ -8933,6 +8931,9 @@ mod teardown_tests {
     struct Nothing;
     impl CubeSampler for Nothing {
         fn node(&mut self, _key: CubeKey) -> Option<CubeNode> {
+            None
+        }
+        fn fork(&self) -> Option<Box<dyn CubeSampler>> {
             None
         }
     }
@@ -8999,6 +9000,9 @@ mod teardown_tests {
     }
 }
 
+/// The far view's waste counters, and the late-refresh fixes that stop work
+/// being made for nothing (`HORIZON_FAR_LATE_EXACT`, `_SKIP_HELD`, `_DROP`,
+/// on by default, and `HORIZON_FAR_WHOLE_WHEN_COVERED`, off by default).
 #[cfg(test)]
 mod waste_tests {
     use super::*;
