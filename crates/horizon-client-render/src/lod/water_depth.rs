@@ -88,17 +88,25 @@ pub fn face_depth(surface: f32, front_bottom: f32, scale: f32, up: bool) -> f32 
     }
 }
 
+/// The wet code ([`wet_code`]) of a face looking into a water cell whose bottom is
+/// `front_bottom`, under the surface `surface` (both in the node's blocks; voxels of `scale`
+/// blocks). A wall whose cell is not at least half under the water stands out of it, lit by
+/// the sky: 0 (a coarse voxel of land from under the sea to over it showed a black wall over
+/// the far sea). A top is always under its water.
+pub fn face_code(surface: f32, front_bottom: f32, scale: f32, up: bool) -> u8 {
+    let below = surface - front_bottom;
+    if below <= 0.0 || (!up && below < 0.5 * scale) {
+        return 0;
+    }
+    wet_code(underwater_sky(face_depth(surface, front_bottom, scale, up)))
+}
+
 /// The wet code ([`wet_code`]) of a face on a node's edge looking out into the cell whose
 /// bottom is `front_bottom` (blocks over the node's bottom): past the node only the sea
 /// `sea` is known, and a face under it looks into it (open ground under the sea level is
 /// sea floor). 0 over the sea or with none.
 pub fn open_code(sea: Option<f32>, front_bottom: f32, scale: f32, up: bool) -> u8 {
-    match sea {
-        Some(sea) if sea > front_bottom => {
-            wet_code(underwater_sky(face_depth(sea, front_bottom, scale, up)))
-        }
-        _ => 0,
-    }
+    sea.map_or(0, |sea| face_code(sea, front_bottom, scale, up))
 }
 
 /// The 4-bit code a far quad carries for a face under water (`gfx::cube_mesh::Quad::wet`):
@@ -154,6 +162,21 @@ mod tests {
         // A coarse voxel holding the surface: the middle of its water, not of the voxel.
         assert_eq!(face_depth(64.0, 60.0, 16.0, false), 2.0);
         assert_eq!(face_depth(64.0, 32.0, 16.0, false), 24.0);
+    }
+
+    #[test]
+    fn a_wall_standing_out_of_the_water_is_in_the_sun() {
+        // A coarse land voxel 0..128 by the sea at 63: mostly over the water, dry.
+        assert_eq!(face_code(63.0, 0.0, 128.0, false), 0);
+        assert_eq!(open_code(Some(63.0), 0.0, 128.0, false), 0);
+        // At least half under: under water.
+        assert_ne!(face_code(64.0, 0.0, 128.0, false), 0);
+        // A block wall by the top water block (vanilla's 8/9 high) is under it.
+        assert_eq!(wet_sky(face_code(63.0 - 1.0 / 9.0, 62.0, 1.0, false)), Some(14));
+        // A top is always under its water; nothing over the water is.
+        assert_eq!(wet_sky(face_code(63.0, 0.0, 128.0, true)), Some(0));
+        assert_eq!(face_code(63.0, 63.0, 1.0, true), 0);
+        assert_eq!(open_code(None, 0.0, 1.0, true), 0);
     }
 
     #[test]

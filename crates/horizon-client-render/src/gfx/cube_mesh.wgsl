@@ -230,6 +230,15 @@ fn face_depth(surface: f32, front_bottom: f32, scale: f32, up: bool) -> f32 {
     }
     return below - 0.5 * min(below, scale);
 }
+// lod/water_depth.rs `face_code`: a wall whose cell is less than half under the water
+// stands out of it, dry.
+fn face_code(surface: f32, front_bottom: f32, scale: f32, up: bool) -> u32 {
+    let below = surface - front_bottom;
+    if below <= 0.0 || (!up && below < 0.5 * scale) {
+        return 0u;
+    }
+    return underwater_sky(face_depth(surface, front_bottom, scale, up)) + 1u;
+}
 // The wet code (0 dry, else sky light + 1) of a face looking in direction `dir` into
 // the cell q (`inside` the node or not): the light the water over that cell leaves,
 // as lod/mesh.rs `voxel_faces`' `wet_code` and lod/water_depth.rs.
@@ -267,7 +276,7 @@ fn wet_code_of(base: u32, dir: u32, inside: bool, q: vec3<i32>) -> u32 {
                 surface = cell_top + WATER_ABOVE_UNKNOWN;
             }
         }
-        return underwater_sky(face_depth(surface, f32(y) * scale, scale, up)) + 1u;
+        return face_code(surface, f32(y) * scale, scale, up);
     }
     if dir == 0u {
         return 0u;
@@ -277,8 +286,8 @@ fn wet_code_of(base: u32, dir: u32, inside: bool, q: vec3<i32>) -> u32 {
     if up {
         front_bottom = 16.0 * scale;
     }
-    if has_sea && sea > front_bottom {
-        return underwater_sky(face_depth(sea, front_bottom, scale, up)) + 1u;
+    if has_sea {
+        return face_code(sea, front_bottom, scale, up);
     }
     return 0u;
 }

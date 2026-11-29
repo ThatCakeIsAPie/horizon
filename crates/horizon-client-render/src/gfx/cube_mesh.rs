@@ -1615,7 +1615,8 @@ mod tests {
             for words in mesher.read_arena(first, n) {
                 let q = Quad::unpack(words);
                 assert_eq!(usize::from(q.dir), k / 2, "{q:?} in range {k}");
-                plain &= words[0] >> 26 == 0 && words[1] >> 25 == 0;
+                // The top's bits only (word 1's 27..30 are the wet code).
+                plain &= words[0] >> 26 == 0 && (words[1] >> 25) & 3 == 0;
                 expand(&mut out, q, k % 2 == 1, scale);
             }
         }

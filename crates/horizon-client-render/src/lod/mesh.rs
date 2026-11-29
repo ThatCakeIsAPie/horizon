@@ -916,6 +916,16 @@ pub(crate) struct Seas {
     pub water: Option<i32>,
 }
 
+/// The sea's surface alone (no light under water): as before `Seas`.
+impl From<Option<i32>> for Seas {
+    fn from(surface: Option<i32>) -> Self {
+        Self {
+            surface,
+            water: None,
+        }
+    }
+}
+
 /// Whether an opaque far voxel of `state` lets the sky through to what lies under it, dimmed:
 /// a block light passes (`light_permeable`: not a solid render, or no dampening), as leaves and
 /// snow layers. Far terrain has no light propagation, so without this a far tree's canopy was
@@ -979,12 +989,12 @@ fn sky_lit(node: &CubeNode, mut roof: impl FnMut(Voxel) -> Roof) -> Box<[u16; VO
 fn mesh_voxels<L: Look>(
     node: &CubeNode,
     air: BlockStateId,
-    seas: Seas,
+    seas: impl Into<Seas>,
     material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
     lets_sky_through: impl Fn(BlockStateId) -> bool,
     out: &mut SectionMesh,
 ) {
-    let faces = voxel_faces(node, air, seas, material, lets_sky_through);
+    let faces = voxel_faces(node, air, seas.into(), material, lets_sky_through);
     let unit = (1_i32 << node.key.level) as f32;
     let stats = crate::geometry_stats::on();
     let quads_before = (out.solid.len() + out.translucent.len()) / 4;
@@ -1023,10 +1033,11 @@ fn mesh_voxels<L: Look>(
 fn voxel_faces<L: Look>(
     node: &CubeNode,
     air: BlockStateId,
-    seas: Seas,
+    seas: impl Into<Seas>,
     mut material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
     lets_sky_through: impl Fn(BlockStateId) -> bool,
 ) -> Faces<L> {
+    let seas: Seas = seas.into();
     if node.as_uniform().is_some_and(|v| v.state == air) {
         return Faces::new();
     }
@@ -1103,8 +1114,7 @@ fn voxel_faces<L: Look>(
                 node.fluid_top(x, z),
                 water,
             );
-            let depth = water_depth::face_depth(surface, y as f32 * scale, scale, up);
-            water_depth::wet_code(water_depth::underwater_sky(depth))
+            water_depth::face_code(surface, y as f32 * scale, scale, up)
         } else if matches!(direction, Direction::Down) {
             0
         } else {
@@ -1272,7 +1282,7 @@ pub(crate) type TestPaint = (u16, u32, bool);
 pub(crate) fn voxel_faces_for_test(
     node: &CubeNode,
     air: BlockStateId,
-    seas: Seas,
+    seas: impl Into<Seas>,
     style: impl Fn(BlockStateId, u16, Direction) -> ([Option<TestPaint>; 2], u8, bool),
     lets_sky_through: impl Fn(BlockStateId) -> bool,
 ) -> Vec<TestFace> {
@@ -1292,7 +1302,7 @@ pub(crate) fn voxel_faces_for_test(
             opaque,
         }
     };
-    voxel_faces(node, air, seas, material, lets_sky_through)
+    voxel_faces(node, air, seas.into(), material, lets_sky_through)
         .into_iter()
         .flat_map(|((key, ()), rects)| {
             rects.into_iter().map(move |r| TestFace {
