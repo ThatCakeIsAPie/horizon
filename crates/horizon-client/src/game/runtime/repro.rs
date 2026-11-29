@@ -857,7 +857,8 @@ impl Game<'_> {
         key: bool,
     ) -> Result<()> {
         let status = self.control_status();
-        let home = home();
+        // The log and crash reports of this run: its game folder or the home (`logging::log_home`).
+        let home = horizon_client::logging::log_home();
         let dest = dest.unwrap_or_else(|| {
             let name = dir
                 .file_name()

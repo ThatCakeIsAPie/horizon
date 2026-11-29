@@ -640,6 +640,32 @@ fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "Box<dyn Any>".into())
 }
 
+/// The log's record of a panic: the thread, the message with where it was raised, and the
+/// whole stack (captured whatever `RUST_BACKTRACE` says), one `at` line a frame as log4j
+/// prints a Java stack.
+pub fn panic_log_text(info: &std::panic::PanicHookInfo, side: &str) -> String {
+    let stack = stack_lines(
+        &std::backtrace::Backtrace::force_capture().to_string(),
+        true,
+    );
+    let mut text = format!(
+        "Thread '{}' {}",
+        thread_name(side),
+        panic_message(info)
+    );
+    for line in stack.lines() {
+        text.push_str("\n\tat ");
+        text.push_str(line);
+    }
+    text
+}
+
+/// Writes the panic into the log, waiting until it is in the file: the process may end next.
+fn log_panic(info: &std::panic::PanicHookInfo, side: &str) {
+    log::error!("{}", panic_log_text(info, side));
+    crate::logging::flush();
+}
+
 fn panic_message(info: &std::panic::PanicHookInfo) -> String {
     let text = payload_text(info.payload());
     attributed(match info.location() {
@@ -781,6 +807,9 @@ pub fn install(home: PathBuf, side: &'static str) {
             return;
         }
         default(info);
+        // Every panic the game does not contain reaches the log with its stack, so a crash
+        // leaves its cause in `logs/latest.log` even when nothing kept stderr.
+        log_panic(info, side);
         let main = std::thread::current().name() == Some("main");
         if std::thread::current().name() == Some(INTEGRATED_SERVER_THREAD) {
             // `MinecraftServer.runServer` saves its own `-server.txt` report before
