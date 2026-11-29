@@ -83,7 +83,7 @@ pub fn ground_facts(world: &crate::world::World, at: [f64; 3]) -> GroundFacts {
     let (x, z) = (at[0].floor() as i32, at[2].floor() as i32);
     let air = world.air;
     let bottom = world.layout().min_y();
-    let loaded = world.chunks.get_chunk(x >> 4, z >> 4).is_some();
+    let loaded = world.chunks.contains_key(&(x >> 4, z >> 4));
     let top = world.motion_blocking(x, z, |b| b != air);
     GroundFacts {
         top_of_loaded: (loaded && top > bottom).then_some(top),

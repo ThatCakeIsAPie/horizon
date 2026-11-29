@@ -1003,7 +1003,7 @@ impl MotionWorld<'_, '_, '_> {
             return 1.0;
         }
         let p = self.player.position;
-        crate::altitude_flight::scale_over(self.scene, [p.x, p.y, p.z])
+        crate::altitude_flight::scale_over(&*self.scene, [p.x, p.y, p.z])
     }
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(
