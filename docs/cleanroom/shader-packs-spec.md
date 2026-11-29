@@ -50,10 +50,10 @@ may depend on. "Implementer decides" means the documentation is silent; see sect
 
 ### 0.4 Out of scope
 
-Mod integrations described by `[IR:Mod Support/*]` (Distant Horizons `dh*` programs and keys, Voxy `voxy.json`,
-Vivecraft, Photonics, Colorwheel `colorwheel.properties`), resource-pack custom skies and connected textures.
+Mod integrations described by `[IR:Mod Support/*]` (Voxy `voxy.json`, Vivecraft, Photonics, Colorwheel
+`colorwheel.properties`; Distant Horizons' `dh*` programs and keys are in 2.7), resource-pack custom skies and connected textures.
 Packs that ship such files must still load; the extra files are ignored. `[PACK]` shows `voxy.json`,
-`colorwheel.properties`, `pack.json` and `dh*` keys in real packs.
+`colorwheel.properties`, `pack.json` and `dh*` keys in real packs (2.7 uses the `dh*` ones).
 
 ---
 
@@ -343,6 +343,102 @@ column, recursively. `[OF-SH Shader Programs]`, `[IR:Programs/gbuffers]`
 - E `allowConcurrentCompute=true`: the compute shaders of one program may run at the same time; a barrier is only
   guaranteed after the last of them. Passes of different programs stay in order. `[IR:ordering]`
 - Compute shaders write colortex and shadowcolor buffers only through images (6.5). `[IR:Programs/overview]`
+
+### 2.7 Distant terrain (Distant Horizons programs)
+
+Far terrain is what the game draws beyond the chunks it loads (its far view; Distant Horizons' LODs in the pages cited).
+The pack format gives it three programs and a set of names. `[IR:Mod Support/Distant Horizons]`, `[SD:dh-support]`
+
+**Programs and order.** All three are gbuffers-style (2.2) and must use the compatibility profile
+`[IR:Mod Support/Distant Horizons]`.
+
+| Program | Draws | Runs |
+|---|---|---|
+| `dh_terrain` | far terrain (opaque and cutout) | before normal terrain `[SD:dh-support]` |
+| `dh_water` | translucent far terrain (water) | before normal water `[SD:dh-support]` |
+| `dh_shadow` | far terrain from the light | in the shadow pass, before shadow terrain and shadow water; it keeps the normal shadow textures and projection `[SD:dh-support]` |
+
+`dhShadow.enabled=false` turns the far shadow pass off; it is on by default, and the far terrain has no shadow distance
+(all of it is drawn) `[SD:dh-support]`, `[IR:Mod Support/Distant Horizons]`. A pack with none of these programs is
+a normal pack, and a game without a far view ignores the extra files (0.4).
+
+**What Horizon implements (implementer's choice where the pages are silent; see OQ-40 to OQ-43).** The far view is
+"on" when the game has one and a shader pack is active; then the far tiles are drawn by the first rule that applies:
+
+1. **`dh_terrain` loads** (present, enabled by 2.5, translates): the far terrain is drawn with it, into the buffers
+   `gbuffers_*` programs write, before near terrain. Translucent far terrain is drawn with `dh_water`, or with
+   `dh_terrain` again when the pack has no `dh_water` (as `gbuffers_water` falls back to `gbuffers_terrain`, 2.3;
+   OQ-40), after deferred and blended as 3.2 says for translucent terrain (default `SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE,
+   ONE_MINUS_SRC_ALPHA`, or `blend.<program>`). `dh_shadow`, when the shadow pass runs (2.5) and `dhShadow.enabled` isn't
+   `false`, draws the far terrain into the shadow buffers, with the shadow matrices (5.2) like the other shadow programs.
+2. **Otherwise, a terrain program of 2.3's chain loads** (`gbuffers_terrain`, then `gbuffers_textured_lit`,
+   `gbuffers_textured`, `gbuffers_basic`; translucent far terrain with `gbuffers_water`'s chain): the far terrain is
+   drawn with it, as near terrain is, from the far tiles' own vertices. A `dh_terrain` that is there but fails to
+   translate (or is disabled) falls to this rule, with a note. No `dh_shadow` runs in this mode.
+3. **Otherwise** (no terrain program, or none draws terrain, 2.5): the game shades the far tiles itself and composites
+   them after the pack's passes, over the sky, with the game's fog and sky colour at distance, so that far terrain is
+   never black or missing. No pack program sees them.
+
+Cutout alpha test in 1 and 2: alpha above 0.5, unless `alphaTest.<program>` says otherwise (3.2).
+`program.<name>.enabled` (2.5) applies to the `dh_*` programs as to any other. Far terrain is drawn by a program only
+when the pack draws near terrain: a pack with no program for near terrain (2.5) gets rule 3 for the far one too (OQ-42).
+
+**`DISTANT_HORIZONS`.** Defined (empty) for every program and for `shaders.properties` when the game's far view is on,
+and not otherwise `[SD:dh-support]`, `[IR:Mod Support/Distant Horizons]`. A pack's `#ifdef DISTANT_HORIZONS` code is thus
+taken exactly when far terrain can be drawn with a pack (OQ-43).
+
+**Material ids.** In `dh_*` programs a vertex stage may read `int dhMaterialId` without declaring it, or declare it as
+a vertex input; the block ids of 4.1 (`mc_Entity`) are not supported there `[SD:dh-support]` (a program reading
+`mc_Entity` reads whatever the far tiles' inputs give, normally 0). The macros below name its values, and are defined in
+every program, with or without the far view (packs compare ids with them unguarded) `[SD:dh-support]`,
+`[IR:Mod Support/Distant Horizons]`. The pages list the names; the numbers are those of the Distant Horizons API's
+public material enumeration, in this order (OQ-44):
+
+| 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|
+| `DH_BLOCK_UNKNOWN` | `DH_BLOCK_LEAVES` | `DH_BLOCK_STONE` | `DH_BLOCK_WOOD` | `DH_BLOCK_METAL` | `DH_BLOCK_DIRT` | `DH_BLOCK_LAVA` | `DH_BLOCK_DEEPSLATE` |
+
+| 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|---|
+| `DH_BLOCK_SNOW` | `DH_BLOCK_SAND` | `DH_BLOCK_TERRACOTTA` | `DH_BLOCK_NETHER_STONE` | `DH_BLOCK_WATER` | `DH_BLOCK_GRASS` | `DH_BLOCK_AIR` | `DH_BLOCK_ILLUMINATED` |
+
+(`UNKNOWN`: any block not listed that emits no light; `LEAVES`: leaves, bamboo, cactus; `STONE`: stone and ores;
+`WOOD`; `METAL`: a block with a metal or copper sound; `DIRT`: dirt, podzol, coarse dirt; `GRASS`: grass; `LAVA`;
+`DEEPSLATE` and its forms; `SNOW`; `SAND`: sand and red sand; `TERRACOTTA`; `NETHER_STONE`: the `base_stone_nether`
+tag; `WATER`; `AIR`: never read; `ILLUMINATED`: any other block that emits light `[SD:dh-support]`.)
+
+**Vertex inputs.** `gl_Vertex`, `gl_Normal`, `gl_Color`, the lightmap coordinate (`gl_MultiTexCoord2` in the pages,
+where 5.1 has `gl_MultiTexCoord1`; Horizon gives both the same value, OQ-41) and `dhMaterialId` are supported;
+`gl_ModelViewMatrix` (and its inverse), `gl_ProjectionMatrix` (and its inverse) and `gl_NormalMatrix` are supported
+`[SD:dh-support]`. In `dh_terrain` and `dh_water`, `gl_ProjectionMatrix` is `dhProjection` and
+`gl_ProjectionMatrixInverse` is `dhProjectionInverse`; the model-view matrix is the frame's, as for `gbuffers_*`.
+In `dh_shadow` the matrices are the shadow camera's (2.4, 5.2), whose projection the far terrain keeps
+`[SD:dh-support]`. Far terrain drawn by a `gbuffers_*` program (rule 2) gets that program's matrices with the far
+view's projection: the game's near and far planes cannot hold far terrain.
+
+**Uniforms** (declared as in 5.2; a program may declare any subset) `[SD:dh-support]`:
+
+| Uniform | Type | Meaning |
+|---|---|---|
+| `dhNearPlane` | `float` | near plane of the far projection (not of the shadow pass, which uses the normal projection) |
+| `dhFarPlane` | `float` | far plane of the far projection; not the far view's distance |
+| `dhRenderDistance` | `int` | the far view's distance in blocks |
+| `dhProjection` | `mat4` | the far view's projection for the non-shadow pass, built with `dhNearPlane` and `dhFarPlane` |
+| `dhProjectionInverse` | `mat4` | its inverse |
+| `dhPreviousProjection` | `mat4` | the previous frame's `dhProjection` |
+
+A pack that linearises `dhDepthTex0` must use `dhNearPlane` and `dhFarPlane`, not `near` and `far` of 5.2.
+
+**Depth samplers** `[SD:dh-support]`: `dhDepthTex0` and `dhDepthTex1` "behave identically to" `depthtex0` and
+`depthtex1` (6.2) except for their planes and content. `dhDepthTex0` holds the depth of far terrain and far water (all of
+the far geometry drawn so far); `dhDepthTex1` that depth before far water (without translucent far geometry). Their
+values are GL window depth in [0, 1] of the far projection (`dhProjection`, planes `dhNearPlane` and `dhFarPlane`),
+cleared to 1.0, so a texel where no far tile was drawn reads 1.0 (6.2; the clear value is inferred from the likeness
+to `depthtex0`). Both are window-sized and, as the other depth buffers, never flipped. Only the far geometry is in them,
+not the near terrain.
+
+**Reading far data.** Programs read `dhDepthTex*` like any depth sampler. In rule 3 there is no `dhDepthTex*`
+content (all 1.0) and the far tiles are not in the pack's `colortex*`.
 
 ---
 
@@ -735,7 +831,8 @@ Types and meanings are from `[OF-SH Uniforms]` unless another tag is given. E ro
 | `gbufferPreviousModelView`, `gbufferPreviousProjection` | last frame's values (zeros on the first frame `[SD]`) | F | A |
 | `shadowModelView`, `shadowModelViewInverse` | player space → shadow view space, and back | F | A |
 | `shadowProjection`, `shadowProjectionInverse` | shadow view → shadow clip, and back | F | A |
-| `gl_ModelViewMatrix` (`modelViewMatrix`), `gl_ProjectionMatrix` (`projectionMatrix`), their inverses, `gl_ModelViewProjectionMatrix`, `gl_NormalMatrix` (`normalMatrix`) | the current draw's model → view → clip; identity model-view in composite-style programs; in the shadow pass the shadow matrices | D | A `[GLSL §7.4.1]`, `[IR:Uniforms/matrices]` |
+| `dhProjection`, `dhProjectionInverse`, `dhPreviousProjection` | the far view's projection, its inverse and last frame's (2.7); with `dhNearPlane`, `dhFarPlane` (float) and `dhRenderDistance` (int) | F | E `[SD:dh-support]` |
+| `gl_ModelViewMatrix` (`modelViewMatrix`), `gl_ProjectionMatrix` (`projectionMatrix`), their inverses, `gl_ModelViewProjectionMatrix`, `gl_NormalMatrix` (`normalMatrix`) | the current draw's model → view → clip; identity model-view in composite-style programs; in the shadow pass the shadow matrices; in `dh_terrain` and `dh_water` the projection is `dhProjection` (2.7) | D | A `[GLSL §7.4.1]`, `[IR:Uniforms/matrices]` |
 | `gl_TextureMatrix[0]` (`textureMatrix`) | atlas coordinate transform (identity except e.g. glint scrolling) | D | A |
 | `gl_TextureMatrix[1]` | lightmap coordinate → 0..1 texture coordinate (5.1) | D | A |
 
@@ -900,6 +997,8 @@ Each colortex buffer has two textures, A and B, and a mapping of the names "main
 | `depthtex0` | everything drawn so far | `[OF-SH]` |
 | `depthtex1` | without translucent geometry (water, stained glass) | `[OF-SH]` |
 | `depthtex2` | without translucent geometry and without the hand | `[OF-SH]` |
+| `dhDepthTex0` | far terrain and far water only, with the far projection's planes (2.7) | `[SD:dh-support]` |
+| `dhDepthTex1` | far terrain only, before far water (2.7) | `[SD:dh-support]` |
 
 - Window size, single channel, 24- or 32-bit, cleared to 1.0, never flipped, not configurable. Reading before the
   corresponding gbuffers have run returns undefined data. `[IR:Buffers/depthtex]`
@@ -1157,6 +1256,11 @@ implementation. Questions back to the spec team go through the README's process.
 | OQ-37 | `frameTimeCounter` while paused | `[IR]`: does not pause; base documents silent. |
 | OQ-38 | Meaning of `backFace.*` | `[OF-SP]`: `true` renders back faces (default false). `[IR]`: "enables or disables back-face culling", culling on by default, which reads as the opposite polarity. Packs set it expecting the `[OF-SP]` meaning, which is the base format. |
 | OQ-39 | Inferred, not stated | Render targets hold plain (non-sRGB-converted) values; `MC_SHADOW_QUALITY` and `MC_RENDER_QUALITY` scale the shadow map and the render buffers. The spec team inferred these from macro names and pack practice; confirm by test. |
+| OQ-40 | Translucent far terrain without `dh_water` | The pages name `dh_water` and give no fallback. Horizon draws translucent far terrain with `dh_terrain` (as `gbuffers_water` falls back to `gbuffers_terrain`); the alternatives are to leave it to the game (rule 3 of 2.7) or not to draw it. |
+| OQ-41 | Far vertex inputs | The pages list `gl_MultiTexCoord2` for the lightmap, where the base format has `gl_MultiTexCoord1`. Horizon gives both the same value. What `gl_Color` holds in far terrain (a biome tint, a baked shade, white), and the range of the lightmap coordinate (the base format's 0..255, or 0..1), are not stated. |
+| OQ-42 | Far terrain without near terrain programs | A pack with `dh_terrain` and no `gbuffers_*` program (2.5: nothing draws near terrain): Horizon composites the far tiles itself (rule 3) rather than drawing them with `dh_terrain`. The pages don't say. |
+| OQ-43 | `DISTANT_HORIZONS` without the mod | The macro is "set if DH is enabled" `[SD:dh-support]`. Horizon defines it when its own far view is on, whatever draws it, and runs the far terrain with a `gbuffers_*` chain or the composite fallback in packs without `dh_*` programs. Not stated: what a pack with `#ifdef DISTANT_HORIZONS` and no `dh_*` program expects. Of the `dh*` properties only `dhShadow.enabled` is read. |
+| OQ-44 | Material numbers | The two pages list `DH_BLOCK_*` names only, in different orders, and `dh-support.md` lacks `DH_BLOCK_GRASS`, which the other page has. The numbers 0 to 15 in the order of 2.7 are those of the mod's public API enumeration (given to the implementer, not in the pages). |
 
 Errata noted while reading (resolved by the GL registry, not open): `[SD:uniforms]` gives `GL_LINEAR` as 9279; the
 registry value is 0x2601 = 9729, as `[IR]` states. `[OF-SH]` gives `shadowAngle` as 0..1; `[SD]` and `[IR]` explain it
@@ -1175,8 +1279,8 @@ All fetched on 2026-10-24. Documentation only; no implementation source was open
 | `[OF-PF]` | OptiFine `properties_files.txt` | https://github.com/sp614x/optifine/blob/master/OptiFineDoc/doc/properties_files.txt | same | same |
 | `[OF-TX]` | OptiFine `texture.properties` | https://github.com/sp614x/optifine/blob/master/OptiFineDoc/doc/texture.properties | same | same |
 | `[OD]` | OptiDocs "Shaders (developers)" pages | https://optifine.readthedocs.io/shaders_dev.html (source https://gitlab.com/whoatemybutter/optifinedocs) | rendering of OptiFine doc commit `83d482c` | CC0 (stated on the site). Used only to cross-check the uniform list |
-| `[IR]` | "shaders.properties" documentation site, Reference, How To and Guide pages | https://shaders.properties/current/reference/overview/ (source repository https://github.com/IrisShaders/docs, `src/content/docs/current/**/*.mdx`) | commit `98f84cbe456e` | MIT (repository licence). Documentation pages only; the guide links to tutorial pack code, which was not opened |
-| `[SD]` | ShaderDoc | https://github.com/IrisShaders/ShaderDoc | commit `ddf473726710` | LGPL-3.0 (repository licence). Pages read: `uniforms.md`, `const-directives.md`, `iris-features.md`, `vertex-format-extensions.md`, `passes/composite.md`, `unsupported-features.md`, `directives/properties.md`, `README.md` |
+| `[IR]` | "shaders.properties" documentation site, Reference, How To and Guide pages | https://shaders.properties/current/reference/overview/ (source repository https://github.com/IrisShaders/docs, `src/content/docs/current/**/*.mdx`) | commit `98f84cbe456e` | MIT (repository licence). Documentation pages only; the guide links to tutorial pack code, which was not opened | Revision 2 adds the page `Mod Support/Distant Horizons` (tag `[IR:Mod Support/Distant Horizons]`; the same interface as `[SD:dh-support]`, adds `DH_BLOCK_GRASS` and says the programs use the compatibility profile)
+| `[SD]` | ShaderDoc | https://github.com/IrisShaders/ShaderDoc | commit `ddf473726710` | LGPL-3.0 (repository licence). Pages read: `uniforms.md`, `const-directives.md`, `iris-features.md`, `vertex-format-extensions.md`, `passes/composite.md`, `unsupported-features.md`, `directives/properties.md`, `README.md` | Revision 2 adds `dh-support.md` (tag `[SD:dh-support]`: its definitions and properties, samplers and uniforms, programs, block ids)
 | `[SL]` | shaderLABS wiki: "Rendering Pipeline (OptiFine, ShadersMod)", "Shader Stages", "Compiler Behavior Notes", "LabPBR Material Standard", "Legacy Shaderpacks"; "Coordinate Spaces" cited through `[IR]` | https://shaderlabs.org/wiki/Main_Page | page text as of 2026-10-24 | CC BY-NC-SA 4.0 (site footer). Facts only |
 | `[GLSL]` | The OpenGL Shading Language, Version 4.60.8 | https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html | 4.60.8 | © The Khronos Group, freely published specification |
 | `[GLSL120]` | The OpenGL Shading Language, Version 1.20 | https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.1.20.pdf | 1.20 (URL checked, not downloaded; cited for keyword facts only) | © The Khronos Group, freely published specification |
@@ -1199,17 +1303,19 @@ Downloaded copies and their SHA-256 are in [provenance-log.md](provenance-log.md
 | 1.5 Preprocessor, standard macros | GLSL §3.3, OF-SH, OF-SP, OF-TX, IR (macros/*, flags, overview), PACK |
 | 1.6 `#version`, built-ins | GLSL §3.3, §7, §8.9.5; OF-SH; IR (compatibility_vs_core, attributes, patcher, guide 6); SL (compiler notes) |
 | 1.7 Comment directives | OF-SH, IR (constants/*), SD (const-directives), SL (pipeline) |
-| 2 Programs and order | OF-SH, OF-SP, IR (programs/*, gbuffers, shadow, ordering, depthtex, guide 1/2), SD (passes/composite), SL (pipeline) |
+| 2 Programs and order (2.1 to 2.6) | OF-SH, OF-SP, IR (programs/*, gbuffers, shadow, ordering, depthtex, guide 1/2), SD (passes/composite), SL (pipeline) |
+| 2.7 Distant terrain | IR (Mod Support/Distant Horizons), SD (dh-support); the fallback rules (OQ-40 to OQ-43) and the `DH_BLOCK_*` numbers (OQ-44) are Horizon's |
 | 3 shaders.properties | OF-SP, OF-PF, IR (shaders.properties/*), SD (directives/properties), PACK |
 | 4 ID mapping | OF-SH, OF-PF, IR (misc/*, macros/IRIS_TAG_SUPPORT, attributes/mc_Entity), PACK |
 | 5 Interface | OF-SH, OF-SP, IR (uniforms/*, attributes/*, buffers/*, macros/*, how-to), SD (uniforms, vertex-format-extensions, unsupported-features), GLSL §7, GL (enums), LOGL, SL (pipeline, coordinate spaces via IR) |
 | 6 Render targets | OF-SH, OF-SP, IR (buffers/*, constants/*, rendering), SD (const-directives), SL (pipeline, LabPBR), PACK |
 | 7 Shadow parameters | OF-SH, IR (constants/*, programs/shadow), SD (const-directives) |
 | 8 Settings UI | OF-SP, OF-SH (H), IR (shader_settings, overview), PACK |
-| 9 Open questions | all of the above; GL for the errata |
+| 9 Open questions | all of the above; GL for the errata; the two Distant Horizons pages for OQ-40 to OQ-44 |
 
 ---
 
 ## Changelog
 
 - Revision 1 (2026-10-24): first version, from the sources of section 10.
+- Revision 2 (2026-11-28): added 2.7 Distant terrain (`dh_terrain`, `dh_water`, `dh_shadow`, `dhShadow.enabled`, the `DISTANT_HORIZONS` and `DH_BLOCK_*` macros, `dhMaterialId`, the `dh*` uniforms and `dhDepthTex0/1`, and Horizon's fallback rules), from two public pages (`[IR:Mod Support/Distant Horizons]`, `[SD:dh-support]`); 5.2 and 6.2 list the new uniforms and samplers; 0.4 no longer leaves Distant Horizons out; OQ-40 to OQ-44; sources and provenance extended.

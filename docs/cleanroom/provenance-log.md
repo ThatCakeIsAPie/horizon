@@ -169,3 +169,10 @@ error. No other loader's code was read; nothing from the packs went into Horizon
 - Sources: the spec (rev 1) §2.4, §3.2 (`shadowPlayer`, `shadowLightBlockEntities`); Horizon's current main (`entity_culling.rs`, `game/entity_culling.rs`, `game/perspective.rs`, `Game::entity_geometry`, block state light emission in `StateFacts`).
 - Test packs: not opened; only our own debug packs (shadow map and height visualisers, local, uncommitted) used for the checks.
 - No other loader, renderer or pre-removal Horizon history read.
+
+## 2026-11-28, far terrain with shader packs (spec revision 2, section 2.7)
+- Sources: two public pages only, as saved to the work folder: ShaderDoc's `dh-support.md` (github.com/IrisShaders/ShaderDoc)
+  and the documentation site's `Mod Support/Distant Horizons` page (`dh-iris.mdx`, `IrisShaders/docs`); the spec (rev 1) sections 0, 2.3, 2.4, 5, 6.2, 9 to 11; Horizon's current `horizon-shaders` crate. The numbers of the `DH_BLOCK_*` macros are the public enumeration of the mod's API, given with the task. Revisions and hashes of the two pages were not recorded (saved copies only).
+- Test packs: none opened. The two fixture packs (`tools/fixtures/shaderpacks/dh-known-colour`, `no-dh`) were written for this, from the pages.
+- No GLSL of any real pack, and no source of another loader, renderer or of the mod, was read.
+

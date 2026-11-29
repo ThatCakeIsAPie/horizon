@@ -478,6 +478,34 @@ pub enum ShadowCulling {
     Reversed,
 }
 
+/// How far terrain (the game's far view, Distant Horizons' place in a pack) is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FarMode {
+    /// The pack's `dh_terrain` (and `dh_water`, `dh_shadow`) draw it.
+    Dh,
+    /// The pack's `gbuffers_terrain` chain draws it, as it draws near terrain.
+    Terrain,
+    /// No program of the pack draws it: the game shades it and composites it after the pack's
+    /// passes, with fog and sky colour (spec 2.7).
+    #[default]
+    Composite,
+}
+
+/// The programs that draw the far terrain, by [`FarMode`]: all `None` in `Composite`.
+#[derive(Clone, Default)]
+pub struct FarPrograms {
+    pub mode: FarMode,
+    /// Opaque and cutout far terrain, before near terrain: `dh_terrain`, or the near terrain
+    /// chain's program (`Terrain`).
+    pub terrain: Option<PostProgram>,
+    /// Translucent far terrain, before near water: `dh_water`, else `dh_terrain` (`Dh`); the
+    /// `gbuffers_water` chain (`Terrain`).
+    pub water: Option<PostProgram>,
+    /// The far terrain from the light (`dh_shadow`, `Dh` only), when the shadow pass runs and
+    /// `dhShadow.enabled` isn't false.
+    pub shadow: Option<PostProgram>,
+}
+
 #[derive(Clone)]
 pub struct Post {
     /// The folder the programs came from: `""` for `shaders` itself, else `world0`...
@@ -553,6 +581,8 @@ pub struct Post {
     /// `shadow`) from the light, unless `shadowEntities`/`shadowBlockEntities` is false.
     pub shadow_entities: Option<PostProgram>,
     pub shadow_block: Option<PostProgram>,
+    /// What draws the far terrain (`GameInputs::far`), by mode.
+    pub far: FarPrograms,
     /// `shadowEntities=false` with `shadowPlayer=true`: of the entities, only the player casts.
     pub shadow_only_player: bool,
     /// `shadowBlockEntities=false` with `shadowLightBlockEntities=true`: only block entities
@@ -611,6 +641,9 @@ impl Post {
             &self.shadow_water,
             &self.shadow_entities,
             &self.shadow_block,
+            &self.far.terrain,
+            &self.far.water,
+            &self.far.shadow,
         ];
         self.programs
             .iter()
@@ -716,6 +749,18 @@ pub struct GameInputs {
     pub terrain_geometry: Option<crate::GeometryInputs>,
     /// Entities and block entities read vertex by vertex, for the same.
     pub entity_geometry: Option<crate::GeometryInputs>,
+    /// The far terrain (the game's far view), when it is on and can be drawn with a pack.
+    pub far: Option<FarInputs>,
+}
+
+/// The far terrain's vertex inputs, for the two ways a pack draws it (spec 2.7).
+#[derive(Clone, Debug, Default)]
+pub struct FarInputs {
+    /// For `dh_terrain`, `dh_water` and `dh_shadow`: its `gl_Vertex`, `gl_Color`, `gl_Normal`,
+    /// light (`gl_MultiTexCoord1` and `2`), and an attribute `dhMaterialId` (a GLSL `int`).
+    pub dh: GbuffersInputs,
+    /// For the `gbuffers_terrain` and `gbuffers_water` chains drawing the far terrain.
+    pub fallback: GbuffersInputs,
 }
 
 /// Loads the post-processing programs of `folder` and, for the geometry `inputs` describes, the
@@ -781,6 +826,7 @@ pub fn load_post(
         shadow_water_plain: None,
         shadow_entities: None,
         shadow_block: None,
+        far: FarPrograms::default(),
         shadow_only_player: false,
         shadow_only_lit_blocks: false,
         shadow_comp: Vec::new(),
@@ -1126,6 +1172,11 @@ pub fn load_post(
             p.blend = blend(properties, &p.name).flatten();
         }
     }
+    if let Some(far) = &inputs.far
+        && !loader.post.terrain_undrawn
+    {
+        loader.post.far = load_far(&mut loader, far);
+    }
     loader.post.sky = sky;
     loader.post.sky_textured = sky_textured;
     loader.post.entities = entities;
@@ -1157,7 +1208,137 @@ pub fn load_post(
         inputs.entities.as_ref(),
         [&inputs.terrain_geometry, &inputs.entity_geometry].map(Option::as_ref),
     );
+    if let Some(far) = &inputs.far {
+        load_far_shadow(&mut loader, far);
+    }
     post
+}
+
+/// What draws the far terrain (spec 2.7): `dh_terrain`, else the near terrain's chain, else
+/// nothing (the game composites it). The shadow program loads after the shadow pass is known
+/// (`load_far_shadow`).
+fn load_far(loader: &mut Loader<'_>, far: &FarInputs) -> FarPrograms {
+    let properties = loader.properties;
+    let first = loader.post.notes.len();
+    // The default test of cutout terrain (3.2): alpha above 0.5.
+    let cut = Some(crate::AlphaTest {
+        op: ">",
+        reference: 0.5,
+    });
+    let own = |mut p: PostProgram, translucent: bool| {
+        let default = translucent.then_some(TRANSLUCENT_BLEND);
+        p.blend = blend(properties, &p.name).unwrap_or(default);
+        p
+    };
+    let mut far_programs = FarPrograms::default();
+    if let Some(terrain) = far_chain(loader, &["dh_terrain"], Group::Gbuffers, &far.dh, cut, true) {
+        // `dh_water` draws translucent far terrain; without one, Horizon draws it with
+        // `dh_terrain` (as `gbuffers_water` falls back to `gbuffers_terrain`).
+        let water = far_chain(
+            loader,
+            &["dh_water", "dh_terrain"],
+            Group::Translucent,
+            &far.dh,
+            None,
+            true,
+        );
+        far_programs = FarPrograms {
+            mode: FarMode::Dh,
+            terrain: Some(own(terrain, false)),
+            water: water.map(|p| own(p, true)),
+            shadow: None,
+        };
+    } else {
+        if loader.has("dh_terrain") {
+            loader.post.notes.push(
+                "dh_terrain: not usable; the far terrain falls back to gbuffers_terrain's program"
+                    .to_owned(),
+            );
+        }
+        if let Some(terrain) =
+            far_chain(loader, &TERRAIN, Group::Gbuffers, &far.fallback, cut, false)
+        {
+            let water = far_chain(
+                loader,
+                &WATER,
+                Group::Translucent,
+                &far.fallback,
+                None,
+                false,
+            );
+            far_programs = FarPrograms {
+                mode: FarMode::Terrain,
+                terrain: Some(own(terrain, false)),
+                water: water.map(|p| own(p, true)),
+                shadow: None,
+            };
+        }
+    }
+    // A program loaded twice (`dh_terrain` for water too) says its notes once.
+    let mut seen = std::collections::HashSet::new();
+    let notes = loader.post.notes.split_off(first);
+    loader
+        .post
+        .notes
+        .extend(notes.into_iter().filter(|n| seen.insert(n.clone())));
+    far_programs
+}
+
+/// The first of `names` that loads for the far terrain, with `inputs` and the alpha test of
+/// `alphaTest.<name>` or else `test`, translated as a Distant Horizons program (`dh`) or as
+/// a gbuffers one.
+fn far_chain(
+    loader: &mut Loader<'_>,
+    names: &[&str],
+    group: Group,
+    inputs: &GbuffersInputs,
+    test: Option<crate::AlphaTest>,
+    dh: bool,
+) -> Option<PostProgram> {
+    let properties = loader.properties;
+    names.iter().find_map(|name| {
+        let mut inputs = inputs.clone();
+        inputs.alpha_test = match properties.get(&format!("alphaTest.{name}")) {
+            Some(v) => match crate::AlphaTest::parse(v.trim()) {
+                Some(test) => test,
+                None => inputs.alpha_test.or(test),
+            },
+            None => inputs.alpha_test.or(test),
+        };
+        loader.load(name.to_string(), group, |v, f| {
+            if dh {
+                crate::translate_dh(v, f, Target::Buffers, &inputs)
+            } else {
+                translate_gbuffers(v, f, Target::Buffers, &inputs)
+            }
+        })
+    })
+}
+
+/// `dh_shadow`, with the far terrain in `Dh` mode, a shadow pass, and `dhShadow.enabled` not
+/// false: translated as the other shadow programs are, with the far terrain's inputs.
+fn load_far_shadow(loader: &mut Loader<'_>, far: &FarInputs) {
+    let on = loader
+        .properties
+        .get("dhShadow.enabled")
+        .is_none_or(|v| v.trim() != "false");
+    if loader.post.far.mode != FarMode::Dh || !loader.post.shadow_pass || !on {
+        return;
+    }
+    let mut inputs = far.dh.clone();
+    let test = loader.properties.get("alphaTest.dh_shadow");
+    if let Some(test) = test.and_then(|v| crate::AlphaTest::parse(v.trim())) {
+        inputs.alpha_test = test;
+    }
+    loader.geometry = None;
+    let dh_blend = blend(loader.properties, "dh_shadow").flatten();
+    let program = loader.load("dh_shadow".to_owned(), Group::Shadow, |v, f| {
+        crate::translate_dh_shadow(v, f, &inputs)
+    });
+    loader.post.far.shadow = program.map(|mut p| {
+        p.blend = dh_blend;
+        p
+    });
 }
 
 /// Whether the shadow pass runs (2.5) and, when it does, its programs: `shadow_solid` and
@@ -1190,6 +1371,8 @@ fn load_shadow(
         &post.weather,
         &post.hand,
         &post.hand_water,
+        &post.far.terrain,
+        &post.far.water,
     ];
     // A program's compute stages count as its other stages do: Iris 1.11.7 drew the shadow map
     // for a probe pack of ours whose only reader of it was `prepare.csh` (#10490).
@@ -3544,6 +3727,7 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
             terrain_one_pass: None,
             terrain_geometry: None,
             entity_geometry: None,
+            far: None,
         };
         let post = load_post(&pack, "", &Properties::default(), &macros, &inputs);
         let (terrain, water) = (post.terrain.unwrap(), post.water.unwrap());
@@ -3736,6 +3920,370 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
             post.config.buffers[2].format,
             crate::Format::parse("RGBA16F").unwrap()
         );
+    }
+
+    // ---- The far terrain (Distant Horizons programs, spec 2.7) ----
+
+    /// The far terrain's vertex inputs: a position, and for `dh` a material number.
+    fn far_inputs() -> FarInputs {
+        let base = crate::GbuffersInputs {
+            declarations: "layout(location = 0) in vec3 hz_v_pos;".into(),
+            body: "    hz_Vertex = vec4(hz_v_pos, 1.0);\n    hz_Color = vec4(1.0);\n".into(),
+            ..Default::default()
+        };
+        FarInputs {
+            dh: crate::GbuffersInputs {
+                attributes: vec![("dhMaterialId".into(), "13".into())],
+                ..base.clone()
+            },
+            fallback: base,
+        }
+    }
+
+    /// `files` as a pack with `properties`, loaded with the game's terrain and, with `far`, its far
+    /// terrain; `shadow` adds a reader of the shadow map, so the shadow pass runs.
+    fn far_load(files: &[(&str, &str)], properties: &str, far: bool) -> Post {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, source)| (format!("shaders/{name}"), *source))
+            .collect();
+        let files: Vec<_> = files.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let pack = Pack::from_zip_bytes("far", crate::pack::tests::zip(&files)).unwrap();
+        let near = far_inputs().fallback;
+        let inputs = GameInputs {
+            terrain: Some(near.clone()),
+            terrain_one_pass: Some(near),
+            far: far.then(far_inputs),
+            ..Default::default()
+        };
+        let mut macros = Macros::standard();
+        macros.define_distant_horizons();
+        let properties = Properties::parse(properties, &macros);
+        load_post(&pack, "", &properties, &macros, &inputs)
+    }
+
+    /// `far_load` with `programs`, each with the stock terrain stages.
+    fn far_pack(programs: &[&str], properties: &str, far: bool) -> Post {
+        let files: Vec<(String, &str)> = programs
+            .iter()
+            .flat_map(|p| {
+                [
+                    (format!("{p}.vsh"), TERRAIN_VSH),
+                    (format!("{p}.fsh"), TERRAIN_FSH),
+                ]
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        far_load(&files, properties, far)
+    }
+
+    fn far_names(post: &Post) -> (FarMode, [Option<&str>; 3]) {
+        fn name(p: &Option<PostProgram>) -> Option<&str> {
+            p.as_ref().map(|p| p.name.as_str())
+        }
+        let far = &post.far;
+        (far.mode, [&far.terrain, &far.water, &far.shadow].map(name))
+    }
+
+    /// `dh_terrain` draws the far terrain, and its translucent part without a `dh_water`.
+    #[test]
+    fn dh_terrain_draws_far_terrain_and_water_without_dh_water() {
+        let post = far_pack(&["dh_terrain", "gbuffers_terrain"], "", true);
+        assert_eq!(
+            far_names(&post),
+            (FarMode::Dh, [Some("dh_terrain"), Some("dh_terrain"), None]),
+            "{:?}",
+            post.notes
+        );
+        let far = &post.far;
+        assert_eq!(far.terrain.as_ref().unwrap().group, Group::Gbuffers);
+        assert_eq!(far.terrain.as_ref().unwrap().blend, None);
+        let water = far.water.as_ref().unwrap();
+        assert_eq!(water.group, Group::Translucent);
+        assert_eq!(water.blend, Some(TRANSLUCENT_BLEND));
+        // The near terrain keeps its own program.
+        assert_eq!(post.terrain.as_ref().unwrap().name, "gbuffers_terrain");
+    }
+
+    /// `dh_water`, when the pack has it, draws the far translucent terrain; `blend.*` applies.
+    #[test]
+    fn dh_water_draws_far_water() {
+        let programs = ["dh_terrain", "dh_water", "gbuffers_terrain"];
+        let post = far_pack(&programs, "blend.dh_water = ONE ONE ONE ONE\n", true);
+        assert_eq!(
+            far_names(&post),
+            (FarMode::Dh, [Some("dh_terrain"), Some("dh_water"), None])
+        );
+        let one = Some([Factor::One; 4]);
+        assert_eq!(post.far.water.as_ref().unwrap().blend, one);
+    }
+
+    /// Far cutout terrain is cut at alpha 0.5, as near terrain is, unless `alphaTest.*` says
+    /// otherwise.
+    #[test]
+    fn far_terrain_alpha_test_is_the_cutout_one() {
+        let fsh = "#version 120\nuniform float alphaTestRef;\nvoid main() { gl_FragData[0] = vec4(alphaTestRef); }\n";
+        let files = [
+            ("dh_terrain.vsh", TERRAIN_VSH),
+            ("dh_terrain.fsh", fsh),
+            ("gbuffers_terrain.vsh", TERRAIN_VSH),
+            ("gbuffers_terrain.fsh", TERRAIN_FSH),
+        ];
+        let reference = |properties: &str| {
+            let post = far_load(&files, properties, true);
+            let text = format!("{:?}", post.far.terrain.unwrap().program.unwrap().fragment);
+            text.contains("0.5") as u8 + 2 * text.contains("0.25") as u8
+        };
+        assert_eq!(reference(""), 1);
+        assert_eq!(reference("alphaTest.dh_terrain = GREATER 0.25\n"), 2);
+    }
+
+    /// Without `dh_*` programs the near terrain's chain draws the far terrain, with the far
+    /// fallback inputs; water too.
+    #[test]
+    fn far_terrain_falls_back_to_the_terrain_chain() {
+        let post = far_pack(&["gbuffers_terrain"], "", true);
+        assert_eq!(
+            far_names(&post),
+            (
+                FarMode::Terrain,
+                [Some("gbuffers_terrain"), Some("gbuffers_terrain"), None]
+            ),
+            "{:?}",
+            post.notes
+        );
+        let post = far_pack(&["gbuffers_terrain", "gbuffers_water"], "", true);
+        assert_eq!(post.far.water.as_ref().unwrap().name, "gbuffers_water");
+        // `gbuffers_textured` alone is in the chain.
+        let post = far_pack(&["gbuffers_textured"], "", true);
+        assert_eq!(
+            far_names(&post),
+            (
+                FarMode::Terrain,
+                [Some("gbuffers_textured"), Some("gbuffers_textured"), None]
+            )
+        );
+    }
+
+    /// A `dh_terrain` that doesn't translate (or is turned off) leaves the far terrain to the
+    /// terrain chain, with a note.
+    #[test]
+    fn a_dh_terrain_that_fails_falls_back_with_a_note() {
+        let bad = "void main() { gl_FragData[0] = vec4(1.0) }\n";
+        let files = [
+            ("dh_terrain.vsh", TERRAIN_VSH),
+            ("dh_terrain.fsh", bad),
+            ("gbuffers_terrain.vsh", TERRAIN_VSH),
+            ("gbuffers_terrain.fsh", TERRAIN_FSH),
+        ];
+        let post = far_load(&files, "", true);
+        assert_eq!(post.far.mode, FarMode::Terrain, "{:?}", post.notes);
+        assert_eq!(post.far.terrain.as_ref().unwrap().name, "gbuffers_terrain");
+        assert!(post.far.shadow.is_none());
+        let note = |n: &&String| n.starts_with("dh_terrain: not usable");
+        assert!(post.notes.iter().any(|n| note(&n)), "{:?}", post.notes);
+        assert!(post.notes.iter().any(|n| n == "dh_terrain: skipped"));
+        let off = "program.dh_terrain.enabled = false\n";
+        let post = far_pack(&["dh_terrain", "gbuffers_terrain"], off, true);
+        assert_eq!(post.far.mode, FarMode::Terrain, "{:?}", post.notes);
+    }
+
+    /// No program for terrain (or only `dh_terrain`, with nothing drawing near terrain): the
+    /// game shades the far terrain and composites it, `Composite` with no program.
+    #[test]
+    fn far_terrain_without_terrain_programs_is_composited() {
+        for programs in [&["composite"][..], &["final"], &["dh_terrain"]] {
+            let post = far_pack(programs, "", true);
+            assert_eq!(far_names(&post), (FarMode::Composite, [None; 3]));
+        }
+        assert_eq!(FarMode::default(), FarMode::Composite);
+    }
+
+    /// Without far inputs there is no far terrain: no program, whatever the pack has.
+    #[test]
+    fn no_far_inputs_means_no_far_programs() {
+        let post = far_pack(&["dh_terrain", "dh_water", "gbuffers_terrain"], "", false);
+        assert_eq!(far_names(&post), (FarMode::Composite, [None; 3]));
+    }
+
+    /// The far programs count among every program: their storage blocks size the buffers.
+    #[test]
+    fn far_programs_count_towards_buffer_sizes() {
+        let fsh = "#version 430\nlayout(std430, binding = 0) buffer Sums { vec4 a[4]; } sums;\n\
+                   void main() {\n/* DRAWBUFFERS:0 */\ngl_FragData[0] = sums.a[3];\n}\n";
+        let files = [
+            ("dh_terrain.vsh", TERRAIN_VSH),
+            ("dh_terrain.fsh", fsh),
+            ("gbuffers_terrain.vsh", TERRAIN_VSH),
+            ("gbuffers_terrain.fsh", TERRAIN_FSH),
+        ];
+        let post = far_load(&files, "bufferObject.0 = 16\n", true);
+        assert_eq!(post.far.mode, FarMode::Dh, "{:?}", post.notes);
+        let only_near = {
+            let near = [files[2], files[3]];
+            far_load(&near, "bufferObject.0 = 16\n", false)
+        };
+        assert_eq!(only_near.buffer_minimums().len(), 0);
+        assert_eq!(
+            post.buffer_minimums(),
+            std::collections::BTreeMap::from([(0, 64)])
+        );
+    }
+
+    /// `dh_shadow` loads when the shadow pass runs, unless `dhShadow.enabled` is false; it
+    /// reads the shadow camera's matrices.
+    #[test]
+    fn dh_shadow_loads_with_a_shadow_pass_unless_disabled() {
+        let shadow_reader = "#version 120\nuniform sampler2D shadowtex0;\n\
+                             void main() { gl_FragData[0] = texture2D(shadowtex0, vec2(0.5)); }\n";
+        let files = [
+            ("dh_terrain.vsh", TERRAIN_VSH),
+            ("dh_terrain.fsh", TERRAIN_FSH),
+            ("dh_shadow.vsh", TERRAIN_VSH),
+            ("dh_shadow.fsh", TERRAIN_FSH),
+            ("gbuffers_terrain.vsh", TERRAIN_VSH),
+            ("gbuffers_terrain.fsh", shadow_reader),
+        ];
+        let post = far_load(&files, "", true);
+        assert!(post.shadow_pass, "{:?}", post.notes);
+        let shadow = post.far.shadow.as_ref().unwrap();
+        assert_eq!(
+            (shadow.name.as_str(), shadow.group),
+            ("dh_shadow", Group::Shadow)
+        );
+        let uniforms = &shadow.program.as_ref().unwrap().interface.uniforms;
+        assert!(uniforms.iter().any(|u| u.name == "shadowProjection"));
+        assert!(!uniforms.iter().any(|u| u.name == "dhProjection"));
+        for off in ["dhShadow.enabled = false\n", "shadow.enabled = false\n"] {
+            assert!(far_load(&files, off, true).far.shadow.is_none(), "{off}");
+        }
+        assert!(
+            far_load(&files, "dhShadow.enabled = true\n", true)
+                .far
+                .shadow
+                .is_some()
+        );
+        // No shadow pass: nothing reads the shadow map.
+        let quiet: Vec<_> = files
+            .iter()
+            .filter(|f| f.0 != "gbuffers_terrain.fsh")
+            .copied()
+            .chain([("gbuffers_terrain.fsh", TERRAIN_FSH)])
+            .collect();
+        let post = far_load(&quiet, "", true);
+        assert!(!post.shadow_pass && post.far.shadow.is_none());
+        // Not without the far terrain.
+        assert!(far_load(&files, "", false).far.shadow.is_none());
+        // Nor in `Terrain` mode: `dh_shadow` goes with `dh_terrain`.
+        let no_dh_terrain: Vec<_> = files
+            .iter()
+            .filter(|f| f.0 != "dh_terrain.fsh")
+            .copied()
+            .collect();
+        assert!(far_load(&no_dh_terrain, "", true).far.shadow.is_none());
+    }
+
+    /// A DH program sees `DISTANT_HORIZONS` and the `DH_BLOCK_*` numbers.
+    #[test]
+    fn dh_programs_see_the_far_view_macros() {
+        let fsh = "#version 120\n#ifdef DISTANT_HORIZONS\n#if DH_BLOCK_GRASS == 13\n\
+                   void main() { gl_FragData[0] = vec4(1.0); }\n#endif\n#endif\n";
+        let files = [
+            ("dh_terrain.vsh", TERRAIN_VSH),
+            ("dh_terrain.fsh", fsh),
+            ("gbuffers_terrain.vsh", TERRAIN_VSH),
+            ("gbuffers_terrain.fsh", TERRAIN_FSH),
+        ];
+        let post = far_load(&files, "", true);
+        assert_eq!(post.far.mode, FarMode::Dh, "{:?}", post.notes);
+    }
+
+    /// `dhMaterialId` reads without a declaration, and with the pack's own `in int` one.
+    #[test]
+    fn dh_material_id_is_implicit_or_declared() {
+        let vsh = |declaration: &str| {
+            format!(
+                "#version 330 compatibility\n{declaration}out float material;\n\
+                 void main() {{\n    gl_Position = gl_ProjectionMatrix * gl_ModelViewMatrix * gl_Vertex;\n    \
+                 material = float(dhMaterialId == DH_BLOCK_GRASS);\n}}\n"
+            )
+        };
+        let fsh = "#version 330 compatibility\nin float material;\n\
+                   void main() { gl_FragData[0] = vec4(material); }\n";
+        for declaration in ["", "in int dhMaterialId;\n"] {
+            let vsh = vsh(declaration);
+            let files = [
+                ("dh_terrain.vsh", vsh.as_str()),
+                ("dh_terrain.fsh", fsh),
+                ("gbuffers_terrain.vsh", TERRAIN_VSH),
+                ("gbuffers_terrain.fsh", TERRAIN_FSH),
+            ];
+            let post = far_load(&files, "", true);
+            assert_eq!(
+                post.far.mode,
+                FarMode::Dh,
+                "{declaration:?}: {:?}",
+                post.notes
+            );
+            // The value is the game's: `int(13)`.
+            let program = post.far.terrain.unwrap().program.unwrap();
+            let text = format!("{:?}", program.vertex);
+            assert!(
+                text.contains("13"),
+                "{declaration:?}: no value in the vertex stage"
+            );
+        }
+    }
+
+    /// A DH program's `gl_ProjectionMatrix` is `dhProjection`: its interface has that uniform
+    /// and the frame's view, and no `gbufferProjection`.
+    #[test]
+    fn dh_programs_project_with_the_far_projection() {
+        let vsh = "#version 120\nvoid main() { gl_Position = gl_ProjectionMatrix * gl_ModelViewMatrix * gl_Vertex; }\n";
+        let files = [
+            ("dh_terrain.vsh", vsh),
+            ("dh_terrain.fsh", TERRAIN_FSH),
+            ("gbuffers_terrain.vsh", vsh),
+            ("gbuffers_terrain.fsh", TERRAIN_FSH),
+        ];
+        let post = far_load(&files, "", true);
+        let names = |p: &PostProgram| -> Vec<String> {
+            let uniforms = &p.program.as_ref().unwrap().interface.uniforms;
+            uniforms.iter().map(|u| u.name.clone()).collect()
+        };
+        let far = names(post.far.terrain.as_ref().unwrap());
+        assert!(far.contains(&"dhProjection".to_owned()), "{far:?}");
+        assert!(far.contains(&"gbufferModelView".to_owned()), "{far:?}");
+        assert!(!far.contains(&"gbufferProjection".to_owned()), "{far:?}");
+        let near = names(post.terrain.as_ref().unwrap());
+        assert!(near.contains(&"gbufferProjection".to_owned()), "{near:?}");
+        assert!(!near.contains(&"dhProjection".to_owned()), "{near:?}");
+    }
+
+    /// The fixture packs, from disk through `Pack::open`: `dh-known-colour` draws the far terrain
+    /// with `dh_terrain`, `no-dh` with `gbuffers_terrain`.
+    #[test]
+    fn fixture_packs_load_in_dh_and_terrain_modes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/fixtures/shaderpacks");
+        let mut macros = Macros::standard();
+        macros.define_distant_horizons();
+        let inputs = GameInputs {
+            terrain: Some(far_inputs().fallback),
+            far: Some(far_inputs()),
+            ..Default::default()
+        };
+        for (fixture, mode, name) in [
+            ("dh-known-colour", FarMode::Dh, "dh_terrain"),
+            ("no-dh", FarMode::Terrain, "gbuffers_terrain"),
+        ] {
+            let pack = Pack::open(&root.join(fixture)).unwrap();
+            let properties = Properties::default();
+            let post = load_post(&pack, "", &properties, &macros, &inputs);
+            assert_eq!(post.far.mode, mode, "{fixture}: {:?}", post.notes);
+            assert_eq!(post.far.terrain.as_ref().unwrap().name, name, "{fixture}");
+            assert_eq!(post.terrain.as_ref().unwrap().name, "gbuffers_terrain");
+        }
     }
 }
 

@@ -222,6 +222,7 @@ fn real_packs_read() {
                         .into(),
                     index: "uint(@)".into(),
                 }),
+                far: None,
             };
                 let mut macros = macros.clone();
                 if std::env::var_os("SUBGROUPS").is_some() {

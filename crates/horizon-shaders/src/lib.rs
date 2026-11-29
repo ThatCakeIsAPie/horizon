@@ -9,7 +9,7 @@
 //! - [`options`], [`Screens`]: the options the player can change, and how the pack lays them out
 //!   on its screens (8.1 to 8.3); [`Pack::with_chosen`] runs the pack with the player's values.
 //! - [`preprocess`]: a stage file through `#include` and the GLSL preprocessor, lines mapped back (1.4, 1.5).
-//! - [`translate_composite`], [`translate_gbuffers`], [`translate_shadow`]: a program into naga modules and its interface (1.6, 2.2).
+//! - [`translate_composite`], [`translate_gbuffers`], [`translate_dh`], [`translate_shadow`]: a program into naga modules and its interface (1.6, 2.2).
 //! - [`Config`] and [`draw_buffers`]: the buffer settings and output lists stage files carry (1.7, 6.1).
 //! - [`load_post`]: a dimension's `prepare`, `deferred`, `composite` and `final` programs, in order (2.1).
 //! - [`load_textures`]: the custom textures `texture.*` and `customTexture.*` name (3.4).
@@ -54,9 +54,9 @@ pub use options::{
 };
 pub use pack::{Pack, PackError};
 pub use post::{
-    Blend, BufferObject, BufferSize, CELESTIAL_BLEND, CustomImage, Factor, GameInputs, Group,
-    ImageSize, IndirectDispatch, Post, PostProgram, STARS_BLEND, ShadowCulling, TRANSLUCENT_BLEND,
-    dimension_folder, dimension_folder_named, load_post,
+    Blend, BufferObject, BufferSize, CELESTIAL_BLEND, CustomImage, Factor, FarInputs, FarMode,
+    FarPrograms, GameInputs, Group, ImageSize, IndirectDispatch, Post, PostProgram, STARS_BLEND,
+    ShadowCulling, TRANSLUCENT_BLEND, dimension_folder, dimension_folder_named, load_post,
 };
 pub use preprocess::{Diagnostic, Origin, Preprocessed, preprocess};
 pub use properties::{Entry, Note, Properties};
@@ -69,6 +69,6 @@ pub use textures::{
 pub use translate::{
     AlphaTest, ComputeProgram, DRAW_UNIFORMS, Error, GbuffersInputs, GeometryInputs, Image,
     Interface, Parts, Program, Sampler, Target, Uniform, WATER_MASK, WATER_PATCHES,
-    translate_composite, translate_compute, translate_gbuffers, translate_geometry,
-    translate_shadow,
+    translate_composite, translate_compute, translate_dh, translate_dh_shadow, translate_gbuffers,
+    translate_geometry, translate_shadow,
 };
