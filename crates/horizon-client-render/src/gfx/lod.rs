@@ -983,6 +983,16 @@ impl Renderer {
         }
     }
 
+    /// Lets go of the GPU far terrain itself, not only its tiles: the node pool, the quad arena,
+    /// the draws and the surface tile pool (hundreds of MB of device memory), and the generator's
+    /// pool they hold. For a world left: the next one makes its own (`use_gpu_cube_lods`).
+    pub fn drop_cube_lods(&mut self) {
+        self.clear_cube_lods();
+        self.cube_far = None;
+        self.surface_tiles = None;
+        self.surface_tiles_failed = false;
+    }
+
     /// Queues what `CubeLod::update` and `CubeLod::removed` returned for
     /// `upload_cube_lods`, joining a job still uploading.
     pub fn queue_cube_lods(&mut self, meshes: Vec<(CubeKey, SectionMesh)>, removed: Vec<CubeKey>) {

@@ -32,6 +32,7 @@ pub mod height;
 pub mod landcover;
 pub mod landfield;
 pub mod landsource;
+pub mod live;
 #[cfg(test)]
 mod landwarp_tests;
 pub mod ore_richness;

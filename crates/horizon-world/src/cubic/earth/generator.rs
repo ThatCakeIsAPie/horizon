@@ -259,6 +259,32 @@ pub struct EarthGenerator {
     pub(super) window_gpu: super::gpu_window::WindowGpuSlot,
     /// What the far view's coarse levels keep ([`super::coarse`]).
     pub(super) coarse: super::coarse::CoarseState,
+    /// Counts this generator in [`live_generators`] (held for its drop).
+    _live: LiveGenerator,
+}
+
+static LIVE_GENERATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Earth generators alive in the process: 0 once every world using one was left (each holds its
+/// stores, memos and coarse levels).
+pub fn live_generators() -> usize {
+    LIVE_GENERATORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// An [`EarthGenerator`]'s count in [`live_generators`].
+struct LiveGenerator;
+
+impl LiveGenerator {
+    fn new() -> Self {
+        LIVE_GENERATORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for LiveGenerator {
+    fn drop(&mut self) {
+        LIVE_GENERATORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The final surfaces and the kinds of one cube column's 16 by 16 blocks (`z << 4 | x`).
@@ -341,6 +367,7 @@ impl EarthGenerator {
             column_memo: ColumnMemo::default(),
             window_gpu: super::gpu_window::WindowGpuSlot::default(),
             coarse: super::coarse::CoarseState::default(),
+            _live: LiveGenerator::new(),
         })
     }
 

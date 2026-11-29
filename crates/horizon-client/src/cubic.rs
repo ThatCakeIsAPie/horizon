@@ -608,6 +608,7 @@ impl CubicLevel {
             shard_maker: std::sync::OnceLock::new(),
             primary_window: std::sync::OnceLock::new(),
         });
+        LIVE_LEVELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         level.ring.start(Arc::downgrade(&level));
         Ok(level)
     }
@@ -793,6 +794,33 @@ impl CubicLevel {
     /// Lets the level make the streaming of other shards (`new_shard_streaming`).
     pub fn set_shard_maker(&self, maker: ShardMaker) {
         let _ = self.shard_maker.set(maker);
+    }
+
+    /// Lets the level make the streaming of other shards over `persistent` (the vanilla
+    /// generator with the level's save): `stream` makes a shard's streaming of its terrain. The
+    /// maker holds the level and `persistent` weakly. The save holds the level
+    /// (`SaveDir::cubic`), so a strong hold was a cycle that kept the whole level (its
+    /// generator, Earth stores, far cache, ring and writer threads) for the rest of the process
+    /// once its world was left. The primary shard's terrain holds both while the world is open.
+    pub fn set_shard_terrain<G: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        persistent: &Arc<crate::save::Persistent<G>>,
+        stream: impl Fn(Arc<CubicTerrain<G>>) -> crate::streaming::Streaming + Send + Sync + 'static,
+    ) {
+        let (level, persistent) = (Arc::downgrade(self), Arc::downgrade(persistent));
+        self.set_shard_maker(Box::new(move |window| {
+            let level = level
+                .upgrade()
+                .expect("a level makes its shards while it is alive");
+            let inner = persistent
+                .upgrade()
+                .expect("a level makes its shards while its world is open");
+            stream(Arc::new(CubicTerrain {
+                inner,
+                level,
+                window,
+            }))
+        }));
     }
 
     /// The streaming of a new shard around `window`: the same terrain, saves,
@@ -1781,7 +1809,16 @@ impl Drop for CubicLevel {
     fn drop(&mut self) {
         self.cancel_generation();
         self.send.lock().unwrap().take();
+        LIVE_LEVELS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+static LIVE_LEVELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Cubic levels alive in the process (`horizon-ctl status`): 0 at the title once every world was
+/// left. Each holds its generator (an Earth one's stores), far cache, ring and writer threads.
+pub fn live_levels() -> usize {
+    LIVE_LEVELS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The block Y to stand at over an Earth column whose ground is at `surface`
@@ -2698,6 +2735,53 @@ mod tests {
             pos: horizon_core::position::BlockPos::new(x, y, z),
             delay,
             priority: horizon_core::ticks::TickPriority::Normal,
+        }
+    }
+
+    /// A world's level with its save and the other shards' terrain set as a world opens
+    /// (`game/world/world_loading.rs`): once the world lets go of its terrain and save, the level
+    /// is gone, and its ring and writer threads end; twice, as a join, leave, join, leave would.
+    #[test]
+    fn a_left_worlds_level_is_dropped_with_its_threads() {
+        let Some(f) = Fixture::new("left-level") else {
+            eprintln!("no HORIZON_TEST_RESOURCES: skipped");
+            return;
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let assets = Arc::new(crate::assets::Assets::load(&root).expect("assets"));
+        for round in 0..2 {
+            let level = f.level();
+            let save = Arc::new(crate::save::SaveDir::new(
+                f.dir.join(format!("save-{round}")),
+                LevelShape::OVERWORLD,
+            ));
+            let _ = save.cubic.set(level.clone());
+            let persistent = Arc::new(crate::save::Persistent {
+                inner: Arc::new(()),
+                save,
+                registry: assets.clone(),
+                biomes: f.biomes.clone(),
+            });
+            level.set_shard_terrain(&persistent, |_terrain| unreachable!("no shard is made"));
+            let primary = CubicTerrain {
+                inner: persistent,
+                level,
+                window: shard_window(LevelShape::OVERWORLD),
+            };
+            let gone = Arc::downgrade(&primary.level);
+            let ring = Arc::downgrade(&primary.level.ring.shared);
+            let writer = Arc::downgrade(&primary.level.io);
+            drop(primary);
+            assert!(gone.upgrade().is_none(), "the level outlived its world");
+            // Each thread holds its state until it sees the level go.
+            let t = std::time::Instant::now();
+            while (ring.upgrade().is_some() || writer.upgrade().is_some())
+                && t.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(ring.upgrade().is_none(), "the ring's thread still runs");
+            assert!(writer.upgrade().is_none(), "the writer thread still runs");
         }
     }
 

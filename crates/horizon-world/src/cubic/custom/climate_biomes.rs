@@ -28,6 +28,19 @@ thread_local! {
     static CONTEXTS: RefCell<HashMap<u64, SamplerContext>> = RefCell::new(HashMap::new());
 }
 
+/// Empties this thread's sampler contexts (`horizon_threads::on_release`): a left world's stay
+/// on every pool thread otherwise.
+pub fn clear_thread_contexts() {
+    CONTEXTS.with(|c| *c.borrow_mut() = HashMap::new());
+}
+
+/// This thread's sampler contexts, for tests.
+pub fn thread_context_count() -> usize {
+    CONTEXTS.with(|c| c.borrow().len())
+}
+
+static REGISTER: std::sync::Once = std::sync::Once::new();
+
 /// The overworld's biomes for a seed, as [`BiomeColumns`].
 pub struct ClimateBiomes {
     id: u64,
@@ -75,6 +88,7 @@ impl ClimateBiomes {
 
     /// The biome id at an (already scaled) quart.
     pub fn id_at_quart(&self, qx: i32, qz: i32) -> u32 {
+        REGISTER.call_once(|| horizon_threads::on_release(clear_thread_contexts));
         CONTEXTS.with(|c| {
             let mut all = c.borrow_mut();
             if all.len() > 8 && !all.contains_key(&self.id) {

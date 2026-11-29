@@ -945,6 +945,11 @@ pub fn forget_shared_data() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
 }
+/// The worldgen bundles `shared_data` keeps (for `horizon-ctl status`): 0 at the title once a
+/// left world's went.
+pub fn shared_data_count() -> usize {
+    SHARED_DATA.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
 fn shared_resource_data(
     resources: TerrainResources<'_>,
     overrides: &WorldgenOverrides,

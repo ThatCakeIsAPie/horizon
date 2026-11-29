@@ -20,6 +20,8 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `world-delete FOLDER --confirm` | `world_delete` (destructive) | Delete a world for good, as Select World's Delete does | `folder` (string, required): world folder from worlds<br>`--confirm` (boolean, required): true once the player agreed: it cannot be undone |
 | `open WORLD [SEED] [creative]` | `open` | Open or create a world from the title screen | `world` (string, required): world folder<br>`seed` (integer): seed for a new world<br>`mode` (creative): creative for a creative world |
 | `save` | `save` | Save the world | none |
+| `leave` | `leave` | Save and quit to the title, as the pause menu does (disconnects from a server) | none |
+| `heap-live start [KIB] \| report [TOP] [DEPTH] \| stop` | CLI only | Sample the heap from now on and list what is still allocated, by call stack | `action` (start, report, stop, required): what to do<br>`n` (integer): start: KiB between samples; report: stacks to list<br>`depth` (integer): report: frames per stack |
 | `quit` | `quit` | Save and exit the game | none |
 | `screenshot PATH` | `screenshot` | Write the next rendered frame as a PNG | none |
 
@@ -196,6 +198,7 @@ The reply fields of the commands described so far (more follow, a group at a tim
 | `renderer` | object, null | GPU, driver, backend, size, draw counts and GPU memory; null without a renderer |
 | `display` | object, null | the monitor: width, height, scale, refresh_hz; null without a window |
 | `server` | object, null | the connected server's address, name and state; null when not connected |
+| `memory` | object | memory by part: resident_mb, commit_mb, live_heap_mb, GPU allocated and reserved, cubic_levels, far (octrees, shared_states, the octree's pools), earth (generators, stores with their decoded tiles), kept (what the title keeps across worlds), threads by name; all back near a fresh start's at the title after a world was left |
 
 ### `hello`
 

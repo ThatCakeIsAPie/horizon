@@ -172,6 +172,12 @@ impl Renderer {
             blocks,
         })
     }
+    /// Device memory the backend's allocator holds: allocated and reserved bytes, without the
+    /// labels (`horizon-ctl status`; none on Metal and OpenGL).
+    pub fn gpu_memory_totals(&self) -> Option<(u64, u64)> {
+        let report = self.device.generate_allocator_report()?;
+        Some((report.total_allocated_bytes, report.total_reserved_bytes))
+    }
     /// Heap bytes of the renderer's per-section bookkeeping (`horizon-ctl memory`):
     /// resident sections, far tiles, block entities and light sources by section.
     pub fn cpu_census(&self) -> [(&'static str, usize); 4] {

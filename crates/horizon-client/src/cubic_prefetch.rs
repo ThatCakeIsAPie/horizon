@@ -62,7 +62,7 @@ struct State {
     stale: bool,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     stop: AtomicBool,
@@ -70,7 +70,7 @@ struct Shared {
 
 /// A level's prefetch ring.
 pub struct Ring {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl Default for Ring {
