@@ -14,6 +14,9 @@ const BIOMES: u32 = 4096u;
 const JOB_WORDS: u32 = 24u;
 const NONE: u32 = 0xffffffffu;
 const NO_TOP: u32 = 0xffffu;
+// The light under water (lod/water_depth.rs, whose tests check these match).
+const WATER_LIGHT_PER_BLOCK: f32 = 1.0;
+const WATER_ABOVE_UNKNOWN: f32 = 8.0;
 
 struct Params {
     air: u32,
@@ -25,9 +28,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read> pool: array<u32>;
 @group(0) @binding(2) var<storage, read> materials: array<u32>;
 // Per job: slot, level, flags (bit 0: has cover, bit 1: the node's top is the sea's
-// surface, bit 2: has fluid tops), the word of its fluid tops block (flag bit 2),
-// six neighbour slots (Down, Up, North, South, West, East; NONE), 2 spare, eight
-// cover words (bit z << 4 | x), 4 spare. Fluid tops blocks follow the jobs: 128
+// surface, bit 2: has fluid tops, bit 3: has the sea's surface for the light under
+// water), the word of its fluid tops block (flag bit 2), six neighbour slots (Down,
+// Up, North, South, West, East; NONE), the sea's surface in blocks over the node's
+// bottom (f32 bits, flag bit 3), 1 spare, eight cover words (bit z << 4 | x), 4 spare. Fluid tops blocks follow the jobs: 128
 // words, two u16 tops a word (column z << 4 | x, the even one low), 4096 units a
 // node side (256 a voxel) over the node's bottom, 0xffff none.
 @group(0) @binding(3) var<storage, read> jobs: array<u32>;
@@ -39,6 +43,8 @@ var<workgroup> keys: array<vec2<u32>, 512>;
 var<workgroup> lit: array<u32, 256>;
 // The job's fluid top per column (z << 4 | x), NO_TOP for none or no tops.
 var<workgroup> tops: array<u32, 256>;
+// Which cells of each column (z << 4 | x) are water: bit y.
+var<workgroup> wets: array<u32, 256>;
 var<workgroup> tally: array<atomic<u32>, 2>;
 
 fn header(state: u32) -> u32 {
@@ -108,7 +114,8 @@ fn step_of(dir: u32) -> vec3<i32> {
 
 // The key of the face the voxel at p shows in direction dir, overlay o; 0: none.
 // x: bit 0 valid, bit 1 shaded, bits 2..18 state, bits 19..26 biome (tinted faces
-// only), bit 27 dim (its sky comes through foliage). y: the fluid's top inside the
+// only), bit 27 dim (its sky comes through foliage), bits 28..31 the wet code (the
+// light under water: 0 dry, else sky light + 1). y: the fluid's top inside the
 // voxel in 1/256 of a voxel (1..255), 0 none.
 fn cell_key(base: u32, slot: u32, dir: u32, o: u32, p: vec3<u32>) -> vec2<u32> {
     let own = state_at(slot, p.x, p.y, p.z);
@@ -180,8 +187,20 @@ fn cell_key(base: u32, slot: u32, dir: u32, o: u32, p: vec3<u32>) -> vec2<u32> {
             }
         }
     }
-    let shaded = select(0u, 1u, front == 0u);
-    let dim = select(0u, 1u, front == 1u);
+    var shaded = select(0u, 1u, front == 0u);
+    var dim = select(0u, 1u, front == 1u);
+    // Under water the darker light wins; one light, one key (faces of the same light
+    // merge, as the CPU mesher's).
+    var wet = wet_code_of(base, dir, inside, q);
+    let open_sky = select(select(15u, 13u, dim == 1u), 4u, shaded == 1u);
+    if wet != 0u {
+        if wet - 1u < open_sky {
+            shaded = 0u;
+            dim = 0u;
+        } else {
+            wet = 0u;
+        }
+    }
     var biome = 0u;
     if ((fw >> 16u) & 7u) != 0u {
         biome = min(pool[slot * SLOT_WORDS + BIOMES + col] & 255u, 255u);
@@ -195,7 +214,73 @@ fn cell_key(base: u32, slot: u32, dir: u32, o: u32, p: vec3<u32>) -> vec2<u32> {
         && fluid_of(own) != 0u {
         top = t & 255u;
     }
-    return vec2<u32>(1u | (shaded << 1u) | (own << 2u) | (biome << 19u) | (dim << 27u), top);
+    return vec2<u32>(1u | (shaded << 1u) | (own << 2u) | (biome << 19u) | (dim << 27u)
+        | (wet << 28u), top);
+}
+
+// The sky light (0 to 14) `depth` blocks under the water (lod/water_depth.rs).
+fn underwater_sky(depth: f32) -> u32 {
+    let lost = max(ceil(max(depth, 0.0) * WATER_LIGHT_PER_BLOCK), 1.0);
+    return u32(clamp(15.0 - lost, 0.0, 14.0));
+}
+fn face_depth(surface: f32, front_bottom: f32, scale: f32, up: bool) -> f32 {
+    let below = surface - front_bottom;
+    if up {
+        return below;
+    }
+    return below - 0.5 * min(below, scale);
+}
+// The wet code (0 dry, else sky light + 1) of a face looking in direction `dir` into
+// the cell q (`inside` the node or not): the light the water over that cell leaves,
+// as lod/mesh.rs `voxel_faces`' `wet_code` and lod/water_depth.rs.
+fn wet_code_of(base: u32, dir: u32, inside: bool, q: vec3<i32>) -> u32 {
+    let level = jobs[base + 1u];
+    let scale = f32(1u << level);
+    let has_sea = (jobs[base + 2u] & 8u) != 0u;
+    let sea = bitcast<f32>(jobs[base + 10u]);
+    let up = dir == 1u;
+    if inside {
+        let col = (u32(q.z) << 4u) | u32(q.x);
+        let y = u32(q.y);
+        let m = wets[col];
+        if ((m >> y) & 1u) == 0u {
+            return 0u;
+        }
+        var surface = 0.0;
+        let t = tops[col];
+        if t != NO_TOP {
+            surface = f32(t) * f32(16u << level) / 4096.0;
+        } else {
+            var top = y;
+            while top + 1u < 16u && ((m >> (top + 1u)) & 1u) != 0u {
+                top += 1u;
+            }
+            let cell_top = f32(top + 1u) * scale;
+            if top + 1u < 16u {
+                surface = cell_top;
+                if has_sea && sea > f32(top) * scale && sea < cell_top {
+                    surface = sea;
+                }
+            } else if has_sea && sea >= cell_top {
+                surface = sea;
+            } else {
+                surface = cell_top + WATER_ABOVE_UNKNOWN;
+            }
+        }
+        return underwater_sky(face_depth(surface, f32(y) * scale, scale, up)) + 1u;
+    }
+    if dir == 0u {
+        return 0u;
+    }
+    // Past the node's edge only the sea is known: a face under it looks into it.
+    var front_bottom = f32(q.y) * scale;
+    if up {
+        front_bottom = 16.0 * scale;
+    }
+    if has_sea && sea > front_bottom {
+        return underwater_sky(face_depth(sea, front_bottom, scale, up)) + 1u;
+    }
+    return 0u;
 }
 
 fn key_at(o: u32, a: u32, b: u32) -> vec2<u32> {
@@ -246,6 +331,14 @@ fn mesh_group(group: u32, lid: u32, emit: bool) {
         top = (jobs[jobs[base + 3u] + (lid >> 1u)] >> (16u * (lid & 1u))) & 0xffffu;
     }
     tops[lid] = top;
+    var wet = 0u;
+    for (var y = 0u; y < 16u; y++) {
+        let s = state_at(slot, lid & 15u, y, lid >> 4u);
+        if s != params.air && fluid_of(s) == 1u {
+            wet |= 1u << y;
+        }
+    }
+    wets[lid] = wet;
     if lid < 2u {
         atomicStore(&tally[lid], 0u);
     }
@@ -282,7 +375,8 @@ fn mesh_group(group: u32, lid: u32, emit: bool) {
                         let w0 = p.x | (p.y << 4u) | (p.z << 8u) | ((len - 1u) << 12u)
                             | ((h - 1u) << 16u) | (dir << 20u) | (((k >> 1u) & 1u) << 23u)
                             | (o << 24u) | (((k >> 27u) & 1u) << 25u) | ((key.y & 63u) << 26u);
-                        let w1 = state | (((k >> 19u) & 255u) << 17u) | ((key.y >> 6u) << 25u);
+                        let w1 = state | (((k >> 19u) & 255u) << 17u) | ((key.y >> 6u) << 25u)
+                            | ((k >> 28u) << 27u);
                         quads[offsets[job * 12u + dir * 2u + translucent] + n] = vec2<u32>(w0, w1);
                     }
                 }

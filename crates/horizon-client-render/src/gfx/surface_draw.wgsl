@@ -216,8 +216,15 @@ fn st_surface_vertex(vertex: u32, slot: u32) -> TerrainOut {
     let f = cf_face(state, dir, 0u, biome);
     let instance = st_instances[slot];
     let origin = vec3<f32>(bitcast<f32>(instance.x), 0.0, bitcast<f32>(instance.y));
-    // A span under another is roofed over: the sky light of a covered face.
-    let light = vec2<u32>(select(240u, 64u, span > 0u), 0u);
+    // A span under another is roofed over: the sky light of a covered face. Under the
+    // sea a corner takes the light the water over it leaves (lod/water_depth.rs, as the
+    // far cube nodes' faces under water): open ground below the sea is sea floor.
+    var sky = select(240u, 64u, span > 0u);
+    let depth = st_y(st_frame.world.x + 1) - corner[0].y;
+    if depth > 0.0 {
+        sky = min(sky, cf_water_sky(depth));
+    }
+    let light = vec2<u32>(sky, 0u);
     return cf_by_level(terrain_vertex(corner[0], corner[1].xy, f.layer, unorm8x4(f.color), light,
         origin, bitcast<f32>(instance.z)), level);
 }

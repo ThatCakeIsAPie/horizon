@@ -37,6 +37,7 @@ use crate::{
     lod::{
         cube::{CubeKey, GpuContent, GpuNode},
         swap::{OverlapStats, Overlaps, Swap},
+        water_depth,
     },
 };
 use glam::{DVec3, Vec4};
@@ -637,13 +638,29 @@ impl CubeFar {
     /// A uniform node needs no GPU work: air draws nothing, a fluid its top
     /// where it ends on the node's top (the sea's surface, or columns with
     /// fluid `tops`), rock its six faces, written by the CPU.
-    fn install_uniform(&mut self, key: CubeKey, state: u32, biome: u16, tops: Option<&[u16; 256]>) {
+    fn install_uniform(
+        &mut self,
+        key: CubeKey,
+        state: u32,
+        biome: u16,
+        tops: Option<&[u16; 256]>,
+        water: Option<i32>,
+    ) {
         self.stats.uniform += 1;
         let (solid, translucent) = if state == self.air {
             (Vec::new(), Vec::new())
         } else {
             let sea_top = self.sea_top(key);
-            uniform_quads(&self.table, state, biome.min(255) as u8, sea_top, tops)
+            let water = water.map(|w| water_depth::node_local(w, key.origin()[1]));
+            uniform_quads(
+                &self.table,
+                state,
+                biome.min(255) as u8,
+                sea_top,
+                tops,
+                key.level,
+                water,
+            )
         };
         // One range per (dir, pass), solid quads first in dir order.
         let mut all: Vec<[u32; 2]> = Vec::new();
@@ -749,6 +766,7 @@ impl CubeFar {
                         voxel.state.0,
                         voxel.biome,
                         node.fluid_tops.as_deref(),
+                        node.water,
                     ),
                     GpuContent::Slot(slot) if idle && jobs.len() < MAX_JOBS => jobs.push(MeshJob {
                         key,
@@ -757,6 +775,9 @@ impl CubeFar {
                         neighbours: [NONE; 6],
                         sea_top: self.sea_top(key),
                         fluid_tops: node.fluid_tops,
+                        water: node
+                            .water
+                            .map(|w| water_depth::node_local(w, key.origin()[1])),
                     }),
                     GpuContent::Slot(_) => {
                         self.pending.insert(key, node);

@@ -1215,6 +1215,15 @@ impl CubeSampler for CubicLodSampler {
         self.far.as_ref()?.sea_surface()
     }
 
+    /// Earth's sea tops at `sea_level - 1` (its surface `sea_level`); its far water's own
+    /// tops say nothing under a node whose water goes on over it.
+    fn water_surface(&self) -> Option<i32> {
+        if let Some(earth) = self.wg.generator.earth_generator() {
+            return Some(earth.sea_level());
+        }
+        self.sea_surface()
+    }
+
     fn changes(&mut self) -> Changes {
         match &self.cache {
             Some(cache) => cache.changes_since(&mut self.cursor),

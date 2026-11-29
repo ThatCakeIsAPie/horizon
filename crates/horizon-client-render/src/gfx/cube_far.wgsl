@@ -24,6 +24,16 @@
 // keeps ~6e-8 of it): 4.4e-4 at level 22, still just a hair against nodes of
 // 67 million blocks, and only between levels that overlap anyway.
 const CF_LEVEL_DEPTH: f32 = 2e-5;
+// Sky light levels a block of water takes off what lies under it (lod/water_depth.rs
+// `WATER_LIGHT_PER_BLOCK`; surface_draw.wgsl reads it).
+const WATER_LIGHT_PER_BLOCK: f32 = 1.0;
+// The packed sky light (level << 4, 0 to 14) `depth` blocks under the water's surface
+// (lod/water_depth.rs `underwater_sky`).
+fn cf_water_sky(depth: f32) -> u32 {
+    let lost = max(ceil(max(depth, 0.0) * WATER_LIGHT_PER_BLOCK), 1.0);
+    return u32(clamp(15.0 - lost, 0.0, 14.0)) << 4u;
+}
+
 fn cf_by_level(drawn: TerrainOut, level: u32) -> TerrainOut {
     var out = drawn;
     out.clip.z *= 1.0 - CF_LEVEL_DEPTH * f32(level);
@@ -134,6 +144,12 @@ fn cf_quad_vertex(vertex: u32, node: u32) -> TerrainOut {
     var sky = select(240u, 208u, dim == 1u);
     if shaded == 1u {
         sky = 64u;
+    }
+    // Under water: the sky light the water over it leaves (lod/water_depth.rs, the
+    // mesher's wet code: 0 dry, else sky + 1), as near water's light engine.
+    let wet = (q.y >> 27u) & 15u;
+    if wet != 0u {
+        sky = min(sky, (wet - 1u) << 4u);
     }
     let light = vec2<u32>(sky, 0u);
     return cf_by_level(

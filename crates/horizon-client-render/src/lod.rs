@@ -20,6 +20,7 @@ pub(crate) use mesh::{far_look, far_top_vertex};
 pub mod packed;
 mod samples;
 pub mod swap;
+pub mod water_depth;
 use horizon_world::registry::BlockStateId;
 use std::{
     collections::VecDeque,
@@ -1083,12 +1084,20 @@ impl Column {
         };
         if let Some(s) = surface {
             if s.height > MIN_Y {
+                // Ground under water takes the light the water over it leaves, as near
+                // (`water_depth`): a sampled column has no light engine behind it.
+                let light = match s.water {
+                    Some((top, _)) if top > s.height => {
+                        u16::from(water_depth::underwater_sky((top - s.height) as f32)) << 4
+                    }
+                    _ => 240,
+                };
                 column.spans.push(Span {
                     min: MIN_Y as i16,
                     max: s.height as i16,
                     state: s.state,
                     biome: s.biome,
-                    light: 240,
+                    light,
                 });
             }
             if let Some((height, state)) = s.water {
