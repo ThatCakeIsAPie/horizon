@@ -3565,12 +3565,13 @@ mod tests {
             states: states.clone(),
         };
         let far = FarStructures::new(
-            structures.clone(),
+            Some(structures.clone()),
             Some(trees),
             g.generator.clone(),
             None,
             air,
-        );
+        )
+        .expect("structures");
         // The first cell around the origin with trees.
         let cells = [
             (0, 0),
@@ -3670,12 +3671,13 @@ mod tests {
             .min_by_key(|s| i64::from(s.chunk.x).pow(2) + i64::from(s.chunk.z).pow(2))
             .expect("a village within 1,024 blocks of the origin");
         let far = FarStructures::new(
-            structures.clone(),
+            Some(structures.clone()),
             None,
             level.generation().generator.clone(),
             None,
             air,
-        );
+        )
+        .expect("structures");
         let t = std::time::Instant::now();
         assert!(far.sketch_now(village), "{} sketched", village.name);
         eprintln!(
