@@ -605,6 +605,16 @@ impl CustomCubicGenerator {
             .map_or(BoxClass::Mixed, |t| t.classify_box(min, max))
     }
 
+    /// An Earth world's `EarthGenerator::air_floor_blocking`: the lowest height from which every box
+    /// over the columns `min..=max` (X, Z) is proven air. `None` for the other generators (their proofs
+    /// are not monotone in height) and when cancelled.
+    pub fn air_floor(&self, min: [i32; 2], max: [i32; 2]) -> Option<i32> {
+        match &self.kind {
+            Kind::Heightmap(e) => e.air_floor_blocking(min, max),
+            _ => None,
+        }
+    }
+
     /// The one block that all of `min..=max` is after density and replacers
     /// (no carvers, no population), when the bounds prove it; `None` if not.
     pub fn uniform_block(&self, min: [i32; 3], max: [i32; 3]) -> Option<u32> {

@@ -136,8 +136,8 @@ pub struct Generation {
     pub seed: i64,
     /// Whether and how a population's region can be proven to stay air ([`Generation::population_is_empty`]).
     pub air_proof: AirProof,
-    /// What [`Generation::population_is_empty`] learnt of each population column (Earth).
-    pub air_floors: AirFloors,
+    /// What [`Generation::population_is_empty`] read of each population column.
+    pub column_proofs: ColumnProofs,
     /// The populations proven empty lately: what a client in this process may fly into at once
     /// ([`Generation::cube_known_air`]).
     pub empty_populations: EmptyPopulations,
@@ -196,40 +196,35 @@ impl EmptyPopulations {
     }
 }
 
-/// Per population column, the lowest population proven empty and the highest proven not: with a proof
-/// that is monotone in height, everything above the first is empty and everything under the second is not.
+/// What a population column's proofs share, whatever the height ([`Generation::population_is_empty`]).
 #[derive(Default)]
-pub struct AirFloors(std::sync::Mutex<std::collections::HashMap<(i32, i32), (i32, i32)>>);
+pub struct ColumnProof {
+    /// An Earth world's air floor over the column's footprint and margins.
+    pub floor: Option<i32>,
+    /// The (bottom, top) heights of the structure starts that may reach the column; `None` without structures.
+    pub structures: Option<Vec<[i32; 2]>>,
+}
 
-impl AirFloors {
-    /// Columns kept before the map starts again (a flight crosses ~3,000 an hour at 60 blocks/s).
+/// [`ColumnProof`]s by population column, kept (to [`ColumnProofs::MAX`]) while the columns are near.
+#[derive(Default)]
+pub struct ColumnProofs(std::sync::Mutex<std::collections::HashMap<(i32, i32), std::sync::Arc<ColumnProof>>>);
+
+impl ColumnProofs {
+    /// Columns kept before the map starts again (a flight crosses ~3,000 a minute at 60 blocks/s).
     const MAX: usize = 1 << 16;
 
-    /// What the column's answers so far prove of population `p`.
-    pub fn known(&self, p: SectionPos) -> Option<bool> {
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let &(empty_from, full_to) = map.get(&(p.x, p.z))?;
-        if p.y >= empty_from {
-            Some(true)
-        } else if p.y <= full_to {
-            Some(false)
-        } else {
-            None
+    /// Population `p`'s column proof, made by `make` the first time (outside the lock).
+    pub fn get(&self, p: SectionPos, make: impl FnOnce() -> ColumnProof) -> std::sync::Arc<ColumnProof> {
+        let key = (p.x, p.z);
+        if let Some(c) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return c.clone();
         }
-    }
-
-    /// Records that population `p` is (or is not) proven empty.
-    pub fn learn(&self, p: SectionPos, empty: bool) {
+        let made = std::sync::Arc::new(make());
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= Self::MAX {
             map.clear();
         }
-        let e = map.entry((p.x, p.z)).or_insert((i32::MAX, i32::MIN));
-        if empty {
-            e.0 = e.0.min(p.y);
-        } else {
-            e.1 = e.1.max(p.y);
-        }
+        map.entry(key).or_insert(made).clone()
     }
 }
 
@@ -297,7 +292,7 @@ impl Generation {
                 earth: None,
                 seed,
                 air_proof: AirProof::new(&text, registry),
-                air_floors: AirFloors::default(),
+                column_proofs: ColumnProofs::default(),
                 empty_populations: EmptyPopulations::default(),
             });
         }
@@ -394,7 +389,7 @@ impl Generation {
                 earth: Some(EarthParts { settings, tiles }),
                 seed,
                 air_proof: AirProof::new(&text, registry),
-                air_floors: AirFloors::default(),
+                column_proofs: ColumnProofs::default(),
                 empty_populations: EmptyPopulations::default(),
             });
         }
@@ -462,7 +457,7 @@ impl Generation {
             earth: None,
             seed,
             air_proof: AirProof::new(&text, registry),
-            air_floors: AirFloors::default(),
+            column_proofs: ColumnProofs::default(),
             empty_populations: EmptyPopulations::default(),
         })
     }
@@ -487,28 +482,26 @@ impl Generation {
         let (x0, y0, z0) = (p.x * 16, p.y * 16, p.z * 16);
         let min = [x0 - AIR_MARGIN_SIDE, y0 - AIR_MARGIN_UP, z0 - AIR_MARGIN_SIDE];
         let max = [x0 + 31 + AIR_MARGIN_SIDE, y0 + 31, z0 + 31 + AIR_MARGIN_SIDE];
-        // Earth's proof is monotone in height (air over the highest ground of the footprint), so a
-        // column's answers bound the next ones: most queries need no elevation read.
-        let monotone = matches!(self.kind, CubicKind::Earth);
-        let known = if monotone { self.air_floors.known(p) } else { None };
-        let mut empty = match known {
-            Some(empty) => empty,
-            None => {
-                let empty = self.generator.uniform_block(min, max) == Some(air);
-                if monotone {
-                    self.air_floors.learn(p, empty);
-                }
-                empty
-            }
+        // Per population column what does not depend on the height is read once (ColumnProofs): an
+        // Earth world's air floor (one elevation read) and the structures near the column.
+        let column = self.column_proofs.get(p, || ColumnProof {
+            floor: self.generator.air_floor([min[0], min[2]], [max[0], max[2]]),
+            structures: self.structures.as_ref().map(|structures| {
+                let reach = STRUCTURE_REACH + AIR_MARGIN_SIDE;
+                let starts =
+                    structures.touching([min[0] - reach, min[2] - reach], [max[0] + reach, max[2] + reach]);
+                starts.iter().map(|s| [s.bounding_box.min[1], s.bounding_box.max[1]]).collect()
+            }),
+        });
+        let mut empty = match column.floor {
+            Some(floor) => min[1] >= floor,
+            None => self.generator.uniform_block(min, max) == Some(air),
         };
-        if empty && let Some(structures) = &self.structures {
-            let reach = STRUCTURE_REACH + AIR_MARGIN_SIDE;
+        if empty && let Some(boxes) = &column.structures {
             let up = STRUCTURE_REACH + AIR_MARGIN_UP;
-            let starts = structures.touching([min[0] - reach, min[2] - reach], [max[0] + reach, max[2] + reach]);
-            empty = !starts.iter().any(|s| {
-                let b = &s.bounding_box;
-                b.min[1] - STRUCTURE_REACH <= max[1] && b.max[1] + up >= min[1]
-            });
+            empty = !boxes
+                .iter()
+                .any(|&[lo, hi]| lo - STRUCTURE_REACH <= max[1] && hi + up >= min[1]);
         }
         crate::flight_stats::AIR_PROOF_NANOS.add_since(start);
         if empty {
@@ -1136,18 +1129,21 @@ mod tests {
     }
 
     #[test]
-    fn a_columns_air_answers_bound_the_rest_of_it() {
-        let floors = AirFloors::default();
-        let p = |y| SectionPos::new(3, y, -4);
-        assert_eq!(floors.known(p(10)), None);
-        floors.learn(p(12), true);
-        floors.learn(p(5), false);
-        assert_eq!(floors.known(p(12)), Some(true));
-        assert_eq!(floors.known(p(400)), Some(true));
-        assert_eq!(floors.known(p(5)), Some(false));
-        assert_eq!(floors.known(p(-30)), Some(false));
-        assert_eq!(floors.known(p(8)), None, "between them nothing is known");
-        assert_eq!(floors.known(SectionPos::new(4, 12, -4)), None, "another column");
+    fn a_column_proof_is_made_once() {
+        let proofs = ColumnProofs::default();
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            ColumnProof {
+                floor: Some(9_000),
+                structures: None,
+            }
+        };
+        assert_eq!(proofs.get(SectionPos::new(3, 10, -4), make).floor, Some(9_000));
+        assert_eq!(proofs.get(SectionPos::new(3, -50, -4), make).floor, Some(9_000));
+        assert_eq!(made.get(), 1, "the same column at another height");
+        proofs.get(SectionPos::new(4, 10, -4), make);
+        assert_eq!(made.get(), 2);
     }
 
     #[test]
