@@ -861,6 +861,8 @@ impl Game<'_> {
         if transferring {
             return Ok(());
         }
+        // What the world read and held goes back over the next seconds, off this thread.
+        super::super::world_loading::world_left();
         let saves = std::env::current_dir()?.join("saves");
         let mut title = self
             .new_title(saves.clone())

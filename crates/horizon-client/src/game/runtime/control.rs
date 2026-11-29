@@ -655,6 +655,13 @@ impl Game<'_> {
             "hello" => Ok(Some(hello())),
             "status" => Ok(Some(self.control_status())),
             "memory" => Ok(Some(self.memory_value())),
+            "heap-live" => Ok(Some(super::memory::heap_live_command(&words)?)),
+            "leave" => {
+                // The pause menu's "Save and Quit to Title" (or "Disconnect").
+                self.require_world()?;
+                self.close_world()?;
+                ok()
+            }
             "stall" => {
                 let millis: u64 = arg(1)?.parse()?;
                 if millis > 5000 {

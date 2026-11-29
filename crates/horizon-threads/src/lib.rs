@@ -15,6 +15,8 @@ pub mod file_acl;
 pub mod file_publish;
 pub mod heap_census;
 #[cfg(target_os = "linux")]
+pub mod heap_live;
+#[cfg(target_os = "linux")]
 pub mod heap_sample;
 pub mod jobs;
 #[cfg(windows)]
@@ -775,6 +777,25 @@ pub fn release_everywhere() {
     release_free_memory();
 }
 
+/// The thread-local cache clears [`on_release`] registered.
+static RELEASE_CLEARS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers `clear` to run on each thread that gives memory back ([`release_free_memory`]): for a
+/// thread-local cache of a world's data, which only its own thread can empty. A pool thread keeps
+/// such a cache across worlds otherwise: a left world's entries stay until newer ones push them
+/// out. Register once (a `std::sync::Once` at the cache's first use).
+pub fn on_release(clear: fn()) {
+    RELEASE_CLEARS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(clear);
+}
+
+/// The clears [`on_release`] registered, for a status report.
+pub fn release_clears() -> usize {
+    RELEASE_CLEARS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// [`RELEASE_ASKED`] for a pool thread to start from: a release asked before
 /// it started is not its own.
 pub fn release_seen() -> u64 {
@@ -799,11 +820,26 @@ pub fn release_free_memory() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(std::thread::current().name().unwrap_or_default().to_owned());
+    collect_this_thread();
+    release();
+}
+
+/// [`release_free_memory`]'s part for this thread alone, without the system heap's trim (which
+/// walks every arena): the caches [`on_release`] registered emptied, then mimalloc's free pages
+/// of this thread's heap given back. Quick enough for the main thread.
+pub fn collect_this_thread() {
+    // This thread's caches of a world's data first: what they held is then free to give back.
+    let clears = RELEASE_CLEARS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for clear in clears {
+        clear();
+    }
     // SAFETY: frees only pages no allocation uses (this thread's heap, shared arenas).
     unsafe {
         libmimalloc_sys::mi_collect(true);
     }
-    release();
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -932,6 +968,33 @@ pub fn keep_stdio_from_children() {
 
 #[cfg(test)]
 mod tests {
+    /// A thread-local cache registered with `on_release` is emptied on the thread that gives its
+    /// memory back, and only there.
+    #[test]
+    fn release_clears_the_releasing_threads_cache() {
+        use std::cell::RefCell;
+        thread_local! {
+            static CACHE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        fn clear() {
+            CACHE.with(|c| *c.borrow_mut() = Vec::new());
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| super::on_release(clear));
+        CACHE.with(|c| c.borrow_mut().resize(1 << 20, 1));
+        super::release_free_memory();
+        assert_eq!(CACHE.with(|c| c.borrow().capacity()), 0);
+        // Another thread's cache is its own to clear: it fills, gives back, and is empty.
+        std::thread::spawn(|| {
+            CACHE.with(|c| c.borrow_mut().resize(1 << 10, 1));
+            super::release_free_memory();
+            assert_eq!(CACHE.with(|c| c.borrow().capacity()), 0);
+        })
+        .join()
+        .unwrap();
+        assert!(super::release_clears() >= 1);
+    }
+
     /// Without `HORIZON_WORKER_THREADS`, the count is the machine's.
     #[test]
     fn worker_count_defaults_to_the_machine() {

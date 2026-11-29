@@ -688,6 +688,69 @@ impl Game<'_> {
     }
 }
 
+/// `heap-live start [KIB]`, `heap-live report [TOP] [DEPTH]`, `heap-live stop`: a sampled heap
+/// session whose report lists the call stacks of what is still allocated of what was allocated
+/// since `start` (one sample per KIB KiB on average, 256 by default).
+#[cfg(target_os = "linux")]
+pub(super) fn heap_live_command(words: &[&str]) -> horizon_client::Result<Value> {
+    use horizon_threads::heap_live;
+    let num = |i: usize, default: usize| -> horizon_client::Result<usize> {
+        Ok(words.get(i).map(|s| s.parse()).transpose()?.unwrap_or(default))
+    };
+    match words.get(1).copied() {
+        Some("start") => {
+            let kib = num(2, 256)?.max(1);
+            if !heap_live::start(kib * 1024) {
+                return Err("a heap session already runs (a capture, or heap-live start)".into());
+            }
+            Ok(serde_json::json!({ "ok": true, "interval_kib": kib }))
+        }
+        Some("stop") => Ok(serde_json::json!({ "ok": heap_live::stop() })),
+        Some("report") => {
+            let (top, depth) = (num(2, 40)?, num(3, 14)?);
+            // Collected first: what was freed since shows as freed, not live.
+            horizon_threads::release_everywhere();
+            let profile = heap_live::snapshot().ok_or("no heap-live session; use heap-live start")?;
+            let stacks = heap_live::live_stacks(&profile, 4000, depth);
+            let live = profile.bytes(horizon_threads::profile::State::Live);
+            let by_function: Vec<Value> = heap_live::live_by_function(&stacks, top)
+                .into_iter()
+                .map(|(f, b)| serde_json::json!({ "mb": mb(b), "function": f }))
+                .collect();
+            let by_thread = {
+                let mut t: BTreeMap<&str, u64> = BTreeMap::new();
+                for s in &stacks {
+                    *t.entry(s.thread.as_str()).or_default() += s.bytes;
+                }
+                t.into_iter()
+                    .map(|(k, v)| (k.to_owned(), Value::from(mb(v))))
+                    .collect::<serde_json::Map<_, _>>()
+            };
+            let top_stacks: Vec<Value> = stacks
+                .iter()
+                .take(top)
+                .map(|s| serde_json::json!({ "mb": mb(s.bytes), "thread": s.thread, "frames": s.frames }))
+                .collect();
+            Ok(serde_json::json!({
+                "interval_kib": profile.interval / 1024,
+                "elapsed_s": profile.elapsed.as_secs_f64(),
+                "live_samples": profile.live_samples,
+                "live_mb": mb(live),
+                "allocated_mb": mb(profile.bytes(horizon_threads::profile::State::Alloc)),
+                "by_thread": by_thread,
+                "by_function": by_function,
+                "stacks": top_stacks,
+            }))
+        }
+        _ => Err("use: heap-live start [KIB] | report [TOP] [DEPTH] | stop".into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn heap_live_command(_: &[&str]) -> horizon_client::Result<Value> {
+    Err("heap-live samples the heap on Linux only".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{biggest, flatten_report, unattributed};

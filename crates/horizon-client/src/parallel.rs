@@ -281,9 +281,19 @@ pub fn lanes() -> usize {
     }
 }
 
+static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+/// Has each of the tick's helper threads give back the memory its heap holds free (it never asks
+/// `horizon_threads::release_asked`): after a world was left. Blocks until they did; nothing when
+/// the pool never started.
+pub fn release_helpers() {
+    if let Some(pool) = POOL.get() {
+        pool.broadcast(|_| horizon_threads::release_free_memory());
+    }
+}
+
 /// The pool: one thread fewer than a phase's lanes (the server thread takes parts too).
 fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         log::info!("Horizon: starting the tick's helper threads");
         rayon::ThreadPoolBuilder::new()

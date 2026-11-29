@@ -305,6 +305,19 @@ thread_local! {
 
 const CACHE_LIMIT: usize = 1 << 16;
 
+/// Empties this thread's caches: run where a thread gives memory back (`horizon_threads::on_release`),
+/// so a left world's columns and lattice corners do not stay on every pool thread.
+pub fn clear_thread_caches() {
+    CACHES.with(|c| *c.borrow_mut() = IntMap::default());
+}
+
+/// This thread's cached generators (each one's maps), for tests.
+pub fn thread_cache_count() -> usize {
+    CACHES.with(|c| c.borrow().len())
+}
+
+static REGISTER: std::sync::Once = std::sync::Once::new();
+
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The biome side of a generator: the lookup, the resolver and the blend.
@@ -349,6 +362,7 @@ impl BiomeBlend {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Caches) -> R) -> R {
+        REGISTER.call_once(|| horizon_threads::on_release(clear_thread_caches));
         CACHES.with(|c| {
             let mut all = c.borrow_mut();
             if all.len() > 8 && !all.contains_key(&self.id) {
