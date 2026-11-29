@@ -246,5 +246,10 @@ mod tests {
         assert!(mesh.contains(&per_block), "cube_mesh.wgsl: {per_block}");
         assert!(mesh.contains(&unknown), "cube_mesh.wgsl: {unknown}");
         assert!(far.contains(&per_block), "cube_far.wgsl: {per_block}");
+        // Far water's surface comes down to near still water's (the near mesher's height).
+        assert!(far.contains("const WATER_TOP_DROP: f32 = 1.0 / 9.0;"));
+        assert!((1.0 - crate::mesher::fluid::MAX_HEIGHT - 1.0 / 9.0).abs() < 1e-6);
+        let surface = include_str!("../gfx/surface_draw.wgsl");
+        assert!(surface.contains("st_y(st_frame.world.x + 1) - WATER_TOP_DROP"));
     }
 }

@@ -31,6 +31,11 @@ const WATER_LIGHT_PER_BLOCK: f32 = 1.0;
 // camera (1e-4: about a 7th of a pixel at 1080p), closing the cracks where water quads
 // meet. For Lyle to tune (0 turns it off).
 const WATER_SEAM_OVERLAP: f32 = 1e-4;
+// Still water's surface stands 8/9 of its block high (mesher/fluid.rs MAX_HEIGHT), and far
+// water on its block's top comes down as far: far water met near water a 1/9 step higher,
+// and through the step's undrawn side the floor showed as a hairline ring around the near
+// chunks (a test checks it against the near mesher; lod/water_depth.rs).
+const WATER_TOP_DROP: f32 = 1.0 / 9.0;
 // The packed sky light (level << 4, 0 to 14) `depth` blocks under the water's surface
 // (lod/water_depth.rs `underwater_sky`).
 fn cf_water_sky(depth: f32) -> u32 {
@@ -139,6 +144,9 @@ fn cf_quad_vertex(vertex: u32, node: u32) -> TerrainOut {
     if ((cf_materials[state * 32u] >> 2u) & 3u) != 0u && bottom < surface
         && position.y > surface {
         position.y = surface;
+    }
+    if dir == 1u && top == 0u && ((cf_materials[state * 32u] >> 2u) & 3u) != 0u {
+        position.y -= WATER_TOP_DROP;
     }
     let uv = vec2<f32>(av - u0, v1 - bv);
     // A fluid's top reaches a hair past its edges (WATER_SEAM_OVERLAP of its distance):

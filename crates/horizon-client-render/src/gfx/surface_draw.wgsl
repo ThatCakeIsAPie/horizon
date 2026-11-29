@@ -243,7 +243,8 @@ fn st_water_vertex(vertex: u32, slot: u32) -> TerrainOut {
     let width = f32(1u << level);
     let x0 = f32(col & 15u) * width;
     let z0 = f32(col >> 4u) * width;
-    let y = st_y(st_frame.world.x + 1);
+    // Still water's 8/9-high surface, as the far nodes' (cube_far.wgsl WATER_TOP_DROP).
+    let y = st_y(st_frame.world.x + 1) - WATER_TOP_DROP;
     let instance = st_instances[slot];
     let origin = vec3<f32>(bitcast<f32>(instance.x), 0.0, bitcast<f32>(instance.y));
     // A hair past its edges, as the far nodes' water (cube_far.wgsl WATER_SEAM_OVERLAP).
