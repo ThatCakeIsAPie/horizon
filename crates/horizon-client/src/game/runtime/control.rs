@@ -663,6 +663,30 @@ impl Game<'_> {
                 std::thread::sleep(Duration::from_millis(millis));
                 ok()
             }
+            // `cubegen`: the owner level's cube generation counters (cubes the
+            // generator made and populations run, mean times), to tell terrain
+            // read from disk from terrain made (bl/pregen's probes).
+            "cubegen" => {
+                self.require_world()?;
+                let stats = |g: &Self| {
+                    g.save.cubic.get().map_or(serde_json::Value::Null, |l| {
+                        let s = l.population_stats();
+                        json!({
+                            "generated": s.generated,
+                            "generate_us": s.generate_micros,
+                            "populations": s.populations,
+                            "populate_us": s.populate_micros,
+                        })
+                    })
+                };
+                Ok(Some(if let Some(server) = &self.integrated {
+                    server
+                        .call(move |g| g.in_owner_level(|g| stats(g)))
+                        .ok_or(super::integrated::NO_ANSWER)?
+                } else {
+                    stats(self)
+                }))
+            }
             "simulation" => {
                 self.require_world()?;
                 // `simulation blocks X1 Y1 Z1 X2 Y2 Z2`: the server's own blocks in a box. `blocks` reads this

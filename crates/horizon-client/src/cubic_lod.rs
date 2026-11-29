@@ -398,6 +398,13 @@ impl CubicLodSampler {
         self.cache.as_ref()
     }
 
+    /// Waits (at most `limit`) until the far writer has stored or passed
+    /// over every node this sampler and its forks handed it (pregeneration
+    /// builds a level from the one under it); whether it has.
+    pub fn settle_writes(&self, limit: std::time::Duration) -> bool {
+        self.keeper.as_ref().is_none_or(|k| k.settle(limit))
+    }
+
     /// The far generator on the renderer's device and queue (levels 2 and up
     /// then generate there, and the renderer can mesh and draw the nodes
     /// without reading them back). Without compute shaders there it stays
@@ -870,6 +877,10 @@ pub struct Keeper {
     tx: Option<std::sync::mpsc::SyncSender<Queued>>,
     thread: Option<std::thread::JoinHandle<()>>,
     dropped: std::sync::atomic::AtomicU64,
+    /// Nodes handed to the thread, and those it has done with (stored or
+    /// passed over): [`Self::settle`] waits for the second to reach the first.
+    sent: std::sync::atomic::AtomicU64,
+    done: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A node for the writer: the node, the cache's cursor when its building
@@ -902,6 +913,8 @@ impl Keeper {
         mut work: impl FnMut(Vec<Queued>) + Send + 'static,
     ) -> Option<Arc<Self>> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(queue);
+        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finished = done.clone();
         let thread = std::thread::Builder::new()
             .name("Cube far writer".into())
             .spawn(move || {
@@ -914,7 +927,9 @@ impl Keeper {
                     {
                         batch.push(next);
                     }
+                    let n = batch.len() as u64;
                     work(batch);
+                    finished.fetch_add(n, std::sync::atomic::Ordering::Release);
                 }
             })
             .ok()?;
@@ -922,6 +937,8 @@ impl Keeper {
             tx: Some(tx),
             thread: Some(thread),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            sent: std::sync::atomic::AtomicU64::new(0),
+            done,
         }))
     }
 
@@ -942,12 +959,33 @@ impl Keeper {
         if !wait {
             return self.send(item);
         }
-        self.tx.as_ref().is_some_and(|tx| tx.send(item).is_ok())
+        let sent = self.tx.as_ref().is_some_and(|tx| tx.send(item).is_ok());
+        if sent {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        sent
+    }
+
+    /// Waits until the thread has done with every node handed to it so far
+    /// (at most `limit`); whether it has.
+    pub fn settle(&self, limit: std::time::Duration) -> bool {
+        use std::sync::atomic::Ordering;
+        let until = std::time::Instant::now() + limit;
+        let target = self.sent.load(Ordering::Acquire);
+        while self.done.load(Ordering::Acquire) < target {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
     }
 
     fn send(&self, item: Queued) -> bool {
         let sent = self.tx.as_ref().is_some_and(|tx| tx.try_send(item).is_ok());
-        if !sent {
+        if sent {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
             let n = self
                 .dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1677,6 +1715,24 @@ mod tests {
             .collect();
         keep_batch(&cache, 0, &kind, batch);
         assert!(!cache.contains(other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_waits_for_every_node_handed_over_including_passed_over_ones() {
+        let dir = scratch("settle");
+        let cache = Arc::new(CubeLodCache::open_with_cap(&dir, "t", 0).unwrap());
+        let keeper = Keeper::start(cache.clone(), 0, Vec::new()).unwrap();
+        let parent = CubeKey::new(3, 0, 0, 0);
+        for child in parent.children() {
+            assert!(keeper.send_or_wait((dense(child, 1), cache.cursor(), false), true));
+        }
+        assert!(keeper.settle(std::time::Duration::from_secs(30)));
+        assert!(parent.children().iter().all(|&c| cache.contains(c)));
+        assert!(cache.contains(parent), "the writer built the parent before settling");
+        // Nothing handed over since: settles at once.
+        assert!(keeper.settle(std::time::Duration::ZERO));
+        drop(keeper);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -51,6 +51,8 @@ pub const FEATURE_UP: i32 = 32;
 const CEILING_WALK: i32 = 32;
 /// Cube rows (along Z) of a strip: flushed to disk before the next.
 const STRIP_ROWS: i32 = 4;
+/// The longest the far build waits for the writer between two levels.
+const SETTLE: Duration = Duration::from_secs(120);
 
 /// Whether a level of world type `kind` (`None`: not cubic) is pregenerated
 /// by this cube sweep. A Hybrid world's terrain is vanilla's band of
@@ -916,7 +918,6 @@ fn far(
         progress.far_level.store(i as u64 + 1, Relaxed);
         let keys: Vec<CubeKey> = levels[usize::from(l)].iter().copied().collect();
         let next = AtomicUsize::new(0);
-        let stored = Mutex::new(Vec::with_capacity(keys.len()));
         let work = |s: &mut CubicLodSampler| {
             if request.background {
                 horizon_threads::idle_current();
@@ -937,7 +938,6 @@ fn far(
                 }
                 if got {
                     built.fetch_add(1, Relaxed);
-                    stored.lock().unwrap().push(key);
                 } else if class(key) == NodeClass::Mixed {
                     // (A rock node may have nothing to draw.)
                     failed.fetch_add(1, Relaxed);
@@ -955,13 +955,9 @@ fn far(
             break;
         }
         // The next level is built of this one's nodes: wait for the writer
-        // to store them (it queues them; nothing is dropped).
-        if let Some(cache) = sampler.far_cache() {
-            let stored = stored.into_inner().unwrap();
-            let until = Instant::now() + Duration::from_secs(60);
-            while Instant::now() < until && !stored.iter().all(|&k| cache.contains(k)) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        // to have stored them (it queues them; nothing is dropped).
+        if !sampler.settle_writes(SETTLE) {
+            log::warn!("Horizon: pregeneration: the far writer is slow at level {l}");
         }
     }
     report.far_nodes = built.load(Relaxed);
