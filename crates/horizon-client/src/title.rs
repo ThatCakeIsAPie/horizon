@@ -2690,9 +2690,16 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     /// point under the cursor. Whether it did.
     pub fn right_click(&mut self, x: f32, y: f32, size: (f32, f32)) -> bool {
         match &mut self.mode {
-            Mode::CreateCubic { cubic, .. } => cubic_customize::right_click(cubic, (x, y), size),
+            Mode::CreateCubic { cubic, .. } => {
+                cubic_customize::right_click(cubic, (x, y), (size.0.ceil(), size.1.ceil()))
+            }
             _ => false,
         }
+    }
+    /// The Cubic Chunks Customization screen is open (its curves take a
+    /// right press).
+    pub fn on_cubic_customize(&self) -> bool {
+        matches!(self.mode, Mode::CreateCubic { .. })
     }
 
     /// The action and whether to play `AbstractWidget.playButtonClickSound`.

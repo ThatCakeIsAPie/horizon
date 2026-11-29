@@ -906,24 +906,30 @@ fn the_size_spline_is_a_drag_curve() {
     };
     let p = at(&c, c.points[1]);
     super::curve::press(&mut s, spline, &c, BOX, p);
-    super::curve::drag(&mut s, &curve_at(&s, spline), BOX, (BOX.2, p.1));
+    let held = curve_at(&s, spline);
+    super::curve::drag(&mut s, &held, BOX, (BOX.2, p.1));
     assert_eq!(sizes(&s), [5.0, 12.0, 12.0, 25.0]);
-    super::curve::drag(&mut s, &curve_at(&s, spline), BOX, (at(&c, (9.0, 0.35)).0, at(&c, (9.0, 0.35)).1));
+    let held = curve_at(&s, spline);
+    super::curve::drag(&mut s, &held, BOX, at(&c, (9.0, 0.35)));
     near(points(&s)[1].y, 9.0);
     near(points(&s)[1].v, 0.35);
-    super::curve::release(&mut s, Some(&curve_at(&s, spline)));
+    let held = curve_at(&s, spline);
+    super::curve::release(&mut s, Some(&held));
     assert_eq!(points(&s).len(), 4);
     // A press away from the points adds one there, in order.
     let c = curve_at(&s, spline);
     super::curve::press(&mut s, spline, &c, BOX, at(&c, (18.0, 0.8)));
-    super::curve::release(&mut s, Some(&curve_at(&s, spline)));
+    let held = curve_at(&s, spline);
+    super::curve::release(&mut s, Some(&held));
     assert_eq!(sizes(&s), [5.0, 9.0, 12.0, 18.0, 25.0]);
     near(points(&s)[3].v, 0.8);
     // Dragging a point well off the box deletes it on release.
     let c = curve_at(&s, spline);
     super::curve::press(&mut s, spline, &c, BOX, at(&c, c.points[3]));
-    super::curve::drag(&mut s, &curve_at(&s, spline), BOX, (150.0, 200.0));
-    super::curve::release(&mut s, Some(&curve_at(&s, spline)));
+    let held = curve_at(&s, spline);
+    super::curve::drag(&mut s, &held, BOX, (150.0, 200.0));
+    let held = curve_at(&s, spline);
+    super::curve::release(&mut s, Some(&held));
     assert_eq!(sizes(&s), [5.0, 9.0, 12.0, 25.0]);
     // A right press deletes one, but two stay.
     for _ in 0..4 {
