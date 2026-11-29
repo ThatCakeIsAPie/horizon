@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The map's height on the page, GUI pixels (its width is the page's column).
-pub(super) const HEIGHT: f32 = 180.0;
+pub(super) const HEIGHT: f32 = 160.0;
 /// The zoom a place button shows its place at (a region of a few tens of kilometres).
 pub(super) const PLACE_ZOOM: f64 = 9.0;
 /// Zoom levels one wheel step moves.

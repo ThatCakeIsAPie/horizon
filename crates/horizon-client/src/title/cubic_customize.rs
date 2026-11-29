@@ -3048,7 +3048,7 @@ mod tests {
         // lands on the last set's switch.
         let (top, bottom, left) = list_area(&s, SIZE);
         assert!(content_height(&page(&s)) > 3.0 * (bottom - top));
-        wheel(&mut s, -1000.0, (240.0, 100.0), SIZE);
+        wheel(&mut s, -1000.0, (2.0, 100.0), SIZE);
         assert!(s.scroll.amount > 0.0);
         let at = switch_of("minecraft:strongholds");
         let (x, y, _, h) = absolute(
@@ -3348,13 +3348,13 @@ mod tests {
             .find(|w| w.item.kind == Kind::Field(n))
             .unwrap();
         // The page is taller than the list: scroll the box into the middle of it.
-        wheel(state, 1000.0, (240.0, 100.0), SIZE);
+        wheel(state, 1000.0, (2.0, 100.0), SIZE);
         for _ in 0..100 {
             let (_, y, _, h) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
             if y + h <= bottom {
                 break;
             }
-            wheel(state, -1.0, (240.0, 100.0), SIZE);
+            wheel(state, -1.0, (2.0, 100.0), SIZE);
         }
         let (x, y, w, h) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
         assert!(y >= top && y + h <= bottom, "box {n} is in view");
@@ -3954,7 +3954,7 @@ mod tests {
         // The credits scroll, and the screen's Done and Cancel still work.
         let (top, bottom, _) = list_area(&s, SIZE);
         assert!(content_height(&page(&s)) > bottom - top);
-        wheel(&mut s, -1000.0, (240.0, 100.0), SIZE);
+        wheel(&mut s, -1000.0, (2.0, 100.0), SIZE);
         assert!(s.scroll.amount > 0.0);
         assert!(done_enabled(&s));
         // Escape closes the credits first, then the screen.
