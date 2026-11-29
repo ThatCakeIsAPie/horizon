@@ -1051,10 +1051,30 @@ mod tests {
                     state: MAX_STATE - u32::from(dir),
                     biome: 255 - dir,
                     top: [0, 1, 63, 64, 200, 255][usize::from(dir)],
-                    wet: 0,
+                    wet: [0, 1, 7, 11, 15, 2][usize::from(dir)],
                 };
                 assert_eq!(Quad::unpack(q.pack()), q);
             }
+        }
+        // The wet code (the light under water) round-trips every value, with every
+        // other field full.
+        for wet in 0..16u8 {
+            let q = Quad {
+                x: 15,
+                y: 15,
+                z: 15,
+                w: 16,
+                h: 16,
+                dir: 5,
+                shaded: true,
+                overlay: 1,
+                dim: true,
+                state: MAX_STATE,
+                biome: 255,
+                top: 255,
+                wet,
+            };
+            assert_eq!(Quad::unpack(q.pack()), q);
         }
         // Fields do not overlap: setting one changes only its bits.
         let base = Quad {
@@ -1080,6 +1100,8 @@ mod tests {
         assert_eq!(Quad { top: 63, ..base }.pack(), [63 << 26, 0]);
         assert_eq!(Quad { top: 192, ..base }.pack(), [0, 3 << 25]);
         assert_eq!(Quad { top: 255, ..base }.pack(), [63 << 26, 3 << 25]);
+        // The wet code is word 1's bits 27..30.
+        assert_eq!(Quad { wet: 15, ..base }.pack(), [0, 15 << 27]);
         let full = Quad {
             x: 15,
             y: 15,
@@ -1996,7 +2018,8 @@ mod tests {
     #[test]
     fn far_sea_tops_meet_across_piece_edges_with_no_gap() {
         let table = earth_table();
-        let sea = 62;
+        // On the level-2 pieces' top: their top voxels hold the sea's top (sea_top).
+        let sea = 64;
         let style = |state: BlockStateId, biome: u16, d: Direction| {
             let dir = Direction::ALL.iter().position(|&x| x == d).unwrap();
             let Some(record) = table.record(state.0) else {
@@ -2019,7 +2042,7 @@ mod tests {
                 v(
                     if bottom < floor {
                         SAND
-                    } else if bottom < sea {
+                    } else if bottom + scale <= sea {
                         WATER
                     } else {
                         AIR
