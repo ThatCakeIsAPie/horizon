@@ -550,6 +550,10 @@ impl EarthGenerator {
                 _ => self.bands[band_index(i64::from(lo) + i64::from(step / 2))],
             };
         }
+        // Moss and lichen ground is a mix too: from voxels this wide its main top, not the column's pick.
+        if step >= super::cover::MOSS_FAR_FROM_STEP && matches!(kind, SurfaceKind::Moss(_)) {
+            return self.block_for(y, s, SurfaceKind::Moss(super::cover::MOSS_FAR));
+        }
         self.block_for(y, s, kind)
     }
 
