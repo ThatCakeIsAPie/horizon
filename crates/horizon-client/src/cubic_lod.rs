@@ -1721,7 +1721,7 @@ mod tests {
     #[test]
     fn settle_waits_for_every_node_handed_over_including_passed_over_ones() {
         let dir = scratch("settle");
-        let cache = Arc::new(CubeLodCache::open_with_cap(&dir, "t", 0).unwrap());
+        let cache = CubeLodCache::open_with_cap(&dir, "t", 0).unwrap();
         let keeper = Keeper::start(cache.clone(), 0, Vec::new()).unwrap();
         let parent = CubeKey::new(3, 0, 0, 0);
         for child in parent.children() {
