@@ -791,10 +791,16 @@ pub fn far_keys(
         vec![BTreeSet::new(); usize::from(crate::lod::cube::MAX_CUBE_LEVEL) + 1];
     let mut stack: Vec<CubeKey> = wanted.into_iter().collect();
     while let Some(key) = stack.pop() {
-        if !levels[usize::from(key.level)].insert(key) {
+        if levels[usize::from(key.level)].contains(&key) {
             continue;
         }
-        if key.level >= 2 && meets(key, min, max) && class(key) == NodeClass::Mixed {
+        let c = class(key);
+        // Proven air: the far view draws nothing there.
+        if c == NodeClass::Air {
+            continue;
+        }
+        levels[usize::from(key.level)].insert(key);
+        if key.level >= 2 && meets(key, min, max) && c == NodeClass::Mixed {
             stack.extend(key.children());
         }
     }
@@ -932,7 +938,8 @@ fn far(
                 if got {
                     built.fetch_add(1, Relaxed);
                     stored.lock().unwrap().push(key);
-                } else {
+                } else if class(key) == NodeClass::Mixed {
+                    // (A rock node may have nothing to draw.)
                     failed.fetch_add(1, Relaxed);
                 }
                 progress.tick(Phase::Far, 1);

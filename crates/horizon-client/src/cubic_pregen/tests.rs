@@ -152,10 +152,12 @@ fn far_keys_reach_down_to_level_1_over_the_saved_cubes_only() {
     assert!(levels[0].is_empty());
     assert!(!levels[1].contains(&CubeKey::new(1, 7, 7, 7)));
     assert_eq!(levels[3].len(), 8);
-    // A proven air or rock node is not expanded.
-    let levels = far_keys([root], min, max, &|_| NodeClass::Air);
+    // A proven rock node is kept but not expanded; proven air is left out.
+    let levels = far_keys([root], min, max, &|_| NodeClass::Rock);
     assert_eq!(levels[4].len(), 1);
     assert!(levels[3].is_empty());
+    let levels = far_keys([root], min, max, &|_| NodeClass::Air);
+    assert!(levels.iter().all(|l| l.is_empty()));
 }
 
 #[test]

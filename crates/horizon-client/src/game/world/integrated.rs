@@ -1123,7 +1123,11 @@ impl Game<'_> {
         view.finish(Stage::LoadInitialChunks);
         // Pregenerate Spawn (a new cubic world): terrain and far view saved
         // before the player drops in.
-        if launch.create.as_ref().is_some_and(|c| c.pregen_spawn()) {
+        // `HORIZON_PREGEN_SPAWN=1` runs it on any cubic world opened (hidden
+        // test games, which open a prepared folder rather than Create World).
+        if launch.create.as_ref().is_some_and(|c| c.pregen_spawn())
+            || std::env::var_os("HORIZON_PREGEN_SPAWN").is_some_and(|v| v == "1")
+        {
             startup::time("server.pregen_spawn", || self.pregen_spawn(view));
         }
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
