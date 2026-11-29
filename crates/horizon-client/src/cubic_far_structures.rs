@@ -660,7 +660,7 @@ fn search(inner: &Inner) {
             }
             if let Some(sketch) = sketch(inner, start) {
                 static SAID: AtomicUsize = AtomicUsize::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
                     let b = start.bounding_box;
                     log::info!(
                         "Horizon: far {} sketched at {:?}",
