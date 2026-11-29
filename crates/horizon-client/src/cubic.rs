@@ -557,6 +557,10 @@ impl CubicLevel {
         wg: Generation,
     ) -> Result<Arc<Self>, String> {
         let wg = Arc::new(wg);
+        // Altitude flight proves the ground under a flying player with this generator.
+        if let Some(air) = registry.default_state("minecraft:air") {
+            crate::altitude_flight::set_prover(&wg.generator, air.0);
+        }
         let io = Arc::new(CubeIo {
             store: CubeStore::new(level_dir),
             pending: Mutex::default(),

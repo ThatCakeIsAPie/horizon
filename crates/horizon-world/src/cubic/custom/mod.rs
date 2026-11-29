@@ -605,6 +605,14 @@ impl CustomCubicGenerator {
             .map_or(BoxClass::Mixed, |t| t.classify_box(min, max))
     }
 
+    /// [`Self::uniform_block`] that never waits: an Earth world's tiles not in yet prove nothing.
+    pub fn uniform_block_now(&self, min: [i32; 3], max: [i32; 3]) -> Option<u32> {
+        if let Kind::Heightmap(e) = &self.kind {
+            return e.fill_block(e.classify_box(min, max).ok()?);
+        }
+        self.bounded(min, max)?.uniform_block(min, max)
+    }
+
     /// The one block that all of `min..=max` is after density and replacers
     /// (no carvers, no population), when the bounds prove it; `None` if not.
     pub fn uniform_block(&self, min: [i32; 3], max: [i32; 3]) -> Option<u32> {

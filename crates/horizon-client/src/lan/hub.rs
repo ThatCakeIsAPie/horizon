@@ -4823,6 +4823,18 @@ impl Hub {
                 // shouldCheckPlayerMovement (never the single-player owner).
                 if !owner && check && (!g.fall_flying || elytra_check) {
                     let limit = if g.fall_flying { 300.0 } else { 100.0 };
+                    // Altitude flight: the allowance grows with the scale the client flies at, from
+                    // the same ground (crate::altitude_flight).
+                    let scale = if g.abilities.flying && ctx.world.shape.cubic {
+                        crate::altitude_flight::scale_over(ctx.world, g.position)
+                    } else {
+                        1.0
+                    };
+                    let limit = if scale > 1.0 {
+                        crate::altitude_flight::allowed_move_squared(limit, scale)
+                    } else {
+                        limit
+                    };
                     // `movedDist - expectedDist` (getDeltaMovement): the velocity
                     // the server last simulated for the guest is expected
                     // movement, not a violation — a landing glide keeps its speed.
