@@ -1268,6 +1268,21 @@ impl Loading {
                     }
                 }
             }
+            // A right press deletes a point of a Customize screen curve.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
+                if let Some(title) = &mut self.menu.title {
+                    title.right_click(
+                        self.menu.cursor.0,
+                        self.menu.cursor.1,
+                        (batch.width, batch.height),
+                    );
+                }
+            }
             // AbstractSelectionList.mouseClicked: a world row takes a click
             // of any button, so the middle one selects it without joining.
             WindowEvent::MouseInput {

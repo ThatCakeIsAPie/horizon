@@ -65,6 +65,7 @@ pub mod biomes;
 pub mod bounds;
 pub mod carvers;
 pub mod climate_biomes;
+pub mod curves;
 pub mod density;
 pub mod flat;
 pub mod populate;
@@ -145,7 +146,9 @@ impl CustomCubicGenerator {
             .iter()
             .map(|r| r.biome_filter().cloned())
             .collect();
-        let blend = BiomeBlend::new(columns, BiomeResolver::new(blocks, filters));
+        let curves = curves::TerrainCurves::new(settings);
+        let blend = BiomeBlend::new(columns, BiomeResolver::new(blocks, filters))
+            .with_curves(curves.clone());
         let sea_level = settings
             .replacers
             .iter()
@@ -168,7 +171,7 @@ impl CustomCubicGenerator {
                     settings.noise_sample_size_y,
                     settings.noise_sample_size_z,
                 ],
-                bound: DensityBound::new(&noise),
+                bound: DensityBound::new(&noise).with_curves(&curves),
                 noise,
                 blend,
                 replacers: Replacers::new(seed, &settings.replacers, registry)?,

@@ -225,6 +225,10 @@ pub fn far_setup(level: &CubicLevel, registry: &BlockRegistry) -> Option<FarSetu
             height_variation: i.height_variation,
         })
         .collect();
+    // The terrain curves shape the far columns as they do the generator's.
+    let curve_words = wg.settings.as_ref().map_or_else(Vec::new, |s| {
+        horizon_world::cubic::custom::curves::TerrainCurves::new(s).gpu_words()
+    });
     let mut gpu_biomes = None;
     let columns: ColumnFn = match (
         &wg.climate,
@@ -256,8 +260,12 @@ pub fn far_setup(level: &CubicLevel, registry: &BlockRegistry) -> Option<FarSetu
                 .overworld_climate(wg.seed)
                 .ok()
                 .and_then(|c| ClimateNoises::from_router(c.router, &c.compiler))
-                .and_then(|noises| BiomeGenParams::new(noises, &index, terrain.clone()));
-            Arc::new(CpuBiomes::new(climate.climate().clone(), index, terrain)).column_fn()
+                .and_then(|noises| BiomeGenParams::new(noises, &index, terrain.clone()))
+                .map(|p| p.with_curves(&curve_words));
+            Arc::new(
+                CpuBiomes::new(climate.climate().clone(), index, terrain).with_curves(&curve_words),
+            )
+            .column_fn()
         }
         _ => generator_columns(wg.clone(), biomes.clone()),
     };

@@ -563,19 +563,49 @@ fn the_mode_cycles_and_each_shows_its_own_fields() {
     );
 }
 
+/// Curve widget `index`'s curve as the page shows it.
+fn curve_at(s: &State, index: usize) -> std::rc::Rc<super::curve::Curve> {
+    let page = pg(s);
+    match page.widgets[index].item.kind {
+        Kind::Curve(n) => page.curves[n].clone(),
+        _ => panic!("{:?} is a curve", page.widgets[index].item.label),
+    }
+}
+/// Writes curve widget `index`'s points as a drag does.
+fn set_curve(s: &mut State, index: usize, pts: Vec<(f64, f64)>) {
+    assert!(enabled_of(s, index), "{:?} is greyed", label_of(s, index));
+    let c = curve_at(s, index);
+    (c.set)(s, pts);
+}
+/// The box a test drags in (on the screen).
+const BOX: (f32, f32, f32, f32) = (0.0, 0.0, 300.0, 84.0);
+
 #[test]
-fn shape_and_intensity_are_tier_ones_and_show_hundredths() {
+fn shape_is_a_drag_curve_and_intensity_shows_hundredths() {
     let mut s = with_ores(CubicKind::Custom, known());
     open(&mut s);
-    let shape = ore(&s, 2, "Shape: ");
-    assert_eq!(label_of(&s, shape), "Shape: Flat");
-    tap(&mut s, shape);
-    assert_eq!(ores_of(&s).ores[2].rich.shape, Shape::Triangle);
-    tap(&mut s, shape);
-    assert_eq!(ores_of(&s).ores[2].rich.shape, Shape::Bell);
-    assert_eq!(label_of(&s, shape), "Shape: Bell");
-    tap(&mut s, shape);
-    assert_eq!(ores_of(&s).ores[2].rich.shape, Shape::Flat);
+    let shape = ore(&s, 2, "Shape");
+    let c = curve_at(&s, shape);
+    // A flat shape shows as a flat line over the band.
+    assert!(c.points.len() == 2 && c.points.iter().all(|p| p.1 == 1.0));
+    // Dragging makes the shape its curve, which saves and loads.
+    let (lo, hi) = (c.points[0].0, c.points[1].0);
+    set_curve(&mut s, shape, vec![(lo, 0.2), ((lo + hi) / 2.0, 1.0), (hi, 0.0)]);
+    let r = ores_of(&s).ores[2].rich.clone();
+    assert_eq!(r.shape, Shape::Curve);
+    assert_eq!(r.curve.as_ref().unwrap().0.len(), 3);
+    assert_eq!(curve_at(&s, ore(&s, 2, "Shape")).points.len(), 3);
+    assert_eq!(
+        CustomGeneratorSettings::from_json(&s.json()).unwrap(),
+        s.settings
+    );
+    // Its Reset, the button before the box, puts a shape back.
+    let reset = ore(&s, 2, "Shape") - 1;
+    assert_eq!(label_of(&s, reset), "Reset");
+    tap(&mut s, reset);
+    let r = ores_of(&s).ores[2].rich.clone();
+    assert_ne!(r.shape, Shape::Curve);
+    assert!(r.curve.is_none());
     let intensity = ore(&s, 2, "Intensity: ");
     assert_eq!(label_of(&s, intensity), "Intensity: 1.00");
     drag(&mut s, intensity, Mapping::Cubic { max: 32.0 }.pos(2.5));
@@ -594,7 +624,7 @@ fn a_tier_that_is_off_is_greyed_not_hidden() {
     let tier = |s: &State, n: &str| ore(s, 0, &format!("Tier {n}: "));
     assert_eq!(label_of(&s, tier(&s, "1")), "Tier 1: ON");
     assert_eq!(label_of(&s, tier(&s, "2")), "Tier 2: OFF");
-    let tier_one = ["Mode: ", "Shape: ", "Min Y: ", "Max Y: ", "Intensity: "];
+    let tier_one = ["Mode: ", "Shape", "Min Y: ", "Max Y: ", "Intensity: "];
     let tier_two = ["Rate: ", "Range: "];
     for p in tier_one {
         assert!(enabled_of(&s, ore(&s, 0, p)), "{p}");
@@ -819,9 +849,8 @@ fn the_meteor_switch_and_frequency_land_in_the_json() {
         "Buried depth: ",
         "Mix share: ",
         "Size floor: ",
-        "Add point",
+        "Size spline",
         "Add kind",
-        "Size: ",
         "Weight: ",
         "Ore: ",
         "Second: ",
@@ -861,47 +890,50 @@ fn meteor_diameters_keep_min_below_max() {
 }
 
 #[test]
-fn the_size_spline_has_a_row_a_point() {
+fn the_size_spline_is_a_drag_curve() {
     let mut s = meteor_state();
     let points = |s: &State| m(s).size_curve.0.clone();
     let sizes = |s: &State| points(s).iter().map(|p| p.y).collect::<Vec<_>>();
     assert_eq!(sizes(&s), [5.0, 7.0, 12.0, 25.0]);
-    // A point's size stops at its neighbours, so the curve stays sorted.
-    let second = met_nth(&s, "Size: ", 1);
-    assert_eq!(label_of(&s, second), "Size: 7");
-    drag(&mut s, second, at_int(25, 3, 25));
+    let spline = met(&s, "Size spline");
+    let c = curve_at(&s, spline);
+    assert_eq!(c.points.len(), 4);
+    // Pressing on the second point and dragging right: it stops at the third,
+    // so the curve stays sorted.
+    let at = |c: &super::curve::Curve, p: (f64, f64)| {
+        let (px, py, pw, ph) = (BOX.0 + 4.0, BOX.1 + 4.0, BOX.2 - 8.0, BOX.3 - 8.0);
+        (px + c.x.pos(p.0) * pw, py + ph - c.y.pos(p.1) * ph)
+    };
+    let p = at(&c, c.points[1]);
+    super::curve::press(&mut s, spline, &c, BOX, p);
+    super::curve::drag(&mut s, &curve_at(&s, spline), BOX, (BOX.2, p.1));
     assert_eq!(sizes(&s), [5.0, 12.0, 12.0, 25.0]);
-    drag(&mut s, second, at_int(3, 3, 25));
-    assert_eq!(sizes(&s), [5.0, 5.0, 12.0, 25.0]);
-    drag(&mut s, second, at_int(9, 3, 25));
-    assert_eq!(sizes(&s), [5.0, 9.0, 12.0, 25.0]);
-    // Its weight is 0 to 1.
-    let weight = met_nth(&s, "Weight: ", 1);
-    drag(&mut s, weight, 0.35);
+    super::curve::drag(&mut s, &curve_at(&s, spline), BOX, (at(&c, (9.0, 0.35)).0, at(&c, (9.0, 0.35)).1));
+    near(points(&s)[1].y, 9.0);
     near(points(&s)[1].v, 0.35);
-    drag(&mut s, weight, 1.0);
-    assert_eq!(points(&s)[1].v, 1.0);
-    // Add point appends one past the last, sorted.
-    let at = met(&s, "Add point");
-    tap(&mut s, at);
-    assert_eq!(points(&s).len(), 5);
-    assert!(sizes(&s).windows(2).all(|w| w[0] <= w[1]));
-    assert_eq!(points(&s)[4].y, 25.0);
-    assert_eq!(points(&s)[4].v, 0.03);
-    // x deletes a point.
-    let at = met_nth(&s, "x", 0);
-    tap(&mut s, at);
-    assert_eq!(sizes(&s), [9.0, 12.0, 25.0, 25.0]);
-    // The last point cannot be deleted.
-    for _ in 0..3 {
-        let at = met_nth(&s, "x", 0);
-        tap(&mut s, at);
+    super::curve::release(&mut s, Some(&curve_at(&s, spline)));
+    assert_eq!(points(&s).len(), 4);
+    // A press away from the points adds one there, in order.
+    let c = curve_at(&s, spline);
+    super::curve::press(&mut s, spline, &c, BOX, at(&c, (18.0, 0.8)));
+    super::curve::release(&mut s, Some(&curve_at(&s, spline)));
+    assert_eq!(sizes(&s), [5.0, 9.0, 12.0, 18.0, 25.0]);
+    near(points(&s)[3].v, 0.8);
+    // Dragging a point well off the box deletes it on release.
+    let c = curve_at(&s, spline);
+    super::curve::press(&mut s, spline, &c, BOX, at(&c, c.points[3]));
+    super::curve::drag(&mut s, &curve_at(&s, spline), BOX, (150.0, 200.0));
+    super::curve::release(&mut s, Some(&curve_at(&s, spline)));
+    assert_eq!(sizes(&s), [5.0, 9.0, 12.0, 25.0]);
+    // A right press deletes one, but two stay.
+    for _ in 0..4 {
+        let c = curve_at(&s, spline);
+        super::curve::delete_at(&mut s, &c, BOX, at(&c, c.points[0]));
     }
-    assert_eq!(points(&s).len(), 1);
-    assert!(!enabled_of(&s, met_nth(&s, "x", 0)));
-    let at = met(&s, "Add point");
-    tap(&mut s, at);
     assert_eq!(points(&s).len(), 2);
+    // Reset, the button before the box: the default spline.
+    tap(&mut s, spline - 1);
+    assert_eq!(m(&s).size_curve, MeteorSettings::default().size_curve);
     // The floor.
     let floor = met(&s, "Size floor: ");
     drag(&mut s, floor, Mapping::Cubic { max: 1.0 }.pos(0.5));

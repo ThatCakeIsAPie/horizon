@@ -35,6 +35,7 @@ use horizon_world::cubic::custom::{
 };
 use std::{cell::RefCell, collections::BTreeSet, path::Path, rc::Rc};
 
+mod curve;
 mod earth;
 mod ores;
 
@@ -169,6 +170,8 @@ pub struct State {
     overlay: Overlay,
     /// The slider being dragged, by its place in the page's widgets.
     dragging: Option<usize>,
+    /// The curve point being dragged ([`curve`]).
+    curve_grab: Option<curve::Grab>,
     /// Block ids and biome ids with their names, for the pickers.
     blocks: Vec<String>,
     biomes: Vec<(String, String)>,
@@ -334,6 +337,7 @@ impl State {
             preview: cubic_preview::Preview::fresh(),
             overlay: Overlay::None,
             dragging: None,
+            curve_grab: None,
             blocks: blocks.into_iter().collect(),
             biomes,
         };
@@ -686,6 +690,8 @@ enum Kind {
     Slider(f32),
     /// Text box `n` of Earth's page.
     Field(usize),
+    /// Curve `n` of the page ([`curve`]).
+    Curve(usize),
 }
 struct Item {
     kind: Kind,
@@ -700,6 +706,8 @@ struct Widget {
 struct Page {
     widgets: Vec<Widget>,
     height: f32,
+    /// The page's curves, by [`Kind::Curve`].
+    curves: Vec<Rc<curve::Curve>>,
 }
 
 fn button(label: String, f: impl Fn(&mut State) + 'static) -> Item {
@@ -755,12 +763,14 @@ fn toggle(label: &str, on: bool, f: impl Fn(&mut State, bool) + 'static) -> Item
 struct Builder {
     widgets: Vec<Widget>,
     y: f32,
+    curves: Vec<Rc<curve::Curve>>,
 }
 impl Builder {
     fn new() -> Self {
         Self {
             widgets: Vec::new(),
             y: 0.0,
+            curves: Vec::new(),
         }
     }
     fn text(&mut self, kind: Kind, label: String) {
@@ -809,6 +819,7 @@ impl Builder {
         Page {
             widgets: self.widgets,
             height: self.y,
+            curves: self.curves,
         }
     }
 }
@@ -1141,65 +1152,41 @@ fn lakes_page(b: &mut Builder, state: &State) {
         );
     }
 }
-/// The `(y, value)` points of one of a lake's probability functions: a Y
-/// slider, a probability slider and a delete button each, then Add point.
+/// One of a lake's probability functions as a drag curve: probability by Y.
 fn function_rows(b: &mut Builder, lake: usize, main: bool, key: &str, f: &UserFunction) {
-    b.note(tr(key));
-    let y_map = Mapping::Linear {
-        min: -256.0,
-        max: 512.0,
-    };
-    let p_map = Mapping::Cubic { max: 1.0 };
-    for (p, point) in f.0.iter().enumerate() {
-        b.sized(
-            vec![
-                (
-                    124.0,
-                    number("horizon.cubic.point.y", y_map, point.y, move |st, v| {
-                        let y = v.round();
-                        st.edit(|c| point_mut(c, lake, main, p, |pt| pt.y = y));
-                    }),
-                ),
-                (
-                    124.0,
-                    number_shown(
-                        "horizon.cubic.point.value",
-                        p_map,
-                        point.v,
-                        format!("{}%", show((point.v * 10_000.0).round() / 100.0)),
-                        move |st, v| st.edit(|c| point_mut(c, lake, main, p, |pt| pt.v = v)),
-                    ),
-                ),
-                (
-                    24.0,
-                    button("x".into(), move |st| {
-                        st.edit(|c| {
-                            if let Some(f) = function_mut(c, lake, main)
-                                && p < f.0.len()
-                            {
-                                f.0.remove(p);
-                            }
-                        });
-                    }),
-                ),
-            ],
-            4.0,
-        );
-    }
-    b.row(vec![button(tr("horizon.cubic.point.add"), move |st| {
+    let points = f.0.iter().map(|p| (p.y, p.v)).collect();
+    let c = curve::Curve::new(
+        tr(key),
+        points,
+        Mapping::Linear {
+            min: -256.0,
+            max: 512.0,
+        },
+        Mapping::Cubic { max: 1.0 },
+        move |st, pts| {
+            st.edit(|c| {
+                if let Some(f) = function_mut(c, lake, main) {
+                    f.0 = pts.iter().map(|&(y, v)| UserFunctionPoint { y, v }).collect();
+                }
+            });
+        },
+    )
+    .steps(1.0, 0.0001)
+    .extended()
+    .shown(|y, v| format!("Y {}, {}%", show(y), show((v * 10_000.0).round() / 100.0)));
+    let reset = move |st: &mut State| {
         st.edit(|c| {
+            let d = LakeConfig::default();
             if let Some(f) = function_mut(c, lake, main) {
-                let last =
-                    f.0.last()
-                        .copied()
-                        .unwrap_or(UserFunctionPoint { y: 0.0, v: 0.0 });
-                f.0.push(UserFunctionPoint {
-                    y: last.y + 16.0,
-                    v: last.v,
-                });
+                *f = if main {
+                    d.main_probability
+                } else {
+                    d.surface_probability
+                };
             }
         });
-    })]);
+    };
+    b.curve(c, Some(Box::new(reset)), true);
 }
 fn function_mut(
     c: &mut CustomGeneratorSettings,
@@ -1213,18 +1200,6 @@ fn function_mut(
         &mut l.surface_probability
     })
 }
-fn point_mut(
-    c: &mut CustomGeneratorSettings,
-    lake: usize,
-    main: bool,
-    point: usize,
-    f: impl FnOnce(&mut UserFunctionPoint),
-) {
-    if let Some(p) = function_mut(c, lake, main).and_then(|f| f.0.get_mut(point)) {
-        f(p);
-    }
-}
-
 fn caves_page(b: &mut Builder, state: &State) {
     b.row(vec![button(tr("horizon.cubic.cave.add"), |st| {
         st.edit(|c| c.caves.push(CaveConfig::overworld()));
@@ -1601,6 +1576,7 @@ fn terrain_page(b: &mut Builder, state: &State) {
             },
         ),
     ]);
+    curve::terrain_curves(b, state);
     b.heading(tr("horizon.cubic.terrain.expected"));
     b.row(vec![
         toggle("horizon.cubic.terrain.lock", locked, |st, on| {
@@ -2058,6 +2034,13 @@ pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> 
         }
         (Kind::Button, Some(set)) => set(state, 0.0),
         (Kind::Field(n), _) => state.earth.focus = Some(n),
+        (Kind::Curve(n), _) => {
+            let Some(c) = widgets.curves.get(n).cloned() else {
+                return false;
+            };
+            let rect = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
+            curve::press(state, at, &c, rect, cursor);
+        }
         _ => return false,
     }
     true
@@ -2085,7 +2068,10 @@ fn widget_at(
     origin: (f32, f32),
 ) -> Option<(usize, &Widget)> {
     page.widgets.iter().enumerate().find(|(_, w)| {
-        matches!(w.item.kind, Kind::Button | Kind::Slider(_) | Kind::Field(_)) && {
+        matches!(
+            w.item.kind,
+            Kind::Button | Kind::Slider(_) | Kind::Field(_) | Kind::Curve(_)
+        ) && {
             let (x, y, wd, h) = absolute(w.rect, offset, origin);
             ui::hovered(cursor, x, y, wd, h)
         }
@@ -2126,6 +2112,30 @@ fn picker_click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> bool
     true
 }
 
+/// A right press on a curve deletes the point under the cursor.
+pub(super) fn right_click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> bool {
+    if !matches!(state.overlay, Overlay::None) {
+        return false;
+    }
+    settle(state, size);
+    let widgets = page(state);
+    let (top, bottom, left) = list_area(state, size);
+    if cursor.1 < top || cursor.1 >= bottom {
+        return false;
+    }
+    let offset = state.scroll.amount.trunc();
+    let Some((_, widget)) = widget_at(&widgets, offset, cursor, (left, top)) else {
+        return false;
+    };
+    let Kind::Curve(n) = widget.item.kind else {
+        return false;
+    };
+    let Some(c) = widgets.curves.get(n).cloned() else {
+        return false;
+    };
+    widget.item.enabled && curve::delete_at(state, &c, absolute(widget.rect, offset, (left, top)), cursor)
+}
+
 pub(super) fn drag(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
     match &mut state.overlay {
         Overlay::Picker(picker) => {
@@ -2148,6 +2158,13 @@ pub(super) fn drag(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
     let Some(widget) = widgets.widgets.get(at) else {
         return;
     };
+    if let Kind::Curve(n) = widget.item.kind {
+        if let Some(c) = widgets.curves.get(n).cloned() {
+            let rect = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
+            curve::drag(state, &c, rect, cursor);
+        }
+        return;
+    }
     let (x, _, wd, _) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
     if let Some(set) = widget.item.set.clone() {
         set(state, ui::slider_value(x, wd, cursor.0));
@@ -2157,6 +2174,17 @@ pub(super) fn release(state: &mut State) {
     state.scroll.release();
     if let Overlay::Picker(picker) = &mut state.overlay {
         picker.scroll.release();
+    }
+    if let Some(grab) = state.curve_grab {
+        let widgets = page(state);
+        let c = widgets
+            .widgets
+            .get(grab.widget)
+            .and_then(|w| match w.item.kind {
+                Kind::Curve(n) => widgets.curves.get(n).cloned(),
+                _ => None,
+            });
+        curve::release(state, c.as_deref());
     }
     if state.dragging.take().is_some() {
         // A dragged probability point may have passed its neighbour: the
@@ -2289,6 +2317,12 @@ pub(super) fn draw(
                     item.enabled,
                     hover,
                 );
+            }
+            Kind::Curve(n) => {
+                if let Some(c) = widgets.curves.get(n) {
+                    let grab = state.curve_grab.filter(|g| g.widget == at);
+                    curve::draw(batch, atlas, c, (x, y, wd, ht), grab, cursor, item.enabled);
+                }
             }
             Kind::Slider(pos) => {
                 ui::slider(

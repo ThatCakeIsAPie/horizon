@@ -709,6 +709,52 @@ impl UserFunction {
         }
     }
 
+    /// The value at `y` held flat past the first and last points (a drag
+    /// curve's reading; [`Self::get`] extrapolates CWG's way instead). 0 with
+    /// no point.
+    pub fn get_clamped(&self, y: f64) -> f64 {
+        let p = &self.0;
+        match p.len() {
+            0 => 0.0,
+            1 => p[0].v,
+            n => {
+                let y = y.clamp(p[0].y, p[n - 1].y);
+                let mut i = 1;
+                while i < n - 1 && y > p[i].y {
+                    i += 1;
+                }
+                let (a, b) = (p[i - 1], p[i]);
+                let d = b.y - a.y;
+                let t = if d == 0.0 { 0.0 } else { (y - a.y) / d };
+                a.v + t * (b.v - a.v)
+            }
+        }
+    }
+
+    /// The smallest and largest of [`Self::get_clamped`] over `[a, b]`.
+    pub fn range_clamped(&self, a: f64, b: f64) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut see = |y: f64| {
+            let v = self.get_clamped(y);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        };
+        see(a);
+        see(b);
+        for p in &self.0 {
+            if p.y > a && p.y < b {
+                see(p.y);
+            }
+        }
+        (lo, hi)
+    }
+
+    /// Whether every point is a finite number.
+    pub fn is_finite(&self) -> bool {
+        self.0.iter().all(|p| p.y.is_finite() && p.v.is_finite())
+    }
+
     /// The smallest and largest value over the real interval `[y0, y1]`
     /// (piecewise linear, so at the ends and the breakpoints inside).
     pub fn range(&self, y0: i32, y1: i32) -> (f64, f64) {
@@ -1660,6 +1706,20 @@ pub struct CustomGeneratorSettings {
     /// still generate first (as extra CWG ores); new presets leave them empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ore_gen: Option<crate::cubic::ores::OreGenSettings>,
+    /// Horizon extension (`terrainHeightCurve`): the terrain's base height
+    /// in blocks over the blended biome height
+    /// ([`super::curves`]). Left out, `heightFactor * h + heightOffset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain_height_curve: Option<UserFunction>,
+    /// Horizon extension (`terrainRoughnessCurve`): a multiplier on the
+    /// height variation over the blended biome height. Left out, 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain_roughness_curve: Option<UserFunction>,
+    /// Horizon extension (`terrainHillsCurve`): the height variation in
+    /// blocks over the blended biome height variation. Left out,
+    /// `heightVariationFactor * v + heightVariationOffset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain_hills_curve: Option<UserFunction>,
 }
 
 /// `ConversionUtils.VANILLA_DEPTH_NOISE_FACTOR`: `1024 / 125 / 8`.
@@ -1734,6 +1794,9 @@ impl Default for CustomGeneratorSettings {
             cube_areas: Vec::new(),
             version: LATEST_VERSION,
             ore_gen: None,
+            terrain_height_curve: None,
+            terrain_roughness_curve: None,
+            terrain_hills_curve: None,
         }
     }
 }
@@ -2205,6 +2268,24 @@ impl CustomGeneratorSettings {
 
     /// Checks the numbers a generator cannot work with.
     pub fn validate(&self) -> Result<(), String> {
+        for (name, curve) in [
+            ("terrainHeightCurve", &self.terrain_height_curve),
+            ("terrainRoughnessCurve", &self.terrain_roughness_curve),
+            ("terrainHillsCurve", &self.terrain_hills_curve),
+        ] {
+            if let Some(c) = curve {
+                if !c.is_finite() {
+                    return Err(format!("{name} has a point that is not a finite number"));
+                }
+                if c.0.len() > super::curves::MAX_CURVE_POINTS {
+                    return Err(format!(
+                        "{name} has {} points, at most {}",
+                        c.0.len(),
+                        super::curves::MAX_CURVE_POINTS
+                    ));
+                }
+            }
+        }
         for (name, t) in &self.structure_sets {
             let check = |field: &str, v: Option<i32>, range: std::ops::RangeInclusive<i32>| match v
             {

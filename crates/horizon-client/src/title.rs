@@ -2686,6 +2686,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         true
     }
 
+    /// A right press: on the Cubic Customize screen it deletes the curve
+    /// point under the cursor. Whether it did.
+    pub fn right_click(&mut self, x: f32, y: f32, size: (f32, f32)) -> bool {
+        match &mut self.mode {
+            Mode::CreateCubic { cubic, .. } => cubic_customize::right_click(cubic, (x, y), size),
+            _ => false,
+        }
+    }
+
     /// The action and whether to play `AbstractWidget.playButtonClickSound`.
     /// Navigation buttons can return `Action::None` while still sounding.
     pub fn click(&mut self, x: f32, y: f32, size: (f32, f32)) -> (Action, bool) {
