@@ -148,7 +148,22 @@ impl Game<'_> {
             (player.position.x.floor() as i32) >> 4,
             (player.position.z.floor() as i32) >> 4,
         );
-        if !self.streaming.is_lit(cx, cz) {
+        // A cubic level's player in space this process proved air goes on at once: nothing there
+        // will load (horizon_client::flight_hold::known_air).
+        let in_known_air = self.world.shape.cubic && edge_hold_on() && {
+            let half = f64::from(player.dimensions.width) / 2.0;
+            let height = f64::from(player.dimensions.height);
+            let p = player.position;
+            !horizon_client::flight_hold::touches_pending(
+                [p.x - half, p.y, p.z - half],
+                [p.x + half, p.y + height, p.z + half],
+                &mut |x, y, z| !horizon_client::flight_hold::known_air(x, y, z),
+            )
+        };
+        if in_known_air && !self.streaming.is_lit(cx, cz) {
+            horizon_client::flight_stats::KNOWN_AIR_TICKS.bump();
+        }
+        if !self.streaming.is_lit(cx, cz) && !in_known_air {
             // LocalPlayer.tick can wait for chunks, but Minecraft.tick still
             // calls sendChanges: rotations and the 20-tick position reminder
             // must continue, as well as moves into the unloaded area.
@@ -534,6 +549,9 @@ fn hold_at_loaded_edge(
     let high = low + (shape.height >> 4);
     let placeholders = remote.map(|r| &r.cubic_placeholders);
     let mut pending = |x: i32, y: i32, z: i32| {
+        if horizon_client::flight_hold::known_air(x, y, z) {
+            return false;
+        }
         if !(low..high).contains(&y) {
             return true;
         }

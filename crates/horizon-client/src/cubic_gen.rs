@@ -136,6 +136,11 @@ pub struct Generation {
     pub seed: i64,
     /// Whether and how a population's region can be proven to stay air ([`Generation::population_is_empty`]).
     pub air_proof: AirProof,
+    /// What [`Generation::population_is_empty`] learnt of each population column (Earth).
+    pub air_floors: AirFloors,
+    /// The populations proven empty lately: what a client in this process may fly into at once
+    /// ([`Generation::cube_known_air`]).
+    pub empty_populations: EmptyPopulations,
 }
 
 /// How far above the ground anything a population grows can reach, in blocks, with headroom: the tallest
@@ -165,6 +170,66 @@ impl AirProof {
         let value = serde_json::from_str::<serde_json::Value>(settings_json).ok();
         let enabled = !off && air.is_some() && value.as_ref().is_none_or(settings_allow_air_proof);
         Self { air, enabled }
+    }
+}
+
+/// Populations proven empty, kept (to [`EmptyPopulations::MAX`]) for [`Generation::cube_known_air`].
+#[derive(Default)]
+pub struct EmptyPopulations(std::sync::Mutex<std::collections::HashSet<(i32, i32, i32)>>);
+
+impl EmptyPopulations {
+    /// Populations kept before the set starts again.
+    const MAX: usize = 1 << 18;
+
+    pub fn add(&self, p: SectionPos) {
+        let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if set.len() >= Self::MAX {
+            set.clear();
+        }
+        set.insert((p.x, p.y, p.z));
+    }
+
+    /// Whether every population writing in cube `c` (`c - 1 ..= c` on each axis) is in the set.
+    pub fn covers(&self, c: SectionPos) -> bool {
+        let set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (0..8).all(|i| set.contains(&(c.x - (i & 1), c.y - (i >> 1 & 1), c.z - (i >> 2 & 1))))
+    }
+}
+
+/// Per population column, the lowest population proven empty and the highest proven not: with a proof
+/// that is monotone in height, everything above the first is empty and everything under the second is not.
+#[derive(Default)]
+pub struct AirFloors(std::sync::Mutex<std::collections::HashMap<(i32, i32), (i32, i32)>>);
+
+impl AirFloors {
+    /// Columns kept before the map starts again (a flight crosses ~3,000 an hour at 60 blocks/s).
+    const MAX: usize = 1 << 16;
+
+    /// What the column's answers so far prove of population `p`.
+    pub fn known(&self, p: SectionPos) -> Option<bool> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let &(empty_from, full_to) = map.get(&(p.x, p.z))?;
+        if p.y >= empty_from {
+            Some(true)
+        } else if p.y <= full_to {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Records that population `p` is (or is not) proven empty.
+    pub fn learn(&self, p: SectionPos, empty: bool) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= Self::MAX {
+            map.clear();
+        }
+        let e = map.entry((p.x, p.z)).or_insert((i32::MAX, i32::MIN));
+        if empty {
+            e.0 = e.0.min(p.y);
+        } else {
+            e.1 = e.1.max(p.y);
+        }
     }
 }
 
@@ -232,6 +297,8 @@ impl Generation {
                 earth: None,
                 seed,
                 air_proof: AirProof::new(&text, registry),
+                air_floors: AirFloors::default(),
+                empty_populations: EmptyPopulations::default(),
             });
         }
         if choice.kind == CubicKind::Earth {
@@ -329,6 +396,8 @@ impl Generation {
                 earth: Some(EarthParts { settings, tiles }),
                 seed,
                 air_proof: AirProof::new(&text, registry),
+                air_floors: AirFloors::default(),
+                empty_populations: EmptyPopulations::default(),
             });
         }
         let (settings, warnings) = CustomGeneratorSettings::from_json_with_warnings(&text)?;
@@ -387,23 +456,22 @@ impl Generation {
             earth: None,
             seed,
             air_proof: AirProof::new(&text, registry),
+            air_floors: AirFloors::default(),
+            empty_populations: EmptyPopulations::default(),
         })
     }
 
-    /// Whether the population of cube `p` runs: [`needs_population`] for the
-    /// world's kind, and in an Earth world whenever it has vegetation, ores or
-    /// structures.
-    /// Whether the population of cube `p` provably writes nothing, so it need not run (nor its cube be
-    /// recorded): its whole 2 x 2 x 2 region, and [`AIR_MARGIN_UP`] blocks under it and [`AIR_MARGIN_SIDE`]
-    /// around, is air by the generator's bounds, and no structure (grown by its reach and the margins)
-    /// touches it. A population plants only on ground inside its region and every other feature stands on
-    /// ground too, so above the margin there is nothing to plant on and nothing reaches up.
     /// This generation with the proven-air fast path on or off (tests compare the two).
     pub fn with_air_fast(mut self, on: bool) -> Self {
         self.air_proof.enabled &= on;
         self
     }
 
+    /// Whether the population of cube `p` provably writes nothing, so it need not run (nor its cube be
+    /// recorded): its whole 2 x 2 x 2 region, and [`AIR_MARGIN_UP`] blocks under it and [`AIR_MARGIN_SIDE`]
+    /// around, is air by the generator's bounds, and no structure (grown by its reach and the margins)
+    /// touches it. A population plants only on ground inside its region and every other feature stands on
+    /// ground too, so above the margin there is nothing to plant on and nothing reaches up.
     pub fn population_is_empty(&self, p: SectionPos) -> bool {
         let proof = self.air_proof;
         let (true, Some(air)) = (proof.enabled, proof.air) else {
@@ -413,7 +481,20 @@ impl Generation {
         let (x0, y0, z0) = (p.x * 16, p.y * 16, p.z * 16);
         let min = [x0 - AIR_MARGIN_SIDE, y0 - AIR_MARGIN_UP, z0 - AIR_MARGIN_SIDE];
         let max = [x0 + 31 + AIR_MARGIN_SIDE, y0 + 31, z0 + 31 + AIR_MARGIN_SIDE];
-        let mut empty = self.generator.uniform_block(min, max) == Some(air);
+        // Earth's proof is monotone in height (air over the highest ground of the footprint), so a
+        // column's answers bound the next ones: most queries need no elevation read.
+        let monotone = matches!(self.kind, CubicKind::Earth);
+        let known = if monotone { self.air_floors.known(p) } else { None };
+        let mut empty = match known {
+            Some(empty) => empty,
+            None => {
+                let empty = self.generator.uniform_block(min, max) == Some(air);
+                if monotone {
+                    self.air_floors.learn(p, empty);
+                }
+                empty
+            }
+        };
         if empty && let Some(structures) = &self.structures {
             let reach = STRUCTURE_REACH + AIR_MARGIN_SIDE;
             let up = STRUCTURE_REACH + AIR_MARGIN_UP;
@@ -425,6 +506,7 @@ impl Generation {
         }
         crate::flight_stats::AIR_PROOF_NANOS.add_since(start);
         if empty {
+            self.empty_populations.add(p);
             crate::flight_stats::AIR_PROVEN.bump();
         } else {
             crate::flight_stats::AIR_UNPROVEN.bump();
@@ -432,6 +514,16 @@ impl Generation {
         empty
     }
 
+    /// Whether cube `c` is air for good as far as this process has proven: every population that writes
+    /// in it (those of `c - 1 ..= c` on each axis) was proven empty ([`Self::population_is_empty`]), and
+    /// with them its own terrain. Never waits.
+    pub fn cube_known_air(&self, c: SectionPos) -> bool {
+        self.empty_populations.covers(c)
+    }
+
+    /// Whether the population of cube `p` runs: [`needs_population`] for the
+    /// world's kind, and in an Earth world whenever it has vegetation, ores or
+    /// structures.
     pub fn needs_population(&self, p: SectionPos) -> bool {
         match self.kind {
             CubicKind::Earth => {
@@ -1038,6 +1130,34 @@ mod tests {
         }
         assert!(needs_population(CubicKind::Custom, at(5)));
         assert!(!needs_population(CubicKind::Flat, at(500)));
+    }
+
+    #[test]
+    fn a_cube_is_known_air_once_every_population_writing_in_it_is_proven_empty() {
+        let set = EmptyPopulations::default();
+        let c = SectionPos::new(5, 20, -3);
+        for i in 0..7 {
+            set.add(SectionPos::new(c.x - (i & 1), c.y - (i >> 1 & 1), c.z - (i >> 2 & 1)));
+            assert!(!set.covers(c), "{i}");
+        }
+        set.add(SectionPos::new(c.x - 1, c.y - 1, c.z - 1));
+        assert!(set.covers(c));
+        assert!(!set.covers(SectionPos::new(c.x + 1, c.y, c.z)));
+    }
+
+    #[test]
+    fn a_columns_air_answers_bound_the_rest_of_it() {
+        let floors = AirFloors::default();
+        let p = |y| SectionPos::new(3, y, -4);
+        assert_eq!(floors.known(p(10)), None);
+        floors.learn(p(12), true);
+        floors.learn(p(5), false);
+        assert_eq!(floors.known(p(12)), Some(true));
+        assert_eq!(floors.known(p(400)), Some(true));
+        assert_eq!(floors.known(p(5)), Some(false));
+        assert_eq!(floors.known(p(-30)), Some(false));
+        assert_eq!(floors.known(p(8)), None, "between them nothing is known");
+        assert_eq!(floors.known(SectionPos::new(4, 12, -4)), None, "another column");
     }
 
     #[test]

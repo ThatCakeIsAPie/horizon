@@ -8,6 +8,26 @@
 //! what it has, as at a wall, and goes on once the cubes are in. A body already touching such space
 //! (at a join, after a teleport) moves freely, so it can never be trapped.
 
+/// The cubic generation of the level this process serves (single player): what it has proven air the
+/// client flies into at once, without waiting for the cubes to come ([`known_air`]).
+static GENERATION: std::sync::RwLock<Option<std::sync::Weak<crate::cubic_gen::Generation>>> =
+    std::sync::RwLock::new(None);
+
+/// The level opening in this process proves air for the client from now on.
+pub fn set_generation(generation: &std::sync::Arc<crate::cubic_gen::Generation>) {
+    *GENERATION.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(generation));
+}
+
+/// Whether cube (`x`, `y`, `z`) is proven air for good by this process's generation (none in a LAN
+/// client: nothing is).
+pub fn known_air(x: i32, y: i32, z: i32) -> bool {
+    let generation = GENERATION.read().unwrap_or_else(|e| e.into_inner());
+    generation
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|g| g.cube_known_air(horizon_core::position::SectionPos::new(x, y, z)))
+}
+
 /// The side of a cube in blocks.
 const CUBE: f64 = 16.0;
 /// How far short of a pending cube's face the body stops.
@@ -35,8 +55,8 @@ pub fn touches_pending(
 }
 
 /// A body of half width `half` and `height` whose feet were at `from`, moved to `to` by its tick.
-/// When the box at `to` touches pending space and the one at `from` did not, the move is cut, axis by
-/// axis (vertical first, as collisions are), at the face of the first pending cube on its way.
+/// When the box on its way touches pending space and the one at `from` did not, the move is cut, axis
+/// by axis (vertical first, as collisions are), at the face of the first pending cube on its way.
 /// Returns the position it may have and which axes were cut, or `None` when the move stands.
 pub fn hold_move(
     from: [f64; 3],
@@ -51,10 +71,7 @@ pub fn hold_move(
             [p[0] + half, p[1] + height, p[2] + half],
         )
     };
-    let (lo, hi) = bounds(to);
-    if !touches_pending(lo, hi, pending) {
-        return None;
-    }
+    // (A move ending in loaded space is swept too: a fast one may pass through pending cubes on its way.)
     let (lo, hi) = bounds(from);
     if touches_pending(lo, hi, pending) {
         return None;
@@ -119,7 +136,7 @@ pub fn hold_move(
             }
         }
     }
-    Some((at, cut))
+    cut.iter().any(|&c| c).then_some((at, cut))
 }
 
 #[cfg(test)]

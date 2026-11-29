@@ -95,21 +95,19 @@ counters! {
     /// Populations run (a 2 x 2 x 2 region each), and how long they took.
     POP_RUNS,
     POP_NANOS,
-    /// Cubes the generator proved all air (nothing generates or grows there): no terrain, no
-    /// population, no record. And how long the proofs took.
+    /// Populations proven empty (their region and margins all air, no structure near): not run,
+    /// not recorded. And how long the proofs took.
     AIR_PROVEN,
     AIR_PROOF_NANOS,
     /// Proofs asked that did not hold (terrain, a feature or a structure may reach the cube).
     AIR_UNPROVEN,
-    /// Cubes proven one block of stone deep under the ground: no population.
-    SOLID_PROVEN,
     /// Cube records queued for the store (populations' and edits').
     RECORDS_QUEUED,
     /// Columns assembled from cubes for the server's level, and how long that took.
     COLUMNS_ASSEMBLED,
     COLUMN_NANOS,
-    /// Cubes sent to clients after a window moved (`horizon:cubes`), and their bytes.
-    CUBES_SENT,
+    /// `horizon:cubes` payloads (a column's cubes each) sent to clients after a window moved, and their bytes.
+    CUBE_PAYLOADS_SENT,
     CUBE_BYTES_SENT,
     /// Server corrections (a teleport back): "moved too quickly", a refused collision
     /// ("moved wrongly" or a new block in the way), and every resend for any reason.
@@ -121,6 +119,8 @@ counters! {
     /// Client ticks whose move stopped at the edge of what the client has loaded (instead of
     /// flying into space the server holds and being sent back).
     EDGE_HOLDS,
+    /// Client ticks that went on in a column not lit yet because the player's cubes are proven air.
+    KNOWN_AIR_TICKS,
 }
 
 #[cfg(test)]

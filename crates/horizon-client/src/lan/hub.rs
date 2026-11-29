@@ -5758,7 +5758,7 @@ impl Hub {
             }
             g.batch_quota -= columns as f32;
             g.send(&C::ChunkBatchStart(horizon_protocol::packets::Empty));
-            crate::flight_stats::CUBES_SENT.add(bodies.len() as u64);
+            crate::flight_stats::CUBE_PAYLOADS_SENT.add(bodies.len() as u64);
             crate::flight_stats::CUBE_BYTES_SENT.add(bodies.iter().map(|b| b.len() as u64).sum());
             for data in bodies {
                 g.send(&C::CustomPayload(
