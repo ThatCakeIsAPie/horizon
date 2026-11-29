@@ -988,6 +988,43 @@ fn a_coarse_node_takes_its_biomes_from_its_columns_never_the_blocking_closure_an
     .unwrap();
     assert_eq!(again.at(4095), made.at(4095));
 
+    // The node above, merged from its eight children as the far cache makes a parent (`downsample`): the sea
+    // here is 3 blocks deep under voxels of 8, so each child's top water voxel has its bed right under it.
+    // The parent's top voxels are still the sea, ending on its top (they were the bed: the ocean drew as
+    // bare stone from high up).
+    let parent = CubeKey::new(level + 1, -1, -1, 0);
+    let children: Vec<CubeNode> = parent
+        .children()
+        .iter()
+        .map(|&child| {
+            let made =
+                from_surfaces(&g, child, AIR, &blocking, &by_name, FarDecor::default()).unwrap();
+            let tops = fluid_tops(
+                &made,
+                &water_surfaces(&g, &surfaces(&g, child).unwrap()),
+                fluid,
+            );
+            made.with_fluid_tops(tops)
+        })
+        .collect();
+    assert_ne!(
+        kind(children[4].get(0, 14, 0).state),
+        Kind::Fluid,
+        "the bed is right under the child's top water voxel"
+    );
+    let refs: [&CubeNode; 8] = std::array::from_fn(|i| &children[i]);
+    let merged = downsample(refs, BlockStateId(AIR), &kind);
+    for z in 0..16 {
+        for x in 0..16 {
+            assert_eq!(merged.get(x, 15, z).state.0, water, "parent column {x},{z}");
+            assert_eq!(
+                merged.fluid_top(x, z),
+                Some((side * 2) as f32),
+                "parent column {x},{z}"
+            );
+        }
+    }
+
     // Uniform nodes (the sky over the sea, the rock under it) carry a coarse biome too.
     for y in [0, -3] {
         let key = CubeKey::new(level, -2, y, 0);
