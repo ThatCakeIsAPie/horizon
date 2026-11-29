@@ -578,6 +578,10 @@ impl Game<'_> {
                                 })
                             })
                             && near.section_meshed((p.x, p.y - shape.min_section(), p.z))
+                            // Trees whole or not: a trunk's crown is in the cube above, so
+                            // the far ground (and its trees) stays until that is meshed too.
+                            && (!shape.has_section(p.y + 1)
+                                || near.section_meshed((p.x, p.y + 1 - shape.min_section(), p.z)))
                     })
                 });
                 // Walking away: the near sections held over unloaded columns go once

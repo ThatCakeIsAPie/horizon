@@ -233,6 +233,7 @@ impl Scene {
                 self.fading.insert(*key, frame);
             } else {
                 self.installed.remove(key);
+                swap.forget(*key);
             }
         }
         for key in &step.show {
