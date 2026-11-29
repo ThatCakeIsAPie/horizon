@@ -54,7 +54,8 @@ pub fn flight_speed_scale(height_above_ground: f64) -> f32 {
 pub struct GroundFacts {
     /// One above the highest block of the loaded column under the player.
     pub top_of_loaded: Option<i32>,
-    /// The bottom of the column's cubes, when it is loaded and all air: the ground is under it.
+    /// The bottom of cubes known to be all air down to it (from a caller that knows; the client's
+    /// loaded column does not: [`ground_facts`]).
     pub under_loaded_air: Option<i32>,
     /// What the generator proves: the lowest height from which the air around the player is proven
     /// up to them, plus [`FEATURE_ALLOWANCE`] for what population grows ([`proven_floor`]).
@@ -85,9 +86,11 @@ pub fn ground_facts(world: &crate::world::World, at: [f64; 3]) -> GroundFacts {
     let bottom = world.layout().min_y();
     let loaded = world.chunks.contains_key(&(x >> 4, z >> 4));
     let top = world.motion_blocking(x, z, |b| b != air);
+    // A loaded column with no block says nothing of the ground: its cubes may be placeholders still
+    // on their way, and its bottom is the bottom of the world (a ground there flew 400,000 times faster).
     GroundFacts {
         top_of_loaded: (loaded && top > bottom).then_some(top),
-        under_loaded_air: (loaded && top <= bottom).then_some(bottom),
+        under_loaded_air: None,
         proven: proven_floor(at[0], at[1], at[2], PROOF_REACH).map(|f| f.saturating_add(FEATURE_ALLOWANCE)),
     }
 }
