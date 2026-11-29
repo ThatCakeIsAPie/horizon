@@ -134,6 +134,54 @@ pub struct Generation {
     /// An Earth world's settings and tiles; `None` for the other types.
     pub earth: Option<EarthParts>,
     pub seed: i64,
+    /// Whether and how a population's region can be proven to stay air ([`Generation::population_is_empty`]).
+    pub air_proof: AirProof,
+}
+
+/// How far above the ground anything a population grows can reach, in blocks, with headroom: the tallest
+/// tree (the mega jungle tree's top leaves at 32 over the ground, 33 with a snow layer), meteors (21 with
+/// snow), huge mushrooms (12). See the feature audit in the flight notes.
+pub const AIR_MARGIN_UP: i32 = 48;
+/// How far sideways from the ground a population's work can reach into air: a meteor's footprint and
+/// ground samples (22), tree crowns (9, and clipped to the region anyway).
+pub const AIR_MARGIN_SIDE: i32 = 32;
+/// How far a structure's terrain adaptation (beard) and kernel reach out of its box.
+pub const STRUCTURE_REACH: i32 = 25;
+
+/// What [`Generation::population_is_empty`] needs: the air block, and whether the world's settings let the
+/// proof hold at all.
+#[derive(Clone, Copy, Debug)]
+pub struct AirProof {
+    pub air: Option<u32>,
+    pub enabled: bool,
+}
+
+impl AirProof {
+    /// From the world's settings text: off where a setting can put blocks into air (an ore or a lake with a
+    /// `placeBlockWhen` condition, a surface decoration under density 0), or with `HORIZON_AIR_FAST=0`.
+    pub fn new(settings_json: &str, registry: &BlockRegistry) -> Self {
+        let air = registry.default_state("minecraft:air").map(|s| s.0);
+        let off = std::env::var("HORIZON_AIR_FAST").is_ok_and(|v| v == "0");
+        let value = serde_json::from_str::<serde_json::Value>(settings_json).ok();
+        let enabled = !off && air.is_some() && value.as_ref().is_none_or(settings_allow_air_proof);
+        Self { air, enabled }
+    }
+}
+
+/// Whether nothing in settings `v` can write a block into air above the ground (see [`AirProof::new`]).
+pub fn settings_allow_air_proof(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(map) => map.iter().all(|(k, v)| {
+            let risky = match k.as_str() {
+                "placeBlockWhen" => !v.is_null(),
+                "surfaceDensityThreshold" => v.as_f64().is_some_and(|t| t < 0.0),
+                _ => false,
+            };
+            !risky && settings_allow_air_proof(v)
+        }),
+        serde_json::Value::Array(items) => items.iter().all(settings_allow_air_proof),
+        _ => true,
+    }
 }
 
 /// What an Earth world is made of besides the generator.
@@ -183,6 +231,7 @@ impl Generation {
                 structures: None,
                 earth: None,
                 seed,
+                air_proof: AirProof::new(&text, registry),
             });
         }
         if choice.kind == CubicKind::Earth {
@@ -277,6 +326,7 @@ impl Generation {
                 structures,
                 earth: Some(EarthParts { settings, tiles }),
                 seed,
+                air_proof: AirProof::new(&text, registry),
             });
         }
         let (settings, warnings) = CustomGeneratorSettings::from_json_with_warnings(&text)?;
@@ -342,12 +392,52 @@ impl Generation {
             structures,
             earth: None,
             seed,
+            air_proof: AirProof::new(&text, registry),
         })
     }
 
     /// Whether the population of cube `p` runs: [`needs_population`] for the
     /// world's kind, and in an Earth world whenever it has vegetation, ores or
     /// structures.
+    /// Whether the population of cube `p` provably writes nothing, so it need not run (nor its cube be
+    /// recorded): its whole 2 x 2 x 2 region, and [`AIR_MARGIN_UP`] blocks under it and [`AIR_MARGIN_SIDE`]
+    /// around, is air by the generator's bounds, and no structure (grown by its reach and the margins)
+    /// touches it. A population plants only on ground inside its region and every other feature stands on
+    /// ground too, so above the margin there is nothing to plant on and nothing reaches up.
+    /// This generation with the proven-air fast path on or off (tests compare the two).
+    pub fn with_air_fast(mut self, on: bool) -> Self {
+        self.air_proof.enabled &= on;
+        self
+    }
+
+    pub fn population_is_empty(&self, p: SectionPos) -> bool {
+        let proof = self.air_proof;
+        let (true, Some(air)) = (proof.enabled, proof.air) else {
+            return false;
+        };
+        let start = std::time::Instant::now();
+        let (x0, y0, z0) = (p.x * 16, p.y * 16, p.z * 16);
+        let min = [x0 - AIR_MARGIN_SIDE, y0 - AIR_MARGIN_UP, z0 - AIR_MARGIN_SIDE];
+        let max = [x0 + 31 + AIR_MARGIN_SIDE, y0 + 31, z0 + 31 + AIR_MARGIN_SIDE];
+        let mut empty = self.generator.uniform_block(min, max) == Some(air);
+        if empty && let Some(structures) = &self.structures {
+            let reach = STRUCTURE_REACH + AIR_MARGIN_SIDE;
+            let up = STRUCTURE_REACH + AIR_MARGIN_UP;
+            let starts = structures.touching([min[0] - reach, min[2] - reach], [max[0] + reach, max[2] + reach]);
+            empty = !starts.iter().any(|s| {
+                let b = &s.bounding_box;
+                b.min[1] - STRUCTURE_REACH <= max[1] && b.max[1] + up >= min[1]
+            });
+        }
+        crate::flight_stats::AIR_PROOF_NANOS.add_since(start);
+        if empty {
+            crate::flight_stats::AIR_PROVEN.bump();
+        } else {
+            crate::flight_stats::AIR_UNPROVEN.bump();
+        }
+        empty
+    }
+
     pub fn needs_population(&self, p: SectionPos) -> bool {
         match self.kind {
             CubicKind::Earth => {

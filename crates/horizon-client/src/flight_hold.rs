@@ -1,0 +1,187 @@
+//! Holding a moving player at the edge of the cubes the client has (docs/cubic-chunks.md).
+//!
+//! In a cubic level a cube the client has not received yet (a placeholder the window left, a column
+//! not sent, a layer past the window) reads as air, but the server may hold stone there. A client
+//! that flies or falls into it collides with nothing, while the server's move check finds a new block
+//! in the way, refuses the move and teleports the player back: the rubber band, again every time the
+//! player tries while the cube is still on its way. Instead the client stops the move at the edge of
+//! what it has, as at a wall, and goes on once the cubes are in. A body already touching such space
+//! (at a join, after a teleport) moves freely, so it can never be trapped.
+
+/// The side of a cube in blocks.
+const CUBE: f64 = 16.0;
+/// How far short of a pending cube's face the body stops.
+const GAP: f64 = 1.0e-4;
+
+/// Whether the box `min..max` touches a cube for which `pending(x, y, z)` holds (cube coordinates).
+pub fn touches_pending(
+    min: [f64; 3],
+    max: [f64; 3],
+    pending: &mut impl FnMut(i32, i32, i32) -> bool,
+) -> bool {
+    let lo = min.map(|v| (v / CUBE).floor() as i32);
+    // The box's far faces are open: a body standing exactly on a cube's face is not in it.
+    let hi = [0, 1, 2].map(|k| (((max[k] - 1.0e-7).max(min[k])) / CUBE).floor() as i32);
+    for x in lo[0]..=hi[0] {
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                if pending(x, y, z) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A body of half width `half` and `height` whose feet were at `from`, moved to `to` by its tick.
+/// When the box at `to` touches pending space and the one at `from` did not, the move is cut, axis by
+/// axis (vertical first, as collisions are), at the face of the first pending cube on its way.
+/// Returns the position it may have and which axes were cut, or `None` when the move stands.
+pub fn hold_move(
+    from: [f64; 3],
+    to: [f64; 3],
+    half: f64,
+    height: f64,
+    pending: &mut impl FnMut(i32, i32, i32) -> bool,
+) -> Option<([f64; 3], [bool; 3])> {
+    let bounds = |p: [f64; 3]| {
+        (
+            [p[0] - half, p[1], p[2] - half],
+            [p[0] + half, p[1] + height, p[2] + half],
+        )
+    };
+    let (lo, hi) = bounds(to);
+    if !touches_pending(lo, hi, pending) {
+        return None;
+    }
+    let (lo, hi) = bounds(from);
+    if touches_pending(lo, hi, pending) {
+        return None;
+    }
+    let mut at = from;
+    let mut cut = [false; 3];
+    for k in [1, 0, 2] {
+        let d = to[k] - at[k];
+        if d == 0.0 {
+            continue;
+        }
+        let (below, above) = if k == 1 { (0.0, height) } else { (half, half) };
+        // The leading face of the box, and where it is to end.
+        let (lead, end) = if d > 0.0 {
+            (at[k] + above, to[k] + above)
+        } else {
+            (at[k] - below, to[k] - below)
+        };
+        // Every cube face the leading face crosses, nearest first: the first one past which the
+        // box touches pending space is where it stops.
+        let mut stop = None;
+        // (A leading face lying on a cube face crosses that one first.)
+        let mut face = if d > 0.0 {
+            (lead / CUBE).ceil() * CUBE
+        } else {
+            (lead / CUBE).floor() * CUBE
+        };
+        while (d > 0.0 && face < end) || (d < 0.0 && face > end) {
+            let mut probe = at;
+            // The box just over the face.
+            probe[k] = if d > 0.0 {
+                face - above + GAP
+            } else {
+                face + below - GAP
+            };
+            let (lo, hi) = bounds(probe);
+            if touches_pending(lo, hi, pending) {
+                stop = Some(if d > 0.0 {
+                    face - above - GAP
+                } else {
+                    face + below + GAP
+                });
+                break;
+            }
+            face += if d > 0.0 { CUBE } else { -CUBE };
+        }
+        match stop {
+            Some(v) => {
+                // Never backwards: a face behind the start keeps the start.
+                at[k] = if d > 0.0 { v.max(at[k]) } else { v.min(at[k]) };
+                cut[k] = true;
+            }
+            None => {
+                let mut probe = at;
+                probe[k] = to[k];
+                let (lo, hi) = bounds(probe);
+                if touches_pending(lo, hi, pending) {
+                    cut[k] = true;
+                } else {
+                    at[k] = to[k];
+                }
+            }
+        }
+    }
+    Some((at, cut))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything at cube x >= 2 is pending (a wall of unloaded cubes from block x = 32).
+    fn wall(x: i32, _: i32, _: i32) -> bool {
+        x >= 2
+    }
+
+    #[test]
+    fn a_move_inside_loaded_space_stands() {
+        assert_eq!(hold_move([1.0, 64.0, 1.0], [20.0, 70.0, 3.0], 0.3, 1.8, &mut wall), None);
+    }
+
+    #[test]
+    fn a_fast_flight_into_unloaded_cubes_stops_at_their_face_and_keeps_the_other_axes() {
+        // 60 blocks a tick east, 2 up: stopped at x = 32 - half, the climb kept.
+        let (at, cut) = hold_move([10.0, 64.0, 5.0], [70.0, 66.0, 5.0], 0.3, 1.8, &mut wall).unwrap();
+        assert!((at[0] - (32.0 - 0.3)).abs() < 1e-3, "{at:?}");
+        assert!(at[0] < 32.0 - 0.3);
+        assert_eq!(at[1], 66.0);
+        assert_eq!(at[2], 5.0);
+        assert_eq!(cut, [true, false, false]);
+        // Held there, the next tick's move into the wall goes nowhere, and it is not trapped:
+        // moving away stands.
+        let (again, _) = hold_move(at, [at[0] + 5.0, at[1], at[2]], 0.3, 1.8, &mut wall).unwrap();
+        assert!((again[0] - at[0]).abs() < 1e-3);
+        assert_eq!(hold_move(at, [at[0] - 5.0, at[1], at[2]], 0.3, 1.8, &mut wall), None);
+    }
+
+    #[test]
+    fn a_move_many_cubes_long_stops_at_the_first_pending_cube_on_its_way() {
+        // Only cube y = 10 (blocks 160..176) is pending; a fall from y = 300 to 0 stops on its top.
+        let mut layer = |_: i32, y: i32, _: i32| y == 10;
+        let (at, cut) = hold_move([5.0, 300.0, 5.0], [5.0, 0.0, 5.0], 0.3, 1.8, &mut layer).unwrap();
+        assert!((at[1] - 176.0).abs() < 1e-3 && at[1] >= 176.0, "{at:?}");
+        assert_eq!(cut, [false, true, false]);
+        // Upwards into it: the head stops under its floor.
+        let (at, _) = hold_move([5.0, 100.0, 5.0], [5.0, 200.0, 5.0], 0.3, 1.8, &mut layer).unwrap();
+        assert!((at[1] + 1.8 - 160.0).abs() < 1e-3 && at[1] + 1.8 <= 160.0, "{at:?}");
+    }
+
+    #[test]
+    fn a_body_already_in_pending_space_is_never_held() {
+        assert_eq!(hold_move([40.0, 64.0, 5.0], [45.0, 64.0, 5.0], 0.3, 1.8, &mut wall), None);
+    }
+
+    #[test]
+    fn a_body_on_a_face_is_not_in_the_cube_beyond() {
+        // Feet at x = 32 - 0.3 exactly: the box ends on the face.
+        assert!(!touches_pending([31.4, 64.0, 0.0], [32.0, 65.8, 0.6], &mut wall));
+        assert!(touches_pending([31.4, 64.0, 0.0], [32.01, 65.8, 0.6], &mut wall));
+    }
+
+    #[test]
+    fn negative_coordinates_hold_too() {
+        // Pending: cube x <= -3 (blocks below -32).
+        let mut west = |x: i32, _: i32, _: i32| x <= -3;
+        let (at, cut) = hold_move([-10.0, 64.0, 0.0], [-80.0, 64.0, 0.0], 0.3, 1.8, &mut west).unwrap();
+        assert!((at[0] - (-32.0 + 0.3)).abs() < 1e-3 && at[0] >= -32.0 + 0.3, "{at:?}");
+        assert_eq!(cut, [true, false, false]);
+    }
+}

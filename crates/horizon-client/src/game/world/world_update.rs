@@ -3,6 +3,9 @@
 //! and block entities saved out first); and far terrain (`prepare_lod`, `clear_lod`).
 use super::*;
 
+/// The columns around the player whose missing cubes hold far work back (Chebyshev, in chunks).
+const NEAR_RING: i32 = 4;
+
 impl Game<'_> {
     pub(super) fn clear_lod(&mut self) {
         // The samplers waiting on the server stop first: dropping the far
@@ -187,6 +190,18 @@ impl Game<'_> {
         if let Some(p) = &self.player {
             self.streaming.center = super::player_chunk(p.position);
         }
+        // Near before far: the far builders back off while the client's own terrain, the server's
+        // near work, or the cubes the client waits for are in flight (flight_stats).
+        let near_pending = horizon_client::flight_stats::near_work_pending(
+            self.streaming.terrain_loading(),
+            horizon_client::flight_stats::server_near_pending(),
+            self.remote.as_ref().map_or(0, |r| {
+                let (cx, cz) = self.streaming.center;
+                (r.cubic_placeholders.keys())
+                    .filter(|(x, z)| (x - cx).abs().max((z - cz).abs()) <= NEAR_RING)
+                    .count()
+            }),
+        );
         horizon_client::spans::time("tick_pregen", || self.tick_pregen());
         // A headless game has nothing to draw sections with: like a server's, they aren't
         // meshed while it has no renderer.
@@ -426,13 +441,18 @@ impl Game<'_> {
             renderer.queue_upload_retries(&mut self.world.dirty_sections, now);
             // Meshes in the works are the view's terrain while it is new, then edits'.
             let meshing = self.streaming.busy() || !self.pending_uploads.is_empty();
+            // Near before far in the frame's uploads too: the near sections upload first
+            // (above, their own budget); while some still wait the far pieces get half their time.
+            let far_upload = horizon_client::flight_stats::far_upload_budget(
+                !self.pending_uploads.is_empty(),
+            );
             let sampling = self.lod.as_ref().is_some_and(|lod| lod.sampling());
             renderer.set_terrain_loading(
                 arriving || (meshing && self.view_arrival.recent(now)) || sampling,
             );
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
-                lod.set_near_loading(self.streaming.terrain_loading());
+                lod.set_near_loading(near_pending);
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and
                 // the render area: rebuilt then, not every frame.
@@ -553,7 +573,7 @@ impl Game<'_> {
                     renderer.clear_cube_lods();
                 }
                 cube_lod.surface_feedback(|key| renderer.surface_tile_info(key));
-                cube_lod.set_near_loading(self.streaming.terrain_loading());
+                cube_lod.set_near_loading(near_pending);
                 let meshes = horizon_client::spans::time("cube_lod_update", || {
                     cube_lod.update(camera, f64::from(lod_distance) * 16.0, &view, loaded, |p| {
                         horizon_client::streaming::in_view_distance(
@@ -579,7 +599,7 @@ impl Game<'_> {
                 cube_lod.set_render_stats(renderer.cube_far_stats());
                 cube_lod.set_surface_stats(renderer.surface_stats());
                 horizon_client::spans::time("cube_lod_upload", || {
-                    renderer.upload_cube_lods(std::time::Duration::from_millis(2))
+                    renderer.upload_cube_lods(far_upload)
                 });
             }
         }
