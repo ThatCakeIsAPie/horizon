@@ -153,14 +153,35 @@ fn a_coarse_node_without_its_data_is_later_and_never_waits() {
 
 /// [`world`] with a climate everywhere of `t` degrees and `p` millimetres.
 fn climate_rig(t: f32, p: f32) -> (LandRig, Arc<MemoryClimate>, EarthGenerator, TempDir) {
+    climate_rig_by_level(move |_| t, p, 1)
+}
+
+/// The raw value of a temperature in degrees.
+fn raw_temperature(t: f32) -> u16 {
+    ((t + 273.15) * 10.0).round() as u16
+}
+
+/// [`climate_rig`] whose temperature is `t(level)` on each of the file's levels (0 the finest, 111 km a pixel
+/// in the miniature grid, then `overviews` each twice as coarse).
+fn climate_rig_by_level(
+    t: impl Fn(usize) -> f32 + 'static,
+    p: f32,
+    overviews: usize,
+) -> (LandRig, Arc<MemoryClimate>, EarthGenerator, TempDir) {
     let mut rig = rig_at(LAT, LON);
     rig.settings.climate = true;
-    let raw_t = ((t + 273.15) * 10.0).round() as u16;
     let raw_p = p.round() as u16;
     let climate = Arc::new(
         MemoryClimate::new()
-            .with_raw(ClimateVar::Temperature, 64, 1, move |_, _, _| raw_t)
-            .with_raw(ClimateVar::Precipitation, 64, 1, move |_, _, _| raw_p),
+            .with_raw(
+                ClimateVar::Temperature,
+                64,
+                overviews,
+                move |level, _, _| raw_temperature(t(level)),
+            )
+            .with_raw(ClimateVar::Precipitation, 64, overviews, move |_, _, _| {
+                raw_p
+            }),
     );
     let dir = TempDir::new();
     let store = Arc::new(ClimateStore::with_grid(dir.path(), 8, SMALL_CLIMATE_GRID));
@@ -388,4 +409,261 @@ fn coarse_columns_on_the_world_map_repeat_every_lap_and_end_at_the_poles() {
             .all(|&s| s == super::polar::VOID_SURFACE_Y),
         "nothing past the north pole line"
     );
+}
+/// The open sea at the coarse levels, voxel by voxel: the voxel holding the sea level is water, air is over it,
+/// and from voxels taller than the sea is deep the voxel under it is already the bed. (That shape, a water
+/// layer over its bed, is what a parent node merges from its children: `lod::cube::downsample` keeps it water.)
+#[test]
+fn a_coarse_voxel_over_the_open_sea_is_water_at_the_sea_level_over_its_bed() {
+    let rig = rig_at(LAT, LON);
+    prepared(&rig);
+    let g = &rig.generator;
+    let b = rig.blocks;
+    let sea = g.sea_level();
+    let lap = (std::f64::consts::PI * EARTH_RADIUS_M * LAT.to_radians().cos()) as i64;
+    for level in [12_u32, 14, 16, 18] {
+        // Around longitude 180: the ocean, about 4 km deep.
+        let (nx, nz) = node_at(level, -lap + 100_000, 0);
+        let (cols, _) = asked(&rig, |g| g.node_columns(level, nx, nz));
+        let step = 1_i32 << level;
+        let top_lo = EarthGenerator::voxel_floor(sea - 1, step);
+        let mut seen = 0;
+        for i in 0..256 {
+            if !cols.kind(i).is_water() {
+                continue;
+            }
+            seen += 1;
+            assert_eq!(cols.surfaces[i], sea - 1, "level {level} column {i}");
+            assert_eq!(
+                g.far_voxel(&cols, i, top_lo),
+                b.water,
+                "level {level} column {i}"
+            );
+            assert_eq!(g.far_voxel(&cols, i, top_lo + step), b.air);
+            if step >= 16384 {
+                assert_eq!(g.far_voxel(&cols, i, top_lo - step), b.stone);
+            }
+        }
+        assert!(
+            seen >= 200,
+            "level {level}: {seen} sea columns in the open ocean"
+        );
+    }
+}
+
+/// Neighbouring coarse levels agree on the coast: where the four level-13 columns under a level-14 column are
+/// all sea, or all land, the level-14 column is the same (but for a handful right on the line, where the two
+/// levels read different zooms).
+#[test]
+fn neighbouring_coarse_levels_agree_on_the_coast() {
+    // The synthetic continent's east coast runs near longitude 73.4 at this latitude (3000 cos(lon) is 1000
+    // less the ripple): a world centred 1.6 degrees west of it has the coast through the middle of the
+    // level-14 node at the origin (262 km, 3.3 degrees wide).
+    let rig = rig_at(LAT, 71.83);
+    prepared(&rig);
+    let (px, pz) = (0, 0);
+    let (parent, _) = asked(&rig, |g| g.node_columns(14, px, pz));
+    let children: Vec<far::NodeColumns> = (0..4)
+        .map(|c| {
+            asked(&rig, |g| {
+                g.node_columns(13, px * 2 + (c & 1), pz * 2 + (c >> 1))
+            })
+            .0
+        })
+        .collect();
+    let wet = |cols: &far::NodeColumns, i: usize| cols.kind(i).is_water();
+    let sea = (0..256).filter(|&i| wet(&parent, i)).count();
+    assert!(
+        sea > 20 && sea < 236,
+        "the node holds the coast: {sea} sea columns"
+    );
+    let (mut unanimous, mut differ) = (0, 0);
+    for j in 0..16 {
+        for i in 0..16 {
+            let child = &children[(i >> 3) | ((j >> 3) << 1)];
+            let (cx, cz) = ((i & 7) * 2, (j & 7) * 2);
+            let under = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .iter()
+                .filter(|(a, b)| wet(child, (cz + b) << 4 | (cx + a)))
+                .count();
+            if under == 0 || under == 4 {
+                unanimous += 1;
+                if wet(&parent, j << 4 | i) != (under == 4) {
+                    differ += 1;
+                }
+            }
+        }
+    }
+    assert!(unanimous > 200, "{unanimous}");
+    assert!(
+        differ <= 4,
+        "{differ} of {unanimous} columns differ between the levels"
+    );
+}
+
+/// The columns of a coarse node read by `g` (a generator with a climate), once the tiles and the climate it
+/// asks for are in, as the downloader brings them.
+fn with_climate(
+    rig: &LandRig,
+    g: &EarthGenerator,
+    level: u32,
+    nx: i32,
+    nz: i32,
+) -> far::NodeColumns {
+    for _ in 0..50 {
+        match g.node_columns(level, nx, nz) {
+            Ok(cols) => return cols,
+            Err(missing) => {
+                for &id in &missing.tiles {
+                    rig.store.load(id).unwrap();
+                }
+                let source = g.climate_source().unwrap();
+                for fetch in g.take_climate_requests() {
+                    source.satisfy(&fetch).unwrap();
+                }
+            }
+        }
+    }
+    panic!("a coarse read with climate never became ready");
+}
+
+/// Coarse levels agree on the climate: voxels wider than [`COARSE_CLIMATE_MAX_M`] read it at that size, not at
+/// the overview of their own, so a biome boundary is in the same place at every top level (it moved between
+/// levels, and the sea's colour and the land's cover changed in node-size squares). Here the finest climate
+/// level is frozen and every overview warm: a level-18 node (262 km voxels, which would read an overview) is
+/// as frozen as a level-14 one.
+#[test]
+fn the_top_coarse_levels_read_the_same_climate() {
+    use super::coarse::COARSE_CLIMATE_MAX_M;
+    assert!(
+        COARSE_CLIMATE_MAX_M < 111_000.0,
+        "the miniature grid's finest level is 111 km"
+    );
+    let (rig, _climate, g, _dir) =
+        climate_rig_by_level(|level| if level == 0 { -5.0 } else { 15.0 }, 900.0, 3);
+    prepared(&rig);
+    g.prepare_coarse().unwrap();
+    for level in [14_u32, 16, 18] {
+        let (nx, nz) = node_at(level, 4_300_000, 0);
+        let cols = with_climate(&rig, &g, level, nx, nz);
+        let land: Vec<usize> = (0..256)
+            .filter(|&i| cols.class(i) != Some(LandClass::Water))
+            .collect();
+        assert!(
+            land.len() > 10,
+            "level {level}: {} land columns",
+            land.len()
+        );
+        for i in land {
+            let biome = cols.coarse_biome(i).unwrap();
+            assert!(biome.snows(), "level {level} column {i} is {biome:?}");
+        }
+    }
+}
+
+/// A coarse voxel is the biome most of its footprint has: never the variant a third of the 2 km cells take
+/// (sparse jungle among jungle, pine among spruce), which drew single voxels of it all over.
+#[test]
+fn a_coarse_column_never_takes_its_cells_variant_biome() {
+    use super::biome::{Biome, variant_cell};
+    use horizon_earth::{Climate, ClimateLookup, coarse_class};
+    // A climate whose land has a variant, found from the rules themselves.
+    let mut found = None;
+    'search: for t in [25.0_f32, 20.0, 12.0, 4.0, -5.0] {
+        for p in [2500.0_f32, 1800.0, 1200.0, 800.0, 400.0] {
+            let class = coarse_class(300.0, f64::from(t), Some(f64::from(p)), false);
+            let climate = Some(Climate {
+                temperature_c: t,
+                precipitation_mm: p,
+            });
+            if Biome::with_relief(class, 300.0, LAT, climate, true, 0.0)
+                != Biome::with_relief(class, 300.0, LAT, climate, false, 0.0)
+            {
+                found = Some((t, p));
+                break 'search;
+            }
+        }
+    }
+    let (t, p) = found.expect("some climate has a variant biome");
+    let (rig, _climate, g, _dir) = climate_rig(t, p);
+    prepared(&rig);
+    g.prepare_coarse().unwrap();
+    let level = 13_u32;
+    // 55 degrees east on the synthetic continent: land under 1,500 m (a plateau has no variants).
+    let (nx, nz) = node_at(level, 4_300_000, 0);
+    let cols = with_climate(&rig, &g, level, nx, nz);
+    let store = g.climate_source().unwrap().field().store().clone();
+    let (mut checked, mut would_vary) = (0, 0);
+    for i in 0..256 {
+        let class = cols.class(i).unwrap();
+        if class == LandClass::Water {
+            continue;
+        }
+        let (bx, bz) = cols.block_of(i);
+        let at = g
+            .field()
+            .projection()
+            .to_lat_lon(f64::from(bx) + 0.5, f64::from(bz) + 0.5);
+        let e = g
+            .field()
+            .vertical()
+            .elevation_for_y(f64::from(cols.surfaces[i]));
+        let ClimateLookup::Climate(c) = store.lookup(at.lat, at.lon, f64::from(1_i32 << level))
+        else {
+            panic!("the climate is local");
+        };
+        let middle = Biome::with_relief(class, e, at.lat, Some(c), false, 0.0);
+        assert_eq!(cols.coarse_biome(i), Some(middle), "column {i}");
+        checked += 1;
+        if variant_cell(at.lat, at.lon)
+            && Biome::with_relief(class, e, at.lat, Some(c), true, 0.0) != middle
+        {
+            would_vary += 1;
+        }
+    }
+    assert!(checked > 100, "{checked} land columns");
+    assert!(
+        would_vary > 10,
+        "{would_vary} columns' cells take a variant"
+    );
+}
+
+/// Moss and lichen ground from afar is its mix's main block from 16-block voxels, not the column's pick
+/// (tundra drew as green, grey and brown noise); finer voxels and the near world keep the pick.
+#[test]
+fn far_moss_ground_is_its_main_block_from_wide_voxels() {
+    use super::cover::{MOSS_FAR, MOSS_FAR_FROM_STEP, MossTop};
+    let rig = rig_at(LAT, LON);
+    let g = &rig.generator;
+    let b = rig.blocks;
+    assert_eq!(MOSS_FAR, MossTop::Moss);
+    let s = 1000;
+    for pick in [
+        MossTop::Gravel,
+        MossTop::Stone,
+        MossTop::Grass,
+        MossTop::CoarseDirt,
+    ] {
+        let kind = SurfaceKind::Moss(pick);
+        for step in [MOSS_FAR_FROM_STEP, 4096, 65536] {
+            let top = EarthGenerator::far_surface(s, step, kind);
+            let lo = EarthGenerator::voxel_floor(top, step);
+            assert_eq!(
+                g.voxel_block(lo, step, s, kind),
+                b.moss_block,
+                "{pick:?} at {step}"
+            );
+            assert_eq!(g.voxel_block(lo + step, step, s, kind), b.air);
+        }
+        // Finer: the column's own top.
+        let step = MOSS_FAR_FROM_STEP / 2;
+        let top = EarthGenerator::far_surface(s, step, kind);
+        let lo = EarthGenerator::voxel_floor(top, step);
+        assert_eq!(
+            g.voxel_block(lo, step, s, kind),
+            g.block_for(s, s, kind),
+            "{pick:?} under the step"
+        );
+        assert_ne!(g.block_for(s, s, kind), b.moss_block);
+    }
 }

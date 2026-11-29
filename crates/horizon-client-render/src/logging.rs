@@ -1117,4 +1117,17 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&home);
     }
+
+    /// The desktop shortcuts start a game with only `--game-dir`: its log and crash reports
+    /// stay in that folder, so another installed game cannot overwrite them. A named home
+    /// (the launcher's `HORIZON_HOME`, `--home`) keeps them in the home.
+    #[test]
+    fn a_game_started_with_only_a_game_dir_logs_in_that_folder() {
+        let home = Path::new("/home/u/.local/share/horizon");
+        let game = Path::new("/home/u/Games/horizon-worldmap");
+        assert_eq!(log_home_for(home, game, true, false), game);
+        assert_eq!(log_home_for(home, game, true, true), home);
+        assert_eq!(log_home_for(home, game, false, false), home);
+        assert_eq!(log_home_for(home, game, false, true), home);
+    }
 }

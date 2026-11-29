@@ -11,7 +11,7 @@
 //! * the sea from a [`SeaMask`] built once from the zoom-[`SEA_MASK_ZOOM`] tiles: below the sea level and part of
 //!   an ocean or deep basin;
 //! * big lakes of the water atlas, flat at their recorded level;
-//! * the climate at the overview of the voxel's size;
+//! * the climate at the overview of the voxel's size, at most [`COARSE_CLIMATE_MAX_M`], so the top levels agree;
 //! * and a land class made from those ([`horizon_earth::coarse_class`]), from which the kind of top and the biome
 //!   follow by the fine path's own rules.
 //!
@@ -25,7 +25,7 @@ use horizon_earth::{
     coarse_class, coarse_tiles,
 };
 
-use super::biome::{Biome, fallback_temperature_c, variant_cell};
+use super::biome::{Biome, fallback_temperature_c};
 use super::dry::DryColumn;
 use super::far::NodeColumns;
 use super::generator::{EarthGenerator, NotReady, Rect};
@@ -45,8 +45,22 @@ pub const COARSE_LAKE_MIN_KM2: f64 = 50.0;
 pub const COARSE_LAKE_QUERY_MAX_DEG: f64 = 12.0;
 /// A column inside a lake's box is the lake's water when its elevation is at most this far over the lake level.
 pub const COARSE_LAKE_OVER_M: f64 = 1.0;
-/// The ground per sample (metres) the whole-world climate is fetched at when a world opens: the coarsest overview.
-pub const COARSE_CLIMATE_PREFETCH_M: f64 = 1.0e6;
+/// Whether a coarse column takes its climate's variant biome (sparse or bamboo jungle among jungle, pine among
+/// spruce, ice spikes among snowy plains...). A variant is the minority pick, a third of the cells of about
+/// 2 km ([`super::biome::variant_cell`]); a coarse voxel is at least twice that wide, so one cell's pick
+/// standing for the whole voxel drew a third of a forest's voxels as the variant, with its other trees and
+/// thinner cover: dots all over it. The area rule: a coarse voxel is the biome most of its footprint has, the
+/// middle one.
+pub const COARSE_VARIANT_BIOMES: bool = false;
+/// The coarsest ground per sample (metres) a coarse column reads its climate at: voxels wider than this read
+/// the climate at this size, not at their own. Each level reading the overview of its own voxel size put the
+/// same isotherm in a different place at each level (an overview of 1,000 km pixels is not one of 30), so
+/// where far nodes of two levels met, the biomes jumped: the sea's colour and the land's cover changed in
+/// squares the size of the nodes. From this size up every level reads the same data and they agree.
+pub const COARSE_CLIMATE_MAX_M: f64 = 32_000.0;
+/// The ground per sample (metres) the whole-world climate is fetched at when a world opens: what the top
+/// coarse levels read ([`COARSE_CLIMATE_MAX_M`]; a few small tiles for the whole world).
+pub const COARSE_CLIMATE_PREFETCH_M: f64 = COARSE_CLIMATE_MAX_M;
 
 /// The coarse threshold in use, in metres of ground per voxel (0 = off).
 pub fn coarse_from_m() -> f64 {
@@ -206,14 +220,15 @@ impl EarthGenerator {
                 projection.to_lat_lon(f64::from(x) + 0.5, f64::from(z) + 0.5)
             })
             .collect();
-        // The climate of every column at the overview of the voxel's size; all are asked for before a gap is
-        // reported, so one pass names everything the node lacks.
+        // The climate of every column at the overview of the voxel's size, at most [`COARSE_CLIMATE_MAX_M`]; all
+        // are asked for before a gap is reported, so one pass names everything the node lacks.
         let mut climates = Vec::with_capacity(n);
         let mut lacking = false;
         if let (true, Some(source)) = (self.climate_wanted(), self.climate_source()) {
             let store = source.field().store();
+            let climate_m = metres.min(COARSE_CLIMATE_MAX_M);
             for p in &geo {
-                match store.lookup(p.lat, p.lon, metres) {
+                match store.lookup(p.lat, p.lon, climate_m) {
                     ClimateLookup::Climate(c) => climates.push(Some(c)),
                     ClimateLookup::NoData => climates.push(None),
                     ClimateLookup::Need(fetch) => {
@@ -297,7 +312,7 @@ impl EarthGenerator {
                 if sea { e.min(0.0) } else { e },
                 p.lat,
                 climate,
-                variant_cell(p.lat, p.lon),
+                COARSE_VARIANT_BIOMES,
                 0.0,
             );
             surfaces.push(s);
