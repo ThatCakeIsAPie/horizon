@@ -552,6 +552,7 @@ impl CubicLevel {
         wg: Generation,
     ) -> Result<Arc<Self>, String> {
         let wg = Arc::new(wg);
+        crate::flight_hold::set_generation(&wg);
         let io = Arc::new(CubeIo {
             store: CubeStore::new(level_dir),
             pending: Mutex::default(),
@@ -3308,6 +3309,7 @@ mod tests {
         let slow = custom_level_air(&b, false);
         let columns = (0..6).flat_map(|x| (0..6).map(move |z| (x * 3, z * 3)));
         let (proven, unproven) = lowest_proven(&fast, columns, 0..24);
+        eprintln!("custom: {} columns proven empty from a height, {unproven} populations under them not", proven.len());
         assert!(proven.len() >= 30, "{} proven", proven.len());
         assert!(unproven > 0, "the ground itself is never proven air");
         assert!(!slow.wg.population_is_empty(proven[0]), "the fast path off proves nothing");
@@ -3336,6 +3338,7 @@ mod tests {
         let columns = (0..5).flat_map(|x| (0..5).map(move |z| (x * 3 - 6, z * 3 - 6)));
         // The ground is near y 63 + 150..218 here: cubes 13..14.
         let (proven, unproven) = lowest_proven(&fast, columns, 8..30);
+        eprintln!("earth: {} columns proven empty from a height, {unproven} populations under them not", proven.len());
         assert!(proven.len() >= 20, "{} proven", proven.len());
         assert!(unproven > 0);
         assert_proven_regions_stay_air(&b, &slow_level, &proven);
