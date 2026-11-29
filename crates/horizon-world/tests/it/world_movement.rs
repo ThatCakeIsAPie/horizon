@@ -129,3 +129,121 @@ fn ordinary_movements_are_unchanged() {
         );
     }
 }
+
+/// Open air with a wall of full blocks filling the plane `x == wall`, or none.
+struct Wall {
+    wall: Option<i32>,
+    cells: usize,
+}
+impl BlockCollisionWorld for Wall {
+    type Error = io::Error;
+    type Chunk = ();
+    fn collision_chunk(&mut self, _: ChunkPos) -> io::Result<Option<()>> {
+        Ok(Some(()))
+    }
+    fn collision_block(&mut self, _: (), p: BlockPos) -> io::Result<CollisionBlock> {
+        self.cells += 1;
+        Ok(CollisionBlock {
+            state: BlockStateId(1),
+            large_collision_shape: false,
+            moving_piston: false,
+            empty_shape: Some(p.x) != self.wall,
+        })
+    }
+    fn is_suffocating(&mut self, _: (), _: CollisionBlock, _: BlockPos) -> io::Result<bool> {
+        unreachable!()
+    }
+    fn context_shape(
+        &mut self,
+        _: CollisionBlock,
+        _: BlockPos,
+        _: &CollisionContext<'_>,
+    ) -> io::Result<VoxelShape> {
+        Ok(VoxelShape::block())
+    }
+}
+impl EntityMovementWorld for Wall {
+    type Error = io::Error;
+    fn entity_collisions(&mut self, _: EntityIdentity, _: Aabb) -> io::Result<Vec<VoxelShape>> {
+        Ok(Vec::new())
+    }
+    fn movement_border(&mut self, _: EntityIdentity, _: Aabb) -> io::Result<Option<VoxelShape>> {
+        Ok(None)
+    }
+}
+
+/// A player's box with its feet at `at`.
+fn player_at(at: Vec3) -> Aabb {
+    Aabb::new(at, Vec3::new(at.x + 0.6, at.y + 1.8, at.z + 0.6))
+}
+
+fn resolve_in(world: &mut Wall, bounds: Aabb, movement: Vec3) -> Vec3 {
+    resolve_world_movement(
+        world,
+        MovementRequest {
+            entity: EntityIdentity(0),
+            context: CollisionContext::empty(false),
+            bounds,
+            movement,
+            max_step: 0.6,
+            on_ground: false,
+            candidate_budget: 1_000_000,
+        },
+    )
+    .expect("a movement of any size resolves")
+}
+
+/// Lyle's crash (World Map, world Manaco, Y 6.2 million over Europe): sprint-flying at
+/// high-altitude speed moved the player about 2 x 10^5 blocks a tick on a diagonal, whose sweep
+/// passed Java's int cell cursor and ended the game ("collision scan exceeds the positive
+/// Java-int cursor domain"). Such a move now resolves, and walks only its axes' sweeps.
+#[test]
+fn a_high_altitude_diagonal_flight_tick_moves_instead_of_ending_the_game() {
+    let feet = Vec3::new(763_976.0, 6_185_189.0, -4_813_617.0);
+    let movement = Vec3::new(-41_000.0, -3.5, -208_000.0);
+    assert!(
+        scan_cells(player_at(feet).expand_towards(movement)).is_none(),
+        "this move's whole sweep is past the cursor domain"
+    );
+    let mut world = Wall { wall: None, cells: 0 };
+    assert_eq!(resolve_in(&mut world, player_at(feet), movement), movement);
+    assert!(world.cells < 10_000_000, "{} cells read", world.cells);
+    // Big but under the cursor domain (a diagonal at about Y 1 million): split too, so a tick
+    // stays quick instead of reading a billion cells.
+    let movement = Vec3::new(17_000.0, 0.0, 17_000.0);
+    assert!(scan_cells(player_at(feet).expand_towards(movement)).is_some());
+    let mut world = Wall { wall: None, cells: 0 };
+    assert_eq!(resolve_in(&mut world, player_at(feet), movement), movement);
+    assert!(world.cells < 1_000_000, "{} cells read", world.cells);
+}
+
+/// The split move still stops at a wall where vanilla's does: the larger horizontal axis first,
+/// the wall ends that axis at its face, the other axis then moves in full.
+#[test]
+fn a_split_move_stops_at_a_wall_on_its_axis() {
+    let feet = Vec3::new(0.0, 6_000_000.0, 0.0);
+    let movement = Vec3::new(150_000.0, 0.0, 30_000.0);
+    let mut world = Wall { wall: Some(100_000), cells: 0 };
+    let resolved = resolve_in(&mut world, player_at(feet), movement);
+    // The box's east face (x + 0.6) stops at the wall's west face, x = 100000.
+    assert!((resolved.x - (100_000.0 - 0.6)).abs() < 1e-6, "{resolved:?}");
+    assert_eq!(resolved.y, 0.0);
+    assert_eq!(resolved.z, 30_000.0);
+    // Past the cursor domain on a diagonal too.
+    let movement = Vec3::new(150_000.0, 0.0, 120_000.0);
+    let mut world = Wall { wall: Some(100_000), cells: 0 };
+    let resolved = resolve_in(&mut world, player_at(feet), movement);
+    assert!((resolved.x - (100_000.0 - 0.6)).abs() < 1e-6, "{resolved:?}");
+    assert_eq!(resolved.z, 120_000.0);
+}
+
+/// A movement small enough to scan whole is resolved as before, wall or not.
+#[test]
+fn moves_under_the_whole_sweep_limit_resolve_as_one_box() {
+    let feet = Vec3::new(10.0, 64.0, 10.0);
+    let movement = Vec3::new(40.0, 0.0, 40.0);
+    let mut world = Wall { wall: Some(30), cells: 0 };
+    let resolved = resolve_in(&mut world, player_at(feet), movement);
+    assert!((resolved.x - (30.0 - 10.6)).abs() < 1e-6, "{resolved:?}");
+    assert_eq!(resolved.z, 40.0);
+}
