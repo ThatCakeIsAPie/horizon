@@ -3,8 +3,7 @@
 use super::{FAR_TILE, PackAtlas, game_terrain, with_far};
 use horizon_shaders::{GameInputs, GbuffersInputs, GeometryInputs};
 
-const DROP_FAR: &str =
-    "    if ((hz_uv_scale > (1.0 / 1024.0))) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n";
+const DROP_FAR: &str = "    if ((hz_uv_scale > (1.0 / 1024.0)) && hz_ProjectionMatrix[3][3] == 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n";
 const DROP_NEAR: &str =
     "    if (!(hz_uv_scale > (1.0 / 1024.0))) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n";
 const WATER: u16 = 5;
@@ -205,5 +204,62 @@ fn the_split_inputs_translate_with_a_dh_pack() {
     for (flat, mode, far, near, notes) in checked {
         assert_eq!(mode, horizon_shaders::FarMode::Dh, "flat {flat}: {notes:?}");
         assert!(far && near, "flat {flat}: {notes:?}");
+    }
+}
+
+/// The drop-far line reads the program's own projection, which differs by pass: it is set from
+/// `gbufferProjection` in the main pass, `dhProjection` for `dh_*`, `shadowProjection` in the
+/// shadow pass (the shadow programs share the near terrain's inputs). Every program that gets
+/// the line translates with `hz_ProjectionMatrix` in its vertex stage, shadow ones included.
+/// The values the line tells passes by are in `pack_uniforms`' tests.
+#[test]
+fn the_shared_shadow_inputs_translate_with_the_projection_the_drop_reads() {
+    let dir = std::env::temp_dir().join(format!("hz-far-shadow-{}", std::process::id()));
+    let shaders = dir.join("shaders");
+    std::fs::create_dir_all(&shaders).unwrap();
+    let vertex = "#version 120\nvarying vec4 tint;\nvoid main(){\n    tint = gl_Color;\n    gl_Position = gl_ProjectionMatrix * gl_ModelViewMatrix * gl_Vertex;\n}\n";
+    let lit = "#version 120\n/* DRAWBUFFERS:0 */\nuniform sampler2D shadowtex0;\nvarying vec4 tint;\nvoid main(){gl_FragData[0]=tint * texture2D(shadowtex0, tint.xy).x;}\n";
+    let plain = "#version 120\n/* DRAWBUFFERS:0 */\nvarying vec4 tint;\nvoid main(){gl_FragData[0]=tint;}\n";
+    for (name, text) in [
+        ("gbuffers_terrain.vsh", vertex),
+        ("gbuffers_terrain.fsh", lit),
+        ("dh_terrain.vsh", vertex),
+        ("dh_terrain.fsh", plain),
+        ("shadow.vsh", vertex),
+        ("shadow.fsh", plain),
+    ] {
+        std::fs::write(shaders.join(name), text).unwrap();
+    }
+    let pack = horizon_shaders::Pack::open(&dir).unwrap();
+    let mut macros = horizon_shaders::Macros::standard();
+    macros.define_distant_horizons();
+    let inputs = with_far(game(), true, &[WATER], &[LAVA]);
+    let post = horizon_shaders::load_post(
+        &pack,
+        "",
+        &horizon_shaders::Properties::default(),
+        &macros,
+        &inputs,
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(post.shadow_pass, "{:?}", post.notes);
+    assert_eq!(post.far.mode, horizon_shaders::FarMode::Dh, "{:?}", post.notes);
+    let programs = [
+        ("terrain", &post.terrain),
+        ("shadow", &post.shadow),
+        ("shadow water", &post.shadow_water),
+        ("far terrain", &post.far.terrain),
+    ];
+    for (name, program) in programs {
+        let program = program
+            .as_ref()
+            .and_then(|p| p.program.as_ref())
+            .unwrap_or_else(|| panic!("{name} loads: {:?}", post.notes));
+        let reads = program
+            .vertex
+            .global_variables
+            .iter()
+            .any(|(_, v)| v.name.as_deref() == Some("hz_ProjectionMatrix"));
+        assert!(reads, "{name} has the projection the line reads");
     }
 }

@@ -12914,6 +12914,9 @@ impl Renderer {
                     }) {
                         return;
                     }
+                    // The far programs draw the camera's calls; the vertices' own drop lines
+                    // (`pack_atlas::with_far`) say which program keeps which.
+                    let list = list.camera_list();
                     match flat {
                         Some(flat) => {
                             let [shadow, shadow_translucent] = flat.shadow_calls;
@@ -12922,6 +12925,7 @@ impl Renderer {
                                 L::Translucent => flat.translucent_calls(),
                                 L::ShadowSolid => &flat.calls[shadow..shadow_translucent],
                                 L::ShadowTranslucent => flat.shadow_translucent_calls(),
+                                L::FarSolid | L::FarTranslucent => unreachable!("camera_list"),
                             };
                             match geometry {
                                 Some((instances, layout)) => {
@@ -12959,6 +12963,7 @@ impl Renderer {
                                 L::ShadowTranslucent => {
                                     (shadow_first + shadow_solid, shadow_translucent)
                                 }
+                                L::FarSolid | L::FarTranslucent => unreachable!("camera_list"),
                             };
                             self.draw_sections(rp, &self.indirect, 0, first, count);
                         }

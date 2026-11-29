@@ -2859,6 +2859,28 @@ pub(super) mod initial_history_tests {
         }
     }
 
+    /// The far-terrain drop in the terrain inputs (`pack_atlas::MAIN_PASS`) tells the main pass
+    /// from the shadow pass by the projection's `[3][3]`: 0 for the frame's and the far view's
+    /// perspective, not for the shadow camera's (orthographic, or perspective with its eye).
+    #[test]
+    fn only_the_shadow_projection_has_a_last_element() {
+        let hud = HudBatch::scratch([800, 450]);
+        let f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        with_far_view(2048.0, &mut u, &f, [800, 450]);
+        for name in ["gbufferProjection", "dhProjection"] {
+            assert_eq!(float(&u, name)[15], 0.0, "{name}");
+        }
+        for fov in [None, Some(45.0)] {
+            let shadow = Shadow {
+                fov,
+                ..Shadow::default()
+            };
+            let (_, projection) = shadow_camera(Vec3::Y, DVec3::ZERO, &shadow);
+            assert_ne!(projection.col(3)[3], 0.0, "shadowMapFov {fov:?}");
+        }
+    }
+
     pub(in crate::gfx) fn frame(hud: &HudBatch) -> Frame<'_> {
         Frame {
             eye: glam::DVec3::ZERO,

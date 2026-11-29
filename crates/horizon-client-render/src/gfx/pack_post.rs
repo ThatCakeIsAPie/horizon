@@ -121,6 +121,12 @@ enum Source {
     Depth1,
     /// `depthtex2`: depth without translucent terrain and without the first-person hand.
     Depth2,
+    /// `dhDepthTex0` (and `dhDepthTex`): the far geometry's depth (spec 2.7), window depth of
+    /// the far projection. 1.0 everywhere without far passes drawing into it.
+    DhDepth0,
+    /// `dhDepthTex1`: the far geometry's depth before its translucent part (a copy taken before
+    /// far water).
+    DhDepth1,
     Noise,
     /// A 1×1 stand-in for names this slice does not provide yet.
     Dummy,
@@ -186,6 +192,8 @@ impl SamplerKind {
             Source::Depth
             | Source::Depth1
             | Source::Depth2
+            | Source::DhDepth0
+            | Source::DhDepth1
             | Source::ShadowDepth(_, false)
             | Source::WaterMask => Self::Nearest,
             Source::Noise => Self::Repeat,
@@ -473,6 +481,9 @@ struct Pass {
     /// The entity program without colour writes, for the boats' water patches
     /// (`RenderTypes.waterMask`: depth only, so no water shows inside a hull).
     water_mask: Option<Slot<wgpu::RenderPipeline>>,
+    /// A far terrain pass of `FarMode::Dh`: tests and writes the far view's depth
+    /// (`Targets::dh_depth`) instead of the frame's, as its projection is not the frame's.
+    far_depth: bool,
     layout: wgpu::BindGroupLayout,
     ubo: wgpu::Buffer,
     block: Vec<u8>,
@@ -568,6 +579,14 @@ struct FinalTarget {
     view: wgpu::TextureView,
 }
 
+/// The depth of the far geometry (spec 2.7), window-sized, in the far projection's window depth:
+/// `depth` (`dhDepthTex0`) is what the far passes of `FarMode::Dh` test and write, and `copy`
+/// (`dhDepthTex1`) holds it as it was before far translucent terrain.
+struct DhDepth {
+    depth: (wgpu::Texture, wgpu::TextureView),
+    copy: (wgpu::Texture, wgpu::TextureView),
+}
+
 struct Targets {
     size: [u32; 2],
     /// A and B of each buffer used.
@@ -580,6 +599,8 @@ struct Targets {
     depth2: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// The boats' water patches' depth, when translucent terrain reads it (`Source::WaterMask`).
     water_mask: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// The far view's depth, in `FarMode::Dh`.
+    dh_depth: Option<DhDepth>,
     /// Both sides' mip chains of the buffers with mipmaps (`color` is their first level).
     mips: [Option<[Mips; 2]>; BUFFERS],
     /// Where a pass that both samples and stores a buffer samples it from.
@@ -681,6 +702,13 @@ pub struct PackPost {
     terrain_cutout: Option<Pass>,
     /// What draws translucent terrain (`gbuffers_water` or its fallback), after `deferred`.
     water: Option<Pass>,
+    /// What draws opaque and cutout far terrain (`dh_terrain`, or the near chain's program), right
+    /// before `terrain`, and translucent far terrain (`dh_water`...), right before `water` (spec
+    /// 2.7). Both `None` unless the pack has far programs (`horizon_shaders::Post::far`).
+    far_terrain: Option<Pass>,
+    far_water: Option<Pass>,
+    /// The far programs are `dh_*` ones: they draw into the far view's depth (`Targets::dh_depth`).
+    dh: bool,
     /// The pack has no program for solid and cutout terrain, or for translucent terrain:
     /// nothing draws it (`horizon_shaders::Post::terrain_undrawn`).
     terrain_undrawn: bool,
@@ -980,6 +1008,8 @@ fn source(name: &str, shadow_space: bool, shadow_pass: bool, watershadow: bool) 
         "depthtex0" | "gdepthtex" => Source::Depth,
         "depthtex1" => Source::Depth1,
         "depthtex2" => Source::Depth2,
+        "dhDepthTex0" | "dhDepthTex" => Source::DhDepth0,
+        "dhDepthTex1" => Source::DhDepth1,
         "noisetex" => Source::Noise,
         "texture" | "gtexture" | "tex" => Source::Atlas,
         "lightmap" => Source::Lightmap,
@@ -1235,19 +1265,34 @@ fn attach(
     })
 }
 
-/// Which of the frame's terrain draws: the camera's solid or translucent ones, or the shadow
-/// camera's.
+/// Which of the frame's terrain draws: the camera's solid or translucent ones, the same for the
+/// far programs (`FarSolid`, `FarTranslucent`: the game's draws of the camera's lists, whose
+/// vertices the far and near programs split between them, spec 2.7), or the shadow camera's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TerrainList {
     Solid,
     Translucent,
+    FarSolid,
+    FarTranslucent,
     ShadowSolid,
     ShadowTranslucent,
 }
 
 impl TerrainList {
     fn translucent(self) -> bool {
-        matches!(self, Self::Translucent | Self::ShadowTranslucent)
+        matches!(
+            self,
+            Self::Translucent | Self::FarTranslucent | Self::ShadowTranslucent
+        )
+    }
+
+    /// The camera's list whose draws this one issues: the far lists draw the near ones' calls.
+    pub(super) fn camera_list(self) -> Self {
+        match self {
+            Self::FarSolid => Self::Solid,
+            Self::FarTranslucent => Self::Translucent,
+            other => other,
+        }
     }
 }
 
@@ -1707,6 +1752,8 @@ fn bindings(
                     Source::Depth
                     | Source::Depth1
                     | Source::Depth2
+                    | Source::DhDepth0
+                    | Source::DhDepth1
                     | Source::ShadowDepth(..)
                     | Source::WaterMask => wgpu::TextureSampleType::Float { filterable: false },
                     // Unfilterable on WebGPU-level devices; the lightmap is sampled at texel centres.
@@ -2210,6 +2257,7 @@ fn build_pass(
         pipeline: Pipeline::Render(pipeline),
         sky_parts,
         water_mask,
+        far_depth: false,
         layout,
         samplers,
         writes,
@@ -2367,6 +2415,7 @@ fn build_compute(
         },
         sky_parts: None,
         water_mask: None,
+        far_depth: false,
         layout,
         samplers,
         writes: Vec::new(),
@@ -2795,6 +2844,25 @@ impl PackPost {
             .water
             .zip(terrain_geometry.as_ref())
             .and_then(|(p, g)| build(p, Some(g)));
+        // The far terrain (spec 2.7) draws from the same vertices with its own programs: the near
+        // programs and these each drop the other's vertices (`pack_atlas::with_far`). Translucent
+        // far terrain needs opaque far terrain's program to be there.
+        let far_mode = post.far.mode;
+        let mut far_terrain = post
+            .far
+            .terrain
+            .zip(terrain_geometry.as_ref())
+            .and_then(|(p, g)| build(p, Some(g)));
+        let mut far_water = post
+            .far
+            .water
+            .zip(terrain_geometry.as_ref())
+            .filter(|_| far_terrain.is_some())
+            .and_then(|(p, g)| build(p, Some(g)));
+        let dh = far_mode == horizon_shaders::FarMode::Dh && far_terrain.is_some();
+        for pass in far_terrain.iter_mut().chain(far_water.iter_mut()) {
+            pass.far_depth = dh;
+        }
         // The shadow pass draws terrain faces from both sides, as Iris 1.11.7 does (#9033): a
         // cave ceiling faces away from the sun, and is often all that shadows the cave.
         let shadow_geometry = terrain_geometry.as_ref().map(|g| Geometry {
@@ -3076,6 +3144,21 @@ impl PackPost {
         if let Some(w) = &water {
             notes.push(format!("translucent terrain draws with {}", w.name));
         }
+        // Timed (and labelled) apart from the passes that run the same program.
+        if let Some(pass) = &mut far_terrain {
+            notes.push(format!("far terrain draws with {}", pass.name));
+            if !dh {
+                pass.name.push_str(" (far)");
+            }
+        }
+        if let (Some(water), Some(terrain)) = (&mut far_water, &far_terrain) {
+            notes.push(format!("translucent far terrain draws with {}", water.name));
+            if !dh {
+                water.name.push_str(" (far, translucent)");
+            } else if water.name == terrain.name {
+                water.name.push_str(" (translucent)");
+            }
+        }
         // Timed (and labelled) apart from the solid shadow pass that runs the same program.
         let mut shadow_water = shadow_water;
         if let Some(p) = &mut shadow_water {
@@ -3136,13 +3219,14 @@ impl PackPost {
                 .iter()
                 .filter(|p| matches!(p.group, Group::Deferred | Group::Composite | Group::Final))
                 .chain(&water)
+                .chain(&far_water)
                 .chain(weather.iter().take(1).flatten())
                 .flat_map(|p| std::iter::once(p).chain(&p.compute))
                 .any(|p| p.samplers.iter().any(|s| s.source == source))
         };
         let reads_depth2 = reads_depth(Source::Depth2);
         // Without a shader hand, depth1 also serves depth2: both exclude only translucency.
-        let depth1 = (water.is_some() || hand.is_some())
+        let depth1 = (water.is_some() || far_water.is_some() || hand.is_some())
             && (reads_depth(Source::Depth1) || (hand.is_none() && reads_depth2));
         let depth2 = hand.is_some() && reads_depth2;
         let water_mask = (water.iter())
@@ -3155,6 +3239,7 @@ impl PackPost {
                 .chain(&terrain)
                 .chain(&terrain_cutout)
                 .chain(&water))
+            .chain(far_terrain.iter().chain(&far_water))
             .chain(shadow_terrain.iter().chain(&shadow_water))
             .chain(sky.iter().flat_map(|s| s.basic.iter().chain(&s.textured)))
             .chain(entities.iter().flat_map(|e| e.passes.iter().flatten()))
@@ -3217,11 +3302,13 @@ impl PackPost {
             let first = sky
                 .iter()
                 .flat_map(|s| s.basic.iter().chain(&s.textured))
+                .chain(&far_terrain)
                 .chain(&terrain)
                 .chain(&terrain_cutout)
                 .chain(entities.iter().flat_map(|e| e.passes.iter().flatten()))
                 .chain(&clouds)
                 .chain(&lines)
+                .chain(&far_water)
                 .chain(&water)
                 .chain(weather.iter().take(1).flatten())
                 .chain(hand.iter().map(|h| &h.0))
@@ -3416,6 +3503,9 @@ impl PackPost {
             terrain,
             terrain_cutout,
             water,
+            far_terrain,
+            far_water,
+            dh,
             terrain_undrawn,
             water_undrawn,
             sky,
@@ -3644,6 +3734,8 @@ impl PackPost {
             .chain(&mut self.terrain)
             .chain(&mut self.terrain_cutout)
             .chain(&mut self.water)
+            .chain(&mut self.far_terrain)
+            .chain(&mut self.far_water)
             .chain(sky)
             .chain(entities)
             .chain(&mut self.clouds)
@@ -3831,6 +3923,24 @@ impl PackPost {
                             _ => &targets.depth,
                         },
                     },
+                    // The far depth, or the white stand-in (1.0) where none is drawn. The far
+                    // passes draw into it, so they read the stand-in; so does the far solid pass
+                    // and the near ones before the copy, for `dhDepthTex1`.
+                    Source::DhDepth0 if !pass.far_depth => {
+                        targets.dh_depth.as_ref().map_or(&self.dummy, |d| &d.depth.1)
+                    }
+                    Source::DhDepth1
+                        if matches!(
+                            pass.group,
+                            Group::Deferred
+                                | Group::Composite
+                                | Group::Final
+                                | Group::Translucent
+                        ) =>
+                    {
+                        targets.dh_depth.as_ref().map_or(&self.dummy, |d| &d.copy.1)
+                    }
+                    Source::DhDepth0 | Source::DhDepth1 => &self.dummy,
                     Source::Noise => &self.noise,
                     Source::Dummy if s.dimension == wgpu::TextureViewDimension::D3 => {
                         &self.dummy_3d
@@ -4054,8 +4164,9 @@ impl PackPost {
             color_attachments: &attachments,
             timestamp_writes,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: match &targets.water_mask {
-                    Some((_, view)) if water_mask => view,
+                view: match (&targets.water_mask, &targets.dh_depth) {
+                    (Some((_, view)), _) if water_mask => view,
+                    (_, Some(far)) if pass.far_depth => &far.depth.1,
                     _ => shadow.map_or(&targets.depth, |s| &s.depth.1),
                 },
                 depth_ops: Some(depth_ops),
@@ -4089,6 +4200,8 @@ impl PackPost {
             TerrainList::Solid if cutout => &mut self.terrain_cutout,
             TerrainList::Solid => &mut self.terrain,
             TerrainList::Translucent => &mut self.water,
+            TerrainList::FarSolid => &mut self.far_terrain,
+            TerrainList::FarTranslucent => &mut self.far_water,
             TerrainList::ShadowSolid => &mut self.shadow_terrain,
             TerrainList::ShadowTranslucent => &mut self.shadow_water,
         }
@@ -4476,6 +4589,12 @@ impl PackPost {
         if super::sky_visible(frame) || super::end_fog_sky(frame) {
             self.draw_sky(device, queue, encoder, size, frame);
         }
+        // Far terrain first, into the far depth (or, drawn as the near terrain is, the frame's).
+        // Its depth then holds only it: `dhDepthTex1` is that.
+        if self.far_terrain.is_some() {
+            self.draw_terrain(device, queue, encoder, size, TerrainList::FarSolid, terrain);
+            self.copy_dh_depth(encoder);
+        }
         self.draw_terrain(device, queue, encoder, size, TerrainList::Solid, terrain);
         self.draw_entities(device, queue, encoder, size, false);
         self.draw_lines(device, queue, encoder, size);
@@ -4654,7 +4773,40 @@ impl PackPost {
         self.cloud_draw = clouds.filter(|c| c.quads > 0);
     }
 
-    /// Translucent terrain, then the entity parts drawn after deferred.
+    /// The far depth as it is now into `dhDepthTex1`.
+    fn copy_dh_depth(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(far) = self.targets.as_ref().and_then(|t| t.dh_depth.as_ref()) {
+            encoder.copy_texture_to_texture(
+                far.depth.0.as_image_copy(),
+                far.copy.0.as_image_copy(),
+                far.depth.0.size(),
+            );
+        }
+    }
+
+    /// The far depth cleared to 1.0, and so `dhDepthTex1`: what a program reads before the far
+    /// passes draw this frame, as without far passes.
+    fn clear_dh_depth(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(far) = self.targets.as_ref().and_then(|t| t.dh_depth.as_ref()) else {
+            return;
+        };
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Shader pack far depth clear"),
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &far.depth.1,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.copy_dh_depth(encoder);
+    }
+
+    /// Far translucent terrain, then translucent terrain, then the entity parts drawn after
+    /// deferred.
     fn draw_translucent(
         &mut self,
         device: &wgpu::Device,
@@ -4663,6 +4815,14 @@ impl PackPost {
         size: [u32; 2],
         terrain: &mut TerrainDraw<'_>,
     ) {
+        self.draw_terrain(
+            device,
+            queue,
+            encoder,
+            size,
+            TerrainList::FarTranslucent,
+            terrain,
+        );
         self.draw_terrain(
             device,
             queue,
@@ -4897,6 +5057,8 @@ impl PackPost {
                     &self.terrain,
                     &self.terrain_cutout,
                     &self.water,
+                    &self.far_terrain,
+                    &self.far_water,
                     &self.clouds,
                     &self.lines,
                     &self.hand_water,
@@ -4936,6 +5098,8 @@ impl PackPost {
             .chain(&mut self.terrain)
             .chain(&mut self.terrain_cutout)
             .chain(&mut self.water)
+            .chain(&mut self.far_terrain)
+            .chain(&mut self.far_water)
             .chain(sky)
             .chain(entities)
             .chain(&mut self.clouds)
@@ -5095,6 +5259,20 @@ impl PackPost {
             (t, view)
         });
         self.water_mask_dirty = true;
+        let dh_depth = self.dh.then(|| {
+            let make = |label, usage| {
+                let t = texture(label, depth32, usage);
+                let view = t.create_view(&Default::default());
+                (t, view)
+            };
+            DhDepth {
+                depth: make(
+                    "dhDepthTex0",
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                ),
+                copy: make("dhDepthTex1", wgpu::TextureUsages::COPY_DST),
+            }
+        });
         let scratch = std::array::from_fn(|i| {
             (self.copied & 1 << i != 0).then(|| {
                 // A copy also read as an image before a dispatch.
@@ -5130,6 +5308,7 @@ impl PackPost {
             depth1,
             depth2,
             water_mask,
+            dh_depth,
             mips,
         });
         self.forget_groups();
@@ -5415,6 +5594,8 @@ impl PackPost {
             });
             self.water_mask_dirty = false;
         }
+        // The far depth reads 1.0 (nothing drawn) until the far passes draw it this frame.
+        self.clear_dh_depth(encoder);
         // A resolution scale leaves the picture smaller (or larger) than the window: the pack's
         // `final` draws it at the picture's size, and one copy takes it to the window (#9291).
         let final_view = if size != window && self.passes.iter().any(|p| p.group == Group::Final) {
@@ -5697,6 +5878,7 @@ impl PackPost {
         // A water-only pack still needs the opaque phase to populate requested snapshots.
         let mut terrain_drawn = self.terrain.is_none()
             && self.terrain_cutout.is_none()
+            && self.far_terrain.is_none()
             && self.sky.is_none()
             && !self.entities.as_ref().is_some_and(Entities::drawn)
             && self.clouds.is_none()
@@ -5710,7 +5892,10 @@ impl PackPost {
                 .zip(e.late)
                 .any(|(p, late)| p.is_some() && late)
         });
-        let mut water_drawn = self.water.is_none() && self.weather.is_none() && !late_entities;
+        let mut water_drawn = self.water.is_none()
+            && self.far_water.is_none()
+            && self.weather.is_none()
+            && !late_entities;
         let mut shadow_drawn = false;
         for pass in &mut passes {
             if pass.group == Group::Setup && !self.setup_pending {

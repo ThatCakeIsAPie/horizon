@@ -767,11 +767,20 @@ pub fn game_terrain(
 /// anything above 1/1024 is a tile (the same test `solid` makes).
 pub(crate) const FAR_TILE: &str = "(hz_uv_scale > (1.0 / 1024.0))";
 
-/// Appended to a program's `after`: the vertex lands outside the clip volume (as `game_terrain`'s
-/// parts do), so the program draws no far tile.
+/// A perspective projection's last row is `(0, 0, -1, 0)`: its `[3][3]` is 0. The shadow
+/// camera's is not: an orthographic projection's is 1 and a perspective one's (`shadowMapFov`,
+/// with its eye offset) is the eye's distance. `hz_ProjectionMatrix` is what the translator
+/// sets from the program's own camera (the frame's, `dhProjection`, or the shadow's) before
+/// `after` runs, so this tells the shadow pass from the others in the terrain inputs the shadow
+/// programs share with the main pass.
+const MAIN_PASS: &str = "hz_ProjectionMatrix[3][3] == 0.0";
+
+/// Appended to a program's `after`: in the main pass the vertex lands outside the clip volume
+/// (as `game_terrain`'s parts do), so the program draws no far tile. The shadow pass keeps them
+/// (the far tiles cast shadows through the normal shadow programs; `dh_shadow` is not drawn).
 fn drop_far(inputs: &mut horizon_shaders::GbuffersInputs) {
     inputs.after.push_str(&format!(
-        "    if ({FAR_TILE}) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
+        "    if ({FAR_TILE} && {MAIN_PASS}) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
     ));
 }
 
