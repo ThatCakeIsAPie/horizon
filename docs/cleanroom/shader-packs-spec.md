@@ -413,8 +413,8 @@ where 5.1 has `gl_MultiTexCoord1`; Horizon gives both the same value, OQ-41) and
 `[SD:dh-support]`. In `dh_terrain` and `dh_water`, `gl_ProjectionMatrix` is `dhProjection` and
 `gl_ProjectionMatrixInverse` is `dhProjectionInverse`; the model-view matrix is the frame's, as for `gbuffers_*`.
 In `dh_shadow` the matrices are the shadow camera's (2.4, 5.2), whose projection the far terrain keeps
-`[SD:dh-support]`. Far terrain drawn by a `gbuffers_*` program (rule 2) gets that program's matrices with the far
-view's projection: the game's near and far planes cannot hold far terrain.
+`[SD:dh-support]`. Far terrain drawn by a `gbuffers_*` program (rule 2) gets the game's matrices, as near terrain
+does: it is drawn into the main depth like near terrain, in a second pass.
 
 **Uniforms** (declared as in 5.2; a program may declare any subset) `[SD:dh-support]`:
 
@@ -428,6 +428,12 @@ view's projection: the game's near and far planes cannot hold far terrain.
 | `dhPreviousProjection` | `mat4` | the previous frame's `dhProjection` |
 
 A pack that linearises `dhDepthTex0` must use `dhNearPlane` and `dhFarPlane`, not `near` and `far` of 5.2.
+
+Horizon's values (the pages give none; implementer's choice): `dhNearPlane` is 16 blocks; `dhFarPlane` is 1.5 times the
+far view's distance in blocks, in 512 to 1,000,000 (512 without a far view; a whole-world far view, which has no
+distance, counts as 2^26 blocks and so gets 1,000,000); `dhRenderDistance` is that distance in blocks. `dhProjection` is
+the perspective of `gbufferProjection`'s field of view and aspect ratio between those planes, in the same OpenGL
+convention. `dhPreviousProjection` is the previous frame's, and the current one on the first frame.
 
 **Depth samplers** `[SD:dh-support]`: `dhDepthTex0` and `dhDepthTex1` "behave identically to" `depthtex0` and
 `depthtex1` (6.2) except for their planes and content. `dhDepthTex0` holds the depth of far terrain and far water (all of

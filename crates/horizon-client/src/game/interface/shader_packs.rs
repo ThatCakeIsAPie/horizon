@@ -395,6 +395,20 @@ mod block_tag_source_tests {
     }
 }
 
+/// Whether `pack` has a `dh_terrain` program (a vertex or a fragment stage) in the folder of its
+/// dimension: the pack draws far terrain with its own programs (spec 2.7 rule 1) when the game
+/// has a far view. A pack's folder replaces the base one, so the base's files do not count in it.
+fn pack_has_dh(pack: &Pack, folder: &str) -> bool {
+    ["vsh", "fsh"].iter().any(|ext| {
+        let file = format!("dh_terrain.{ext}");
+        pack.exists(&if folder.is_empty() {
+            file
+        } else {
+            format!("{folder}/{file}")
+        })
+    })
+}
+
 /// The ids a pack gives entities and block entities (4.1, 5.3), for the spans of the entity
 /// geometry.
 #[cfg_attr(test, derive(Default))]
@@ -469,6 +483,11 @@ impl Game<'_> {
                 .free(std::mem::take(&mut self.pending_uploads));
             self.streaming.reload_sections(&mut self.world);
         }
+        // The game's far view: what packs with `dh_terrain` load for (`begin_pack_far`).
+        let far_chunks = self.lod_distance();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_far_view_chunks(far_chunks);
+        }
         let selected = picked_pack(&self.settings).to_owned();
         let path = self.native_shaders.resolve_path(
             &Self::shader_packs_dir(),
@@ -488,6 +507,14 @@ impl Game<'_> {
             if let Some(renderer) = &mut self.renderer {
                 renderer.drop_shader_packs();
             }
+        }
+        // The far view turned on or off since a pack with `dh_terrain` loaded: it loads again, as
+        // when its options change (`save_shader_options`).
+        if let Some(renderer) = &mut self.renderer
+            && renderer.pack_far_stale()
+        {
+            self.pack_ids = None;
+            renderer.drop_shader_packs();
         }
         // A pack whose pipelines were building runs once they are built, or is turned off.
         if let Some((dimension, name, started, report)) =
@@ -550,8 +577,15 @@ impl Game<'_> {
             let loaded = horizon_client::crash::contain(|| {
                 match Pack::open(&path).map(|p| p.with_chosen(chosen_shader_options(name))) {
                     Ok(pack) => {
+                        // The far view draws with a pack that has `dh_terrain` (spec 2.7 rule 1):
+                        // its terrain inputs, and `DISTANT_HORIZONS` for its conditionals, follow.
+                        let folder = dimension_folder_named(&pack, self.dim.id(), dimension);
+                        let far = renderer.begin_pack_far(pack_has_dh(&pack, &folder));
                         let mut macros = Macros::standard();
                         renderer.define_pack_macros(&mut macros);
+                        if far {
+                            macros.define_distant_horizons();
+                        }
                         // Its conditionals test the pack's options too.
                         let (properties, notes) =
                             horizon_shaders::read_properties(&pack, &mut macros);
@@ -579,7 +613,15 @@ impl Game<'_> {
                                 })
                                 .collect(),
                         );
-                        let folder = dimension_folder_named(&pack, self.dim.id(), dimension);
+                        renderer.set_pack_water_layers(
+                            ["water_still", "water_flow"]
+                                .iter()
+                                .filter_map(|f| {
+                                    let name = format!("minecraft:block/{f}");
+                                    self.pack.render.sprite_layers.get(&name).map(|&l| l as u16)
+                                })
+                                .collect(),
+                        );
                         let inputs = renderer.pack_inputs();
                         let mut post = load_post(&pack, &folder, &properties, &macros, &inputs);
                         // Textures that name one of the game's: from the resource packs over
@@ -786,6 +828,10 @@ impl Game<'_> {
             mood: self.ambience.moodiness,
             still_ticks: self.clock.still().then(|| self.visual_ticks()),
             frame_timing: None,
+            far_view_distance: self
+                .renderer
+                .as_ref()
+                .map_or(0.0, |renderer| renderer.far_view_blocks()),
         }
     }
 
@@ -857,6 +903,10 @@ impl Game<'_> {
         let mut macros = Macros::standard();
         if let Some(renderer) = &self.renderer {
             renderer.define_pack_macros(&mut macros);
+            // As the loaded pack read them (the page opens over that one).
+            if renderer.pack_far() {
+                macros.define_distant_horizons();
+            }
         }
         let name = &self.settings.horizon.shader_pack;
         self.settings.shader_options = read_shader_options(name, &self.settings.language, &macros);
@@ -1648,5 +1698,32 @@ mod native_pack_tests {
         assert_eq!(active_pack("golden_hour", &mods), "golden_hour");
         mods.installed[0].native = None;
         assert_eq!(active_pack(owned, &mods), owned);
+    }
+}
+
+#[cfg(test)]
+mod far_view_tests {
+    use super::*;
+
+    #[test]
+    fn a_pack_draws_far_terrain_itself_only_with_dh_terrain_in_its_folder() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/fixtures/shaderpacks");
+        let with = Pack::open(&fixtures.join("dh-known-colour")).unwrap();
+        let without = Pack::open(&fixtures.join("no-dh")).unwrap();
+        assert!(pack_has_dh(&with, ""));
+        assert!(!pack_has_dh(&without, ""));
+        // A dimension folder replaces the base one: the base's program is not in `world-1`.
+        assert!(!pack_has_dh(&with, "world-1"));
+
+        let root = std::env::temp_dir().join(format!("horizon-dh-folder-{}", std::process::id()));
+        let folder = root.join("shaders/world-1");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Either stage counts: the loader then says why a half program is not used.
+        std::fs::write(folder.join("dh_terrain.fsh"), "void main(){}").unwrap();
+        let nether = Pack::open(&root).unwrap();
+        let found = (pack_has_dh(&nether, "world-1"), pack_has_dh(&nether, ""));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, (true, false));
     }
 }
