@@ -19,7 +19,7 @@
 //! A curve left out is today's formula exactly, so a world without curves
 //! generates as before. The curves apply at the blend's corners, in the CPU
 //! blend ([`super::biomes::BiomeBlend`]) and in the far view's GPU biome pass
-//! and its CPU twin ([`TerrainCurves::gpu_words`], [`eval_words`]), so the
+//! and its CPU twin ([`BiomeCurves::gpu_words`], [`eval_words`]), so the
 //! terrain near and far and the density bounds see the same columns.
 
 use super::biomes::{convert_height, convert_variation};
@@ -32,7 +32,7 @@ pub const BIOME_HEIGHT_RANGE: [f64; 2] = [-1.8, 1.5];
 pub const BIOME_VARIATION_RANGE: [f64; 2] = [0.0, 1.225];
 /// The most points a terrain curve may have.
 pub const MAX_CURVE_POINTS: usize = 32;
-/// The words before the curves' points in [`TerrainCurves::gpu_words`].
+/// The words before the curves' points in [`BiomeCurves::gpu_words`].
 pub const GPU_HEADER_WORDS: usize = 8;
 
 /// Where the editor puts the height and roughness curves' points: the biome
@@ -44,7 +44,7 @@ pub const HILLS_POINTS: [f64; 5] = [0.0, 0.3, 0.6, 0.9, 1.225];
 
 /// The compiled curves of one generator.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TerrainCurves {
+pub struct BiomeCurves {
     height: Option<UserFunction>,
     roughness: Option<UserFunction>,
     hills: Option<UserFunction>,
@@ -61,7 +61,7 @@ fn set(c: &Option<UserFunction>) -> Option<UserFunction> {
     c.as_ref().filter(|f| !f.0.is_empty()).cloned()
 }
 
-impl TerrainCurves {
+impl BiomeCurves {
     pub fn new(s: &CustomGeneratorSettings) -> Self {
         Self {
             height: set(&s.terrain_height_curve).filter(|_| s.height_factor != 0.0),
@@ -167,7 +167,7 @@ impl TerrainCurves {
     }
 }
 
-/// One curve of [`TerrainCurves::gpu_words`] at `x`, in `f32` as the GPU pass
+/// One curve of [`BiomeCurves::gpu_words`] at `x`, in `f32` as the GPU pass
 /// computes it (`biome_gen.wgsl`'s `curve_at`): `n` points from `start`.
 fn curve_words(w: &[f32], start: usize, n: usize, x: f32) -> f32 {
     let px = |i: usize| w[start + 2 * i];
@@ -185,7 +185,7 @@ fn curve_words(w: &[f32], start: usize, n: usize, x: f32) -> f32 {
     py(i - 1) + t * (py(i) - py(i - 1))
 }
 
-/// [`TerrainCurves::column`] from its [`TerrainCurves::gpu_words`] in `f32`,
+/// [`BiomeCurves::column`] from its [`BiomeCurves::gpu_words`] in `f32`,
 /// the GPU pass's arithmetic: `(height, volatility)` for raw `h`, `v`.
 pub fn eval_words(w: &[f32], h: f32, v: f32) -> (f32, f32) {
     let mut height = h * (17.0 / 64.0) - 1.0 / 256.0;
@@ -240,13 +240,13 @@ pub fn default_hills_curve(s: &CustomGeneratorSettings) -> UserFunction {
 mod tests {
     use super::*;
 
-    fn with_defaults() -> (CustomGeneratorSettings, TerrainCurves, TerrainCurves) {
+    fn with_defaults() -> (CustomGeneratorSettings, BiomeCurves, BiomeCurves) {
         let mut s = CustomGeneratorSettings::defaults();
-        let plain = TerrainCurves::new(&s);
+        let plain = BiomeCurves::new(&s);
         s.terrain_height_curve = Some(default_height_curve(&s));
         s.terrain_roughness_curve = Some(default_roughness_curve());
         s.terrain_hills_curve = Some(default_hills_curve(&s));
-        let curved = TerrainCurves::new(&s);
+        let curved = BiomeCurves::new(&s);
         (s, plain, curved)
     }
 
@@ -288,7 +288,7 @@ mod tests {
             (1.5, 200.0),
         ]));
         s.terrain_roughness_curve = Some(UserFunction::new(&[(-1.8, 0.5), (1.5, 2.0)]));
-        let c = TerrainCurves::new(&s);
+        let c = BiomeCurves::new(&s);
         let w = c.gpu_words();
         for i in 0..=100 {
             let h = -1.8 + 3.3 * f64::from(i) / 100.0;
@@ -309,7 +309,7 @@ mod tests {
         let mut f = default_height_curve(&s);
         f.0[5].v += 100.0; // mountains 100 blocks higher
         s.terrain_height_curve = Some(f);
-        let c = TerrainCurves::new(&s);
+        let c = BiomeCurves::new(&s);
         let (h0, _) = plain.column(1.0, 0.5);
         let (h1, _) = c.column(1.0, 0.5);
         assert!(((h1 - h0) * s.height_factor - 100.0).abs() < 1e-9);

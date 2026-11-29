@@ -414,7 +414,7 @@ pub(super) fn draw(
 // The terrain's shaping curves (Terrain page)
 // ---------------------------------------------------------------------------
 
-use horizon_world::cubic::custom::curves::{
+use horizon_world::cubic::custom::biome_curves::{
     self as terrain, BIOME_HEIGHT_RANGE, BIOME_VARIATION_RANGE, MAX_CURVE_POINTS,
 };
 use horizon_world::cubic::custom::{CustomGeneratorSettings, settings::UserFunction};

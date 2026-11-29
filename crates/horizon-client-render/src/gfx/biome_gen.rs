@@ -128,7 +128,7 @@ use horizon_core::{
     },
     noise::{Noise, wrap},
 };
-use horizon_world::cubic::custom::curves::eval_words;
+use horizon_world::cubic::custom::biome_curves::eval_words;
 use horizon_world::worldgen::{
     climate::{ClimateIndex, ClimateSampler},
     router::{NoiseRouter, RouterField},
@@ -345,7 +345,7 @@ pub struct BiomeGenParams {
     /// Coarse columns (levels above [`BLEND_MAX_LEVEL`]) sampled at a hashed
     /// quart ([`column_jitter`]) instead of their centre.
     jitter: bool,
-    /// The terrain curves' words (`TerrainCurves::gpu_words`) and where they
+    /// The terrain curves' words (`BiomeCurves::gpu_words`) and where they
     /// start in `data`; empty and 0 for none.
     curves: Vec<f32>,
     curves_at: usize,
@@ -428,7 +428,7 @@ impl BiomeGenParams {
     }
 
     /// The same parameters with the world's terrain curves
-    /// (`TerrainCurves::gpu_words`; empty = none) shaping every column.
+    /// (`BiomeCurves::gpu_words`; empty = none) shaping every column.
     pub fn with_curves(mut self, words: &[f32]) -> Self {
         if words.is_empty() {
             return self;
@@ -795,7 +795,7 @@ pub struct CpuBiomes {
     pub climate: ClimateSampler,
     pub index: Arc<ClimateIndex<u32>>,
     pub table: Arc<[BiomeTerrain]>,
-    /// The terrain curves' words (`TerrainCurves::gpu_words`); empty = none.
+    /// The terrain curves' words (`BiomeCurves::gpu_words`); empty = none.
     pub curves: Arc<[f32]>,
 }
 
@@ -1247,7 +1247,7 @@ mod tests {
     /// Terrain curves that move every height: mountains up, oceans down,
     /// rougher inland.
     fn curve_words() -> Vec<f32> {
-        use horizon_world::cubic::custom::{CustomGeneratorSettings, curves::TerrainCurves};
+        use horizon_world::cubic::custom::{CustomGeneratorSettings, biome_curves::BiomeCurves};
         use horizon_world::cubic::custom::settings::UserFunction;
         let mut s = CustomGeneratorSettings::defaults();
         s.terrain_height_curve = Some(UserFunction::new(&[
@@ -1258,7 +1258,7 @@ mod tests {
             (1.5, 240.0),
         ]));
         s.terrain_roughness_curve = Some(UserFunction::new(&[(-1.8, 0.5), (0.0, 1.0), (1.5, 2.5)]));
-        TerrainCurves::new(&s).gpu_words()
+        BiomeCurves::new(&s).gpu_words()
     }
 
     #[test]

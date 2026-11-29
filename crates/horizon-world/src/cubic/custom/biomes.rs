@@ -312,8 +312,8 @@ pub struct BiomeBlend {
     id: u64,
     columns: Arc<dyn BiomeColumns>,
     resolver: BiomeResolver,
-    /// The terrain's shaping curves ([`super::curves`]); none = CWG's blend.
-    curves: super::curves::TerrainCurves,
+    /// The terrain's shaping curves ([`super::biome_curves`]); none = CWG's blend.
+    curves: super::biome_curves::BiomeCurves,
 }
 
 /// Height and volatility of a column, already in CWG's units (before
@@ -335,13 +335,13 @@ impl BiomeBlend {
     }
 
     /// The same blend with the terrain shaped by `curves` at every corner.
-    pub fn with_curves(mut self, curves: super::curves::TerrainCurves) -> Self {
+    pub fn with_curves(mut self, curves: super::biome_curves::BiomeCurves) -> Self {
         self.curves = curves;
         self
     }
 
     /// The terrain's shaping curves.
-    pub fn curves(&self) -> &super::curves::TerrainCurves {
+    pub fn curves(&self) -> &super::biome_curves::BiomeCurves {
         &self.curves
     }
 

@@ -287,7 +287,7 @@ impl DensityBound {
 
     /// The bound for terrain shaped by `curves` (their ranges in place of
     /// the biome table's).
-    pub fn with_curves(mut self, curves: &super::curves::TerrainCurves) -> Self {
+    pub fn with_curves(mut self, curves: &super::biome_curves::BiomeCurves) -> Self {
         if curves.is_identity() {
             return self;
         }

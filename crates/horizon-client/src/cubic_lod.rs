@@ -227,7 +227,7 @@ pub fn far_setup(level: &CubicLevel, registry: &BlockRegistry) -> Option<FarSetu
         .collect();
     // The terrain curves shape the far columns as they do the generator's.
     let curve_words = wg.settings.as_ref().map_or_else(Vec::new, |s| {
-        horizon_world::cubic::custom::curves::TerrainCurves::new(s).gpu_words()
+        horizon_world::cubic::custom::biome_curves::BiomeCurves::new(s).gpu_words()
     });
     let mut gpu_biomes = None;
     let columns: ColumnFn = match (

@@ -1708,7 +1708,7 @@ pub struct CustomGeneratorSettings {
     pub ore_gen: Option<crate::cubic::ores::OreGenSettings>,
     /// Horizon extension (`terrainHeightCurve`): the terrain's base height
     /// in blocks over the blended biome height
-    /// ([`super::curves`]). Left out, `heightFactor * h + heightOffset`.
+    /// ([`super::biome_curves`]). Left out, `heightFactor * h + heightOffset`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terrain_height_curve: Option<UserFunction>,
     /// Horizon extension (`terrainRoughnessCurve`): a multiplier on the
@@ -2277,11 +2277,11 @@ impl CustomGeneratorSettings {
                 if !c.is_finite() {
                     return Err(format!("{name} has a point that is not a finite number"));
                 }
-                if c.0.len() > super::curves::MAX_CURVE_POINTS {
+                if c.0.len() > super::biome_curves::MAX_CURVE_POINTS {
                     return Err(format!(
                         "{name} has {} points, at most {}",
                         c.0.len(),
-                        super::curves::MAX_CURVE_POINTS
+                        super::biome_curves::MAX_CURVE_POINTS
                     ));
                 }
             }

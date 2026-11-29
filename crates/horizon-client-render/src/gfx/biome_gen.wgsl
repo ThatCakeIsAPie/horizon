@@ -15,7 +15,7 @@ struct Params {
     // x: biomes in the terrain table, y: word offset of that table in `data`,
     // z: 1 = coarse columns sampled at a jittered point (`column_jitter`),
     // w: word offset of the terrain curves in `data` (0 = none; see
-    // `TerrainCurves::gpu_words`)
+    // `BiomeCurves::gpu_words`)
     info: vec4<u32>,
     // x: the climate noises' xz scale (0.25)
     scalars: vec4<f32>,
