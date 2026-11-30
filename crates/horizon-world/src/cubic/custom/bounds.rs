@@ -242,6 +242,22 @@ pub struct DensityBound {
     depth: NoiseTerms,
     shape: [f64; 5],
     vol_abs_max: f64,
+    /// The column height's and volatility's ranges over every blend (the
+    /// biome table's, or the terrain curves').
+    terrain_height: [f64; 2],
+    terrain_volatility: [f64; 2],
+}
+
+/// The largest `|volatility|` after the factors, for raw volatilities in
+/// `range`.
+fn vol_abs_max(shape: [f64; 5], range: [f64; 2]) -> f64 {
+    let mut out: f64 = 0.0;
+    for raw in range {
+        for k in [1.0, shape[4]] {
+            out = out.max((raw * k * shape[2] + shape[3]).abs());
+        }
+    }
+    out
 }
 
 /// Raw depth values where the transform has a kink.
@@ -254,20 +270,31 @@ impl DensityBound {
             convert_variation(TABLE_VARIATION[0]),
             convert_variation(TABLE_VARIATION[1]),
         );
-        let mut vol_abs_max: f64 = 0.0;
-        for raw in [vmin, vmax] {
-            for k in [1.0, shape[4]] {
-                vol_abs_max = vol_abs_max.max((raw * k * shape[2] + shape[3]).abs());
-            }
-        }
         Self {
             sel: NoiseTerms::new(noise.selector(), false),
             low: NoiseTerms::new(noise.low(), false),
             high: NoiseTerms::new(noise.high(), false),
             depth: NoiseTerms::new(noise.depth(), true),
             shape,
-            vol_abs_max,
+            vol_abs_max: vol_abs_max(shape, [vmin, vmax]),
+            terrain_height: [
+                convert_height(TABLE_HEIGHT[0]),
+                convert_height(TABLE_HEIGHT[1]),
+            ],
+            terrain_volatility: [vmin, vmax],
         }
+    }
+
+    /// The bound for terrain shaped by `curves` (their ranges in place of
+    /// the biome table's).
+    pub fn with_curves(mut self, curves: &super::biome_curves::BiomeCurves) -> Self {
+        if curves.is_identity() {
+            return self;
+        }
+        self.terrain_height = curves.height_range();
+        self.terrain_volatility = curves.volatility_range();
+        self.vol_abs_max = vol_abs_max(self.shape, self.terrain_volatility);
+        self
     }
 
     /// An upper bound on how much `mix` (the blended low / high noise) can
@@ -307,14 +334,8 @@ impl DensityBound {
                 self.depth.clone(),
             ],
             shape: self.shape,
-            terrain_height: [
-                convert_height(TABLE_HEIGHT[0]),
-                convert_height(TABLE_HEIGHT[1]),
-            ],
-            terrain_volatility: [
-                convert_variation(TABLE_VARIATION[0]),
-                convert_variation(TABLE_VARIATION[1]),
-            ],
+            terrain_height: self.terrain_height,
+            terrain_volatility: self.terrain_volatility,
             depth_kinks: DEPTH_KINKS,
         }
     }
@@ -460,14 +481,18 @@ impl Analyzer<'_> {
         let (qz0, qz1) = (lo[2] >> 2, (hi[2] + 3) >> 2);
         let count = i64::from(qx1 - qx0 + 1) * i64::from(qz1 - qz0 + 1);
         if count > MAX_CORNERS {
-            let (h, v) = (TABLE_HEIGHT, TABLE_VARIATION);
+            let curves = self.blend.curves();
+            let (h, v) = if curves.is_identity() {
+                (
+                    TABLE_HEIGHT.map(convert_height),
+                    TABLE_VARIATION.map(convert_variation),
+                )
+            } else {
+                (curves.height_range(), curves.volatility_range())
+            };
             return [h[0], h[1]]
                 .into_iter()
-                .flat_map(|h| {
-                    [v[0], v[1]]
-                        .into_iter()
-                        .map(move |v| (convert_height(h), convert_variation(v)))
-                })
+                .flat_map(|h| [v[0], v[1]].into_iter().map(move |v| (h, v)))
                 .collect();
         }
         let mut out = Vec::with_capacity(count as usize);

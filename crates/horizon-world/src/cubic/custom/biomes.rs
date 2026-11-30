@@ -325,6 +325,8 @@ pub struct BiomeBlend {
     id: u64,
     columns: Arc<dyn BiomeColumns>,
     resolver: BiomeResolver,
+    /// The terrain's shaping curves ([`super::biome_curves`]); none = CWG's blend.
+    curves: super::biome_curves::BiomeCurves,
 }
 
 /// Height and volatility of a column, already in CWG's units (before
@@ -341,7 +343,19 @@ impl BiomeBlend {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             columns,
             resolver,
+            curves: Default::default(),
         }
+    }
+
+    /// The same blend with the terrain shaped by `curves` at every corner.
+    pub fn with_curves(mut self, curves: super::biome_curves::BiomeCurves) -> Self {
+        self.curves = curves;
+        self
+    }
+
+    /// The terrain's shaping curves.
+    pub fn curves(&self) -> &super::biome_curves::BiomeCurves {
+        &self.curves
     }
 
     pub fn columns(&self) -> &Arc<dyn BiomeColumns> {
@@ -461,10 +475,7 @@ impl BiomeBlend {
                 sum_w += w;
             }
         }
-        let out = (
-            convert_height(sum_h / sum_w),
-            convert_variation(sum_v / sum_w),
-        );
+        let out = self.curves.column(sum_h / sum_w, sum_v / sum_w);
         caches.terrain.insert((sx, sz), out);
         out
     }

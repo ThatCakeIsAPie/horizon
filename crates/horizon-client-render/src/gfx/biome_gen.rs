@@ -128,6 +128,7 @@ use horizon_core::{
     },
     noise::{Noise, wrap},
 };
+use horizon_world::cubic::custom::biome_curves::eval_words;
 use horizon_world::worldgen::{
     climate::{ClimateIndex, ClimateSampler},
     router::{NoiseRouter, RouterField},
@@ -344,6 +345,10 @@ pub struct BiomeGenParams {
     /// Coarse columns (levels above [`BLEND_MAX_LEVEL`]) sampled at a hashed
     /// quart ([`column_jitter`]) instead of their centre.
     jitter: bool,
+    /// The terrain curves' words (`BiomeCurves::gpu_words`) and where they
+    /// start in `data`; empty and 0 for none.
+    curves: Vec<f32>,
+    curves_at: usize,
 }
 
 fn jitter_mix(v: u32) -> u32 {
@@ -417,7 +422,22 @@ impl BiomeGenParams {
             entries,
             table: table.len(),
             jitter: false,
+            curves: Vec::new(),
+            curves_at: 0,
         })
+    }
+
+    /// The same parameters with the world's terrain curves
+    /// (`BiomeCurves::gpu_words`; empty = none) shaping every column.
+    pub fn with_curves(mut self, words: &[f32]) -> Self {
+        if words.is_empty() {
+            return self;
+        }
+        self.data.truncate(self.entries + self.table * 2);
+        self.curves_at = self.data.len();
+        self.data.extend(words.iter().map(|f| f.to_bits()));
+        self.curves = words.to_vec();
+        self
     }
 
     /// The same parameters with coarse columns (levels above
@@ -436,6 +456,9 @@ impl BiomeGenParams {
         let i = (biome as usize).min(self.table - 1);
         let h = f32::from_bits(self.data[self.entries + i * 2]);
         let v = f32::from_bits(self.data[self.entries + i * 2 + 1]);
+        if !self.curves.is_empty() {
+            return eval_words(&self.curves, h, v);
+        }
         (
             h * HEIGHT_SCALE + HEIGHT_OFFSET,
             v * VOLATILITY_SCALE + VOLATILITY_OFFSET,
@@ -465,6 +488,7 @@ impl BiomeGenParams {
         w[0] = self.table as u32;
         w[1] = self.entries as u32;
         w[2] = u32::from(self.jitter);
+        w[3] = self.curves_at as u32;
         w[4] = (self.noises.xz_scale as f32).to_bits();
         for g in 0..GROUPS {
             for (k, l) in self
@@ -771,6 +795,8 @@ pub struct CpuBiomes {
     pub climate: ClimateSampler,
     pub index: Arc<ClimateIndex<u32>>,
     pub table: Arc<[BiomeTerrain]>,
+    /// The terrain curves' words (`BiomeCurves::gpu_words`); empty = none.
+    pub curves: Arc<[f32]>,
 }
 
 impl CpuBiomes {
@@ -783,7 +809,15 @@ impl CpuBiomes {
             climate,
             index,
             table: table.into(),
+            curves: Arc::from(Vec::new()),
         }
+    }
+
+    /// The same source with the world's terrain curves shaping its columns
+    /// (as [`BiomeGenParams::with_curves`]).
+    pub fn with_curves(mut self, words: &[f32]) -> Self {
+        self.curves = words.into();
+        self
     }
 
     /// The biome id at quart `(qx, qz)`: climate at sea level with depth 0,
@@ -807,6 +841,10 @@ impl CpuBiomes {
     pub fn column_at(&self, context: &mut SamplerContext, x: i32, z: i32) -> (f32, f32, u32) {
         let biome = self.biome_at_quart(context, x >> 2, z >> 2);
         let t = terrain_of(&self.table, biome);
+        if !self.curves.is_empty() {
+            let (h, v) = eval_words(&self.curves, t.base_height, t.height_variation);
+            return (h, v, biome);
+        }
         (
             t.base_height * HEIGHT_SCALE + HEIGHT_OFFSET,
             t.height_variation * VOLATILITY_SCALE + VOLATILITY_OFFSET,
@@ -820,7 +858,7 @@ impl CpuBiomes {
         let (oqx, oqz) = (origin[0] >> 2, origin[2] >> 2);
         let mut context = SamplerContext::cached();
         let mut cache: HashMap<(i32, i32), u32> = HashMap::new();
-        assemble(key.level, &self.table, |qx, qz| {
+        assemble(key.level, &self.table, &self.curves, |qx, qz| {
             *cache
                 .entry((qx, qz))
                 .or_insert_with(|| self.biome_at_quart(&mut context, oqx + qx, oqz + qz))
@@ -873,16 +911,35 @@ fn blend_corner(table: &[BiomeTerrain], grid: &[u32], width: i32, gx: i32, gz: i
 
 /// Columns from a biome function over quarts relative to the node origin (the
 /// shader's algorithm in `f32`).
+///
+/// With terrain curves (`curves` not empty) the corners are shaped before the
+/// interpolation, as the CPU generator's blend does, and the values come out
+/// already converted.
 fn assemble(
     level: u8,
     table: &[BiomeTerrain],
+    curves: &[f32],
     mut biome_at: impl FnMut(i32, i32) -> u32,
 ) -> NodeColumns {
     let s = 1i32 << level;
     let mut out = NodeColumns::flat(0.0, 0.0, 0);
+    let curved = !curves.is_empty();
+    let shape = |c: [f32; 2]| -> [f32; 2] {
+        if curved {
+            let (h, v) = eval_words(curves, c[0], c[1]);
+            [h, v]
+        } else {
+            c
+        }
+    };
     let convert = |c: usize, out: &mut NodeColumns, h: f32, v: f32, biome: u32| {
-        out.height[c] = h * HEIGHT_SCALE + HEIGHT_OFFSET;
-        out.volatility[c] = v * VOLATILITY_SCALE + VOLATILITY_OFFSET;
+        if curved {
+            out.height[c] = h;
+            out.volatility[c] = v;
+        } else {
+            out.height[c] = h * HEIGHT_SCALE + HEIGHT_OFFSET;
+            out.volatility[c] = v * VOLATILITY_SCALE + VOLATILITY_OFFSET;
+        }
         out.biome[c] = biome as u16;
     };
     if level > BLEND_MAX_LEVEL {
@@ -890,13 +947,8 @@ fn assemble(
             for x in 0..16i32 {
                 let biome = biome_at((x * s + (s >> 1)) >> 2, (z * s + (s >> 1)) >> 2);
                 let t = terrain_of(table, biome);
-                convert(
-                    (z * 16 + x) as usize,
-                    &mut out,
-                    t.base_height,
-                    t.height_variation,
-                    biome,
-                );
+                let [h, v] = shape([t.base_height, t.height_variation]);
+                convert((z * 16 + x) as usize, &mut out, h, v, biome);
             }
         }
         return out;
@@ -909,14 +961,14 @@ fn assemble(
         for x in 0..16i32 {
             let (x0, z0) = (x * s + (s >> 1), z * s + (s >> 1));
             let (gx, gz) = ((x0 >> 2) - rel_min, (z0 >> 2) - rel_min);
-            let c00 = blend_corner(table, &grid, width, gx, gz);
+            let c00 = shape(blend_corner(table, &grid, width, gx, gz));
             let hv = if x0 & 3 == 0 && z0 & 3 == 0 {
                 c00
             } else {
                 let (tx, tz) = ((x0 & 3) as f32 * 0.25, (z0 & 3) as f32 * 0.25);
-                let c10 = blend_corner(table, &grid, width, gx + 1, gz);
-                let c01 = blend_corner(table, &grid, width, gx, gz + 1);
-                let c11 = blend_corner(table, &grid, width, gx + 1, gz + 1);
+                let c10 = shape(blend_corner(table, &grid, width, gx + 1, gz));
+                let c01 = shape(blend_corner(table, &grid, width, gx, gz + 1));
+                let c11 = shape(blend_corner(table, &grid, width, gx + 1, gz + 1));
                 let mix = |a: f32, b: f32, t: f32| a + t * (b - a);
                 std::array::from_fn(|k| mix(mix(c00[k], c10[k], tx), mix(c01[k], c11[k], tx), tz))
             };
@@ -1189,6 +1241,59 @@ mod tests {
             total += 256;
         }
         assert!(biomes * 100 >= total * 99, "{biomes}/{total}");
+        assert!(heights * 100 >= total * 95, "{heights}/{total}");
+    }
+
+    /// Terrain curves that move every height: mountains up, oceans down,
+    /// rougher inland.
+    fn curve_words() -> Vec<f32> {
+        use horizon_world::cubic::custom::{CustomGeneratorSettings, biome_curves::BiomeCurves};
+        use horizon_world::cubic::custom::settings::UserFunction;
+        let mut s = CustomGeneratorSettings::defaults();
+        s.terrain_height_curve = Some(UserFunction::new(&[
+            (-1.8, 0.0),
+            (-0.5, 50.0),
+            (0.125, 70.0),
+            (1.0, 180.0),
+            (1.5, 240.0),
+        ]));
+        s.terrain_roughness_curve = Some(UserFunction::new(&[(-1.8, 0.5), (0.0, 1.0), (1.5, 2.5)]));
+        BiomeCurves::new(&s).gpu_words()
+    }
+
+    #[test]
+    fn curved_gpu_columns_match_the_curved_cpu_reference() {
+        let f = fixture(4321);
+        let words = curve_words();
+        let cpu = f.cpu.clone().with_curves(&words);
+        // The curves change the CPU columns.
+        let key = CubeKey::new(1, 3, 0, -2);
+        let (plain, curved) = (reference_columns(&f.cpu, key), reference_columns(&cpu, key));
+        assert!((0..256).any(|i| (plain.height[i] - curved.height[i]).abs() > 1e-3));
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let params = Arc::new((*f.params).clone().with_curves(&words));
+        let Some(gen_) = BiomeGen::new(device, queue, params) else {
+            eprintln!("no compute shaders: skipped");
+            return;
+        };
+        let keys = [
+            CubeKey::new(0, 0, 0, 0),
+            CubeKey::new(1, 3, 0, -2),
+            CubeKey::new(2, -40, 0, 11),
+            CubeKey::new(3, 7, 0, 7),
+            CubeKey::new(5, -9_000, 0, 5_000),
+        ];
+        let gpu = gen_.compute_columns(&keys).expect("columns");
+        let (mut heights, mut total) = (0, 0);
+        for (key, g) in keys.iter().zip(&gpu) {
+            let (_, h) = agreement(g, &reference_columns(&cpu, *key));
+            eprintln!("{key:?}: curved terrain {h}/256");
+            heights += h;
+            total += 256;
+        }
         assert!(heights * 100 >= total * 95, "{heights}/{total}");
     }
 

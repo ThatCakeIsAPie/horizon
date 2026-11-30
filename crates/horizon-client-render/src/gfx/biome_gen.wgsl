@@ -13,7 +13,9 @@ const STACK: u32 = 192u;
 
 struct Params {
     // x: biomes in the terrain table, y: word offset of that table in `data`,
-    // z: 1 = coarse columns sampled at a jittered point (`column_jitter`)
+    // z: 1 = coarse columns sampled at a jittered point (`column_jitter`),
+    // w: word offset of the terrain curves in `data` (0 = none; see
+    // `BiomeCurves::gpu_words`)
     info: vec4<u32>,
     // x: the climate noises' xz scale (0.25)
     scalars: vec4<f32>,
@@ -202,6 +204,73 @@ fn terrain(biome: u32) -> vec2<f32> {
     return vec2<f32>(bitcast<f32>(data[o]), bitcast<f32>(data[o + 1u]));
 }
 
+fn word(i: u32) -> f32 {
+    return bitcast<f32>(data[i]);
+}
+
+// One terrain curve of `n` points (x, y pairs from word `start`) at `x`, held
+// flat past its ends: curves.rs's `curve_words`.
+fn curve_at(start: u32, n: u32, x: f32) -> f32 {
+    if n == 1u {
+        return word(start + 1u);
+    }
+    let xc = clamp(x, word(start), word(start + 2u * (n - 1u)));
+    var i = 1u;
+    loop {
+        if i >= n - 1u || xc <= word(start + 2u * i) {
+            break;
+        }
+        i += 1u;
+    }
+    let ax = word(start + 2u * (i - 1u));
+    let ay = word(start + 2u * (i - 1u) + 1u);
+    let bx = word(start + 2u * i);
+    let by = word(start + 2u * i + 1u);
+    let d = bx - ax;
+    var t = 0.0;
+    if d != 0.0 {
+        t = (xc - ax) / d;
+    }
+    return ay + t * (by - ay);
+}
+
+// A blended (height, variation) shaped by the terrain curves and converted:
+// curves.rs's `eval_words`. Only called with curves (params.info.w != 0).
+fn shape_terrain(hv: vec2<f32>) -> vec2<f32> {
+    let o = params.info.w;
+    var h = hv.x * (17.0 / 64.0) - 1.0 / 256.0;
+    var v = hv.y * 2.4 + 4.0 / 15.0;
+    let nh = u32(word(o));
+    let nr = u32(word(o + 1u));
+    let nv = u32(word(o + 2u));
+    var at = o + 8u;
+    if nh > 0u {
+        h = (curve_at(at, nh, hv.x) - word(o + 4u)) / word(o + 3u);
+        at += 2u * nh;
+    }
+    var r = 1.0;
+    if nr > 0u {
+        r = max(curve_at(at, nr, hv.x), 0.0);
+        at += 2u * nr;
+    }
+    if nv > 0u {
+        v = (curve_at(at, nv, hv.y) - word(o + 6u)) / word(o + 5u);
+    }
+    if nr > 0u {
+        v = v * r;
+    }
+    return vec2<f32>(h, v);
+}
+
+// A corner as the columns interpolate it: shaped and converted with curves,
+// raw without (the conversion then follows the interpolation).
+fn finish(hv: vec2<f32>) -> vec2<f32> {
+    if params.info.w != 0u {
+        return shape_terrain(hv);
+    }
+    return hv;
+}
+
 // CubicWorldGen's weighted average of the terrain over the 5x5 quarts around
 // grid cell (gx, gz): (height, variation) before conversion.
 fn blend_corner(gx: i32, gz: i32, width: i32) -> vec2<f32> {
@@ -260,15 +329,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         let gx = (x0 >> 2u) - rel_min;
         let gz = (z0 >> 2u) - rel_min;
         biome = grid[u32(gz * width + gx)];
-        let c00 = blend_corner(gx, gz, width);
+        let c00 = finish(blend_corner(gx, gz, width));
         if (x0 & 3) == 0 && (z0 & 3) == 0 {
             hv = c00;
         } else {
             let tx = f32(x0 & 3) * 0.25;
             let tz = f32(z0 & 3) * 0.25;
-            let c10 = blend_corner(gx + 1, gz, width);
-            let c01 = blend_corner(gx, gz + 1, width);
-            let c11 = blend_corner(gx + 1, gz + 1, width);
+            let c10 = finish(blend_corner(gx + 1, gz, width));
+            let c01 = finish(blend_corner(gx, gz + 1, width));
+            let c11 = finish(blend_corner(gx + 1, gz + 1, width));
             hv = mix(mix(c00, c10, vec2<f32>(tx)), mix(c01, c11, vec2<f32>(tx)), vec2<f32>(tz));
         }
     } else {
@@ -282,10 +351,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 u32(o.y >> (level + 4u)));
         }
         biome = biome_at(node, f32(x * s + at.x), f32(z * s + at.y));
-        hv = terrain(biome);
+        hv = finish(terrain(biome));
     }
     let col = tid;
-    out_columns[node * 512u + col] = hv.x * (17.0 / 64.0) - 1.0 / 256.0;
-    out_columns[node * 512u + 256u + col] = hv.y * 2.4 + 4.0 / 15.0;
+    if params.info.w != 0u {
+        out_columns[node * 512u + col] = hv.x;
+        out_columns[node * 512u + 256u + col] = hv.y;
+    } else {
+        out_columns[node * 512u + col] = hv.x * (17.0 / 64.0) - 1.0 / 256.0;
+        out_columns[node * 512u + 256u + col] = hv.y * 2.4 + 4.0 / 15.0;
+    }
     out_biomes[node * 256u + col] = biome;
 }

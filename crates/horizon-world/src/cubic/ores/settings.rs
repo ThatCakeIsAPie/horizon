@@ -141,6 +141,9 @@ pub enum Shape {
     /// A bell curve around `peak` with standard deviation `spread`
     /// (repeating every `repeat` blocks when `repeat > 0`).
     Bell,
+    /// The zone's drag curve (`curve`): a share 0..=1 over the band's Y or
+    /// depth, held flat past its first and last points.
+    Curve,
 }
 
 /// Tier 1: the rich zone.
@@ -176,6 +179,10 @@ pub struct RichZone {
     pub noise_threshold: f64,
     /// Noise mode: added to the world seed so ores get different pockets.
     pub noise_seed: i64,
+    /// The `curve` shape's points: Y (static) or depth (below ground) to a
+    /// share 0..=1 of `intensity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve: Option<UserFunction>,
 }
 
 impl Default for RichZone {
@@ -194,6 +201,7 @@ impl Default for RichZone {
             noise_scale: 64.0,
             noise_threshold: 0.4,
             noise_seed: 0,
+            curve: None,
         }
     }
 }
@@ -432,6 +440,11 @@ impl OreGenSettings {
                 ));
             }
             band(&rp, r.min, r.max)?;
+            if let Some(c) = &r.curve
+                && !c.0.iter().all(|p| p.y.is_finite() && p.v.is_finite())
+            {
+                return Err(format!("{rp}.curve: every point must be a finite number"));
+            }
             if let Some(sp) = r.spread
                 && !(sp.is_finite() && sp > 0.0)
             {
