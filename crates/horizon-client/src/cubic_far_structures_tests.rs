@@ -233,6 +233,8 @@ fn earth_meteors_in_the_far_sketch_are_the_near_worlds() {
 
 /// A sketched meteor in coarse voxels: the most common of its blocks where
 /// they fill 1/64 of a voxel, the terrain elsewhere (the structures' rule).
+/// Its crater ring (1.5 blocks wide, 2-3 deep for this size) half fills
+/// 2-block voxels, so it shows at level 1 and fades out above.
 #[test]
 fn a_far_meteor_follows_the_one_in_64_rule_at_coarse_levels() {
     let generator = custom();
@@ -245,11 +247,17 @@ fn a_far_meteor_follows_the_one_in_64_rule_at_coarse_levels() {
         state: BlockStateId(id("stone")),
         biome: 0,
     };
-    for level in [2u8, 3, 4, 5] {
-        let key = CubeKey::containing(level, owner);
+    let mut crater = 0;
+    // Level 1 nodes are 32 blocks tall: the ring may reach the node above or below.
+    let around = [-2, 0, 2].map(|dy| SectionPos::new(owner.x, owner.y + dy, owner.z));
+    for (level, at) in [1u8, 1, 1, 2, 3, 4, 5]
+        .into_iter()
+        .zip(around.into_iter().chain(std::iter::repeat(owner).take(4)))
+    {
+        let key = CubeKey::containing(level, at);
         let (min, max) = key_box(key);
         let (node, changed) = far.overlay(CubeNode::uniform(key, base));
-        assert!(changed, "level {level}: the meteor shows");
+        assert!(changed || at != owner, "level {level}: the meteor shows");
         let mut counts: HashMap<usize, HashMap<u32, u32>> = HashMap::new();
         for (p, s) in far.sketched(min, max) {
             let v = [0, 1, 2].map(|a| ((p[a] - min[a]) >> level) as usize);
@@ -292,11 +300,12 @@ fn a_far_meteor_follows_the_one_in_64_rule_at_coarse_levels() {
             assert!(top.contains(&got), "level {level}: the most common block");
             shown += 1;
         }
-        assert!(shown > 0, "level {level}: built blocks show");
-        if level == 2 {
-            assert!(emptied > 0, "level 2: the crater shows");
+        assert!(shown > 0 || at != owner, "level {level}: built blocks show");
+        if level == 1 {
+            crater += emptied;
         }
     }
+    assert!(crater > 0, "level 1: the crater shows");
 }
 
 /// A sketch erases the kept nodes under it, at every level, and no other.
