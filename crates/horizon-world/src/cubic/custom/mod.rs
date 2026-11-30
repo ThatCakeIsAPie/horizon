@@ -1281,3 +1281,7 @@ mod bounds_tests;
 mod tests;
 #[cfg(test)]
 mod vegetation_snow_tests;
+#[cfg(test)]
+mod vegetation_tree_tests;
+#[cfg(test)]
+mod seam_tests;

@@ -1627,7 +1627,7 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
             Loaded::All => true,
             Loaded::Some => false,
             Loaded::None => match class(node) {
-                NodeClass::Air => true,
+                NodeClass::Air => !over_loaded_ground(node, center, loaded, is_loaded, class),
                 NodeClass::Rock => region == Region::Split,
                 NodeClass::Mixed => false,
             },
@@ -1665,6 +1665,16 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
             // far land only).
             Loaded::Some => split(true),
             Loaded::None => match class(node) {
+                // Over loaded ground: the cube right over the window's top holds the crowns of the trees whose
+                // trunks the near renderer draws (the terrain's bounds know no trees). Single cubes, made of
+                // the saved cubes, so the real crowns show.
+                NodeClass::Air if over_loaded_ground(node, center, loaded, is_loaded, class) => {
+                    if node.level == 0 {
+                        Fate::Leaf(distance, node)
+                    } else {
+                        split(true)
+                    }
+                }
                 NodeClass::Air => Fate::Pruned,
                 // Rock reaching under a tile: the tile's skirts close it.
                 NodeClass::Rock if region == Region::Split => Fate::Out,
@@ -1830,9 +1840,12 @@ fn loaded_state(
 }
 
 /// Whether a node of level 1 up to [`PROBE_LEVEL`] that holds no loaded cube has one right beside it: a cube
-/// one step away in X or Z, in the node's own height range. Such a node splits down to single cubes, which are
-/// exact: a far voxel with the surface in it is solid whole, so its top stands up to a voxel above the
-/// ground, and where it met the near terrain that showed as a wall as tall as the voxel.
+/// one step away in X or Z, in the node's own height range, or right over or under its footprint. Such a node
+/// splits down to single cubes, which are exact: a far voxel with the surface in it is solid whole, so its top
+/// stands up to a voxel above the ground, and where it met the near terrain that showed as a wall as tall as
+/// the voxel. Over and under the window's top and bottom the single cubes are the saved ones
+/// (`of_saved_cubes`): a tree cut by the window's plane is whole, its crown (or trunk) drawn far from the
+/// world's own blocks, not a bare trunk under a generated cube.
 fn beside_loaded(
     node: CubeKey,
     center: SectionPos,
@@ -1864,6 +1877,54 @@ fn beside_loaded(
                 }
                 let cube = SectionPos::new(x0 + dx, y0 + dy, z0 + dz);
                 if inside(cube) && is_loaded(cube) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Right over and under the footprint.
+    for dy in [-1, side] {
+        for dz in 0..side {
+            for dx in 0..side {
+                let cube = SectionPos::new(x0 + dx, y0 + dy, z0 + dz);
+                if inside(cube) && is_loaded(cube) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a node up to [`PROBE_LEVEL`] that the terrain's bounds call air stands over loaded ground: a loaded
+/// cube right under it, or the one under that (a tall tree's trunk crosses a whole cube of air), that is not
+/// air. Trees on that ground reach into the node, so it is not pruned: it splits down to single cubes, drawn
+/// from the saved cubes (crowns and all), or empty.
+fn over_loaded_ground(
+    node: CubeKey,
+    center: SectionPos,
+    loaded: LoadedBox,
+    is_loaded: &dyn Fn(SectionPos) -> bool,
+    class: &dyn Fn(CubeKey) -> NodeClass,
+) -> bool {
+    if node.level > PROBE_LEVEL {
+        return false;
+    }
+    let side = 1_i32 << node.level;
+    let (x0, z0) = (node.x << node.level, node.z << node.level);
+    let bottom = node.y << node.level;
+    for y in [bottom - 1, bottom - 2] {
+        if (y - center.y).abs() > loaded.vertical {
+            continue;
+        }
+        for dz in 0..side {
+            for dx in 0..side {
+                let cube = SectionPos::new(x0 + dx, y, z0 + dz);
+                if (cube.x - center.x).abs() <= loaded.horizontal
+                    && (cube.z - center.z).abs() <= loaded.horizontal
+                    && is_loaded(cube)
+                    && class(CubeKey::containing(0, cube)) != NodeClass::Air
+                {
                     return true;
                 }
             }
@@ -9154,6 +9215,57 @@ mod whole_world_tests {
                 }
             }
         }
+    }
+
+    /// Trees at the window's top and bottom planes: the far cubes right over and under the loaded ones are
+    /// single cubes (made of the saved cubes, crowns and trunks and all), also where the terrain's bounds call
+    /// the cube over the ground air (a crown is no terrain); air over air is still left out.
+    #[test]
+    fn far_cubes_over_and_under_the_window_are_single_cubes_crowns_and_all() {
+        let rule = Rule::distance(0.25);
+        let loaded = LoadedBox {
+            horizontal: 8,
+            vertical: 3,
+        };
+        // The window: cubes -2..=2 high. The ground (the surface) in cube 2 for x < 0, under the window
+        // (cube -3) for x >= 0: a slope cut by both planes.
+        let is_loaded = |p: SectionPos| p.x.abs() <= 6 && p.z.abs() <= 6 && p.y.abs() <= 2;
+        let ground = |x: i32| if x < 0 { 2 } else { -3 };
+        let class = |k: CubeKey| {
+            if k.level > 0 {
+                return NodeClass::Mixed;
+            }
+            match k.y.cmp(&ground(k.x)) {
+                std::cmp::Ordering::Greater => NodeClass::Air,
+                std::cmp::Ordering::Equal => NodeClass::Mixed,
+                std::cmp::Ordering::Less => NodeClass::Rock,
+            }
+        };
+        let plan = plan_classified([8.0, 8.0, 8.0], 4096.0, &rule, loaded, &is_loaded, &[], &class).leaves;
+        let set: FxHashSet<CubeKey> = plan.iter().copied().collect();
+        let (mut over, mut under) = (0, 0);
+        for z in -6..=6 {
+            for x in -6..=6 {
+                let above = SectionPos::new(x, 3, z);
+                let below = SectionPos::new(x, -3, z);
+                if x < 0 {
+                    // Over the top cube's ground: the crowns' cube, terrain air, drawn as one cube.
+                    assert!(set.contains(&CubeKey::containing(0, above)), "{above:?} over the ground");
+                    over += 1;
+                } else {
+                    // Over loaded air: nothing grows there, left out.
+                    assert!(
+                        !plan.iter().any(|k| k.contains_cube(above)),
+                        "{above:?} over air is drawn"
+                    );
+                    // Under the bottom: the ground with the trunks, one cube.
+                    assert!(set.contains(&CubeKey::containing(0, below)), "{below:?} under the window");
+                    under += 1;
+                }
+            }
+        }
+        assert_eq!((over, under), (6 * 13, 7 * 13));
+        disjoint(&plan);
     }
 
     #[test]

@@ -3470,6 +3470,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
+    /// Trees at the window's top plane: with the cube holding a forest's ground the top of the window (read,
+    /// so its populations ran), the cube over it is saved with the crowns of the trunks that cross the plane.
+    /// The far view draws that cube from the save (`of_saved_cubes`, a single cube over the window by the plan),
+    /// so no trunk at the plane stands bare.
+    #[test]
+    fn the_cube_over_the_windows_top_is_saved_with_the_crowns_of_the_trunks_crossing_it() {
+        let Some(f) = Fixture::new("crowns-over-window") else {
+            eprintln!("no HORIZON_TEST_RESOURCES: skipped");
+            return;
+        };
+        let level = f.level_with_data(CubicKind::Custom, String::new());
+        let registry = f.assets.registry;
+        let generator = level.generation().generator.clone();
+        let name = |id: u32| registry.state(horizon_world::registry::BlockStateId(id)).map_or("", |s| s.name.as_str());
+        let upright_log = |id: u32| {
+            registry.state(horizon_world::registry::BlockStateId(id)).is_some_and(|s| {
+                s.name.ends_with("_log") && s.properties.get("axis").is_none_or(|a| a == "y")
+            })
+        };
+        let unpack_cube = |section: &Section| {
+            let mut out = Box::new([0u32; 4096]);
+            section.unpack(&mut *out);
+            out
+        };
+        let (mut crossing, mut crowned, mut chunks) = (0, 0, 0);
+        'search: for r in 0..24i32 {
+            for cz in -r..=r {
+                for cx in -r..=r {
+                    if cx.abs().max(cz.abs()) != r {
+                        continue;
+                    }
+                    chunks += 1;
+                    let Some(s) = generator.surface_y(cx * 16 + 8, cz * 16 + 8, 320) else {
+                        continue;
+                    };
+                    // The window's top: the cube holding the ground, read as a window's cubes are.
+                    let top = SectionPos::new(cx, s >> 4, cz);
+                    let cube = level.make_cube(top);
+                    let here = unpack_cube(&*cube.section);
+                    let mut over: Option<Box<[u32; 4096]>> = None;
+                    for z in 0..16usize {
+                        for x in 0..16usize {
+                            // A trunk crossing the plane: logs at the cube's top layer and the one under it.
+                            if !(upright_log(here[15 << 8 | z << 4 | x])
+                                && upright_log(here[14 << 8 | z << 4 | x]))
+                            {
+                                continue;
+                            }
+                            crossing += 1;
+                            let over = over.get_or_insert_with(|| {
+                                let up = SectionPos::new(top.x, top.y + 1, top.z);
+                                let section = level.saved_section(up).expect("the cube over the window is saved");
+                                unpack_cube(&*section)
+                            });
+                            let leaves = (0..16usize).any(|y| {
+                                (x.saturating_sub(3)..(x + 4).min(16)).any(|lx| {
+                                    (z.saturating_sub(3)..(z + 4).min(16))
+                                        .any(|lz| name(over[y << 8 | lz << 4 | lx]).ends_with("_leaves"))
+                                })
+                            });
+                            if leaves {
+                                crowned += 1;
+                            } else {
+                                eprintln!("bare trunk at {:?} {x} {z}", top);
+                            }
+                        }
+                    }
+                    if crossing >= 12 {
+                        break 'search;
+                    }
+                }
+            }
+        }
+        eprintln!("{chunks} chunks: {crossing} trunks cross the window's top, {crowned} crowned in the saved cube");
+        assert!(crossing >= 12, "trunks crossing the plane found ({crossing} in {chunks} chunks)");
+        assert_eq!(crowned, crossing, "every trunk crossing the window's top has its crown saved over it");
+        drop(level);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
     /// `/locate`, maps and structure spawns in Custom Cubic: the planner
     /// finds a village around the origin, the chunks under it reference
     /// its start (what `structures_at` and the spawner read), and in a world
