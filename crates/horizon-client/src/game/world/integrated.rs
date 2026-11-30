@@ -678,7 +678,10 @@ impl Game<'_> {
             new_world,
         });
         // Harnesses, control scripts and runs without a window go on with the world open.
-        if self.window.is_none() || super::synchronous_startup(&self.options) {
+        // `HORIZON_PREGEN_SPAWN=1` (hidden test games of Pregenerate Spawn)
+        // keeps the window drawing, so its loading screen can be shot.
+        let pregen_test = std::env::var_os("HORIZON_PREGEN_SPAWN").is_some_and(|v| v == "1");
+        if self.window.is_none() || (super::synchronous_startup(&self.options) && !pregen_test) {
             while self.integrated_starting.is_some() {
                 self.poll_integrated_start()?;
                 if self.integrated_starting.is_some() {
