@@ -1,4 +1,4 @@
-//! The far view refines in waves ([`plan_far`] with [`PlanInput::wave_near`]),
+//! The far view refines in waves ([`plan_far`] with [`PlanInput::waves`]),
 //! keeps a single cut while it does, and hands the ground over to the near
 //! sections and back with never a place where neither is drawn.
 use super::*;
@@ -37,13 +37,15 @@ fn nowhere(_: SectionPos) -> bool {
     false
 }
 
-/// A stepping plan of `camera` from what is drawn, with or without waves.
+/// A stepping plan of `camera` from what is drawn, with or without waves
+/// (for the screen `view`; `None`: every direction).
 fn plan_of(
     camera: [f64; 3],
     rule: &Rule,
     drawn: &FxHashSet<CubeKey>,
     previous: &[CubeKey],
     wave: bool,
+    view: Option<Cone>,
 ) -> Plan {
     let list: Vec<CubeKey> = drawn.iter().copied().collect();
     let refined = refined_set(&list);
@@ -60,7 +62,7 @@ fn plan_of(
         class: &sky,
         surface: None,
         refined: Some(&refined),
-        wave_near: wave.then_some(NEAR),
+        waves: wave.then_some(Waves { near: NEAR, view }),
     })
 }
 
@@ -72,20 +74,27 @@ fn under_wave(leaf: CubeKey, camera: [f64; 3], refined: &FxHashSet<CubeKey>) -> 
     parent.distance(camera) > NEAR && !parent.children().iter().any(|c| refined.contains(c))
 }
 
-/// The wave rule on one plan: the plan's wave is the coarsest level an
-/// in-view leaf outside the near ring not drawn yet has reached, and no split
-/// under the wave rule started a level finer than the one below it.
-fn check_wave(plan: &Plan, rule: &Rule, camera: [f64; 3], drawn: &FxHashSet<CubeKey>) {
+/// The wave rule on one plan: the plan's wave is the coarsest level a leaf
+/// on screen (`view`) outside the near ring not drawn yet has reached (once
+/// the screen is done, any leaf's: the wave behind), and no split under the
+/// wave rule started a level finer than the one below it.
+fn check_wave(plan: &Plan, view: Option<Cone>, camera: [f64; 3], drawn: &FxHashSet<CubeKey>) {
     let list: Vec<CubeKey> = drawn.iter().copied().collect();
     let refined = refined_set(&list);
     let building: Vec<CubeKey> = (plan.leaves.iter().copied())
         .filter(|k| k.distance(camera) > NEAR && !refined.contains(k))
         .collect();
-    let reached = (building.iter())
-        .filter(|&&k| rule.cone.is_none_or(|c| c.meets(camera, k)))
+    let on_screen = (building.iter())
+        .filter(|&&k| view.is_none_or(|c| c.meets(camera, k)))
         .map(|k| k.level + 1)
         .max();
+    let anywhere = building.iter().map(|k| k.level + 1).max();
+    let (reached, behind) = match on_screen {
+        None if view.is_some() => (anywhere, anywhere.is_some()),
+        w => (w, false),
+    };
     assert_eq!(plan.wave, reached, "the wave is the coarsest level not reached");
+    assert_eq!(plan.wave_behind, behind, "the wave behind comes once the screen is done");
     if let Some(wave) = plan.wave {
         for k in building.iter().filter(|&&k| under_wave(k, camera, &refined)) {
             assert!(
@@ -110,8 +119,8 @@ fn the_far_view_sharpens_level_by_level() {
     let mut waves = Vec::new();
     let mut rounds = 0;
     loop {
-        let plan = plan_of(CAMERA, &rule, &drawn, &previous, true);
-        check_wave(&plan, &rule, CAMERA, &drawn);
+        let plan = plan_of(CAMERA, &rule, &drawn, &previous, true, None);
+        check_wave(&plan, None, CAMERA, &drawn);
         if waves.last() != Some(&plan.wave) {
             waves.push(plan.wave);
         }
@@ -148,7 +157,7 @@ fn the_far_view_sharpens_level_by_level() {
     assert_eq!(waves.last(), Some(&None));
     assert!(near_ahead, "the near ring does not wait for the wave");
     // The same plan as without waves, only in a different order.
-    let free = plan_of(CAMERA, &rule, &drawn, &previous, false);
+    let free = plan_of(CAMERA, &rule, &drawn, &previous, false, None);
     let mut a = previous.clone();
     let mut b = free.leaves.clone();
     a.sort();
@@ -158,7 +167,9 @@ fn the_far_view_sharpens_level_by_level() {
 
 /// The camera turns to a coarse part of the world: the finer nodes built
 /// on the other side stay (none merges for the wave), and only the new
-/// coarse area refines until it has caught up.
+/// coarse area refines until it has caught up. Facing east, only what is
+/// on screen (and the near ring) is built, as the queue does: the west
+/// behind stays coarse.
 #[test]
 fn turning_keeps_the_finer_pieces_and_catches_the_coarse_ones_up() {
     let view = |forward: [f64; 3]| FarView {
@@ -169,12 +180,19 @@ fn turning_keeps_the_finer_pieces_and_catches_the_coarse_ones_up() {
         height_px: 1080.0,
         target_px: 16.0,
     };
-    let settle = |rule: &Rule, drawn: &mut FxHashSet<CubeKey>, previous: &mut Vec<CubeKey>| {
+    // Refines until the screen is at its target (`only` the screen built)
+    // or, `only` None, until everything is.
+    let settle = |rule: &Rule,
+                  cone: Cone,
+                  only: bool,
+                  drawn: &mut FxHashSet<CubeKey>,
+                  previous: &mut Vec<CubeKey>| {
         for _ in 0..400 {
-            let plan = plan_of(CAMERA, rule, drawn, previous, true);
-            check_wave(&plan, rule, CAMERA, drawn);
+            let plan = plan_of(CAMERA, rule, drawn, previous, true, Some(cone));
+            check_wave(&plan, Some(cone), CAMERA, drawn);
             let building: Vec<CubeKey> = (plan.leaves.iter().copied())
                 .filter(|k| !drawn.contains(k))
+                .filter(|&k| !only || k.distance(CAMERA) <= NEAR || cone.meets(CAMERA, k))
                 .collect();
             *previous = plan.leaves;
             if building.is_empty() {
@@ -184,17 +202,24 @@ fn turning_keeps_the_finer_pieces_and_catches_the_coarse_ones_up() {
         }
         panic!("never settles");
     };
-    let east = view([1.0, 0.0, 0.0]).rule(usize::MAX);
-    let west = view([-1.0, 0.0, 0.0]).rule(usize::MAX);
+    let (east, west) = (view([1.0, 0.0, 0.0]), view([-1.0, 0.0, 0.0]));
+    let rule = east.rule(usize::MAX);
+    assert_eq!(rule, west.rule(usize::MAX), "one target in every direction");
     let mut drawn = FxHashSet::default();
     let mut previous = Vec::new();
-    settle(&east, &mut drawn, &mut previous);
+    settle(&rule, east.cone(), true, &mut drawn, &mut previous);
     let built: Vec<CubeKey> = previous.clone();
     // Turned: the first plan's wave is the coarse west.
-    let plan = plan_of(CAMERA, &west, &drawn, &previous, true);
-    check_wave(&plan, &west, CAMERA, &drawn);
-    let free = plan_of(CAMERA, &west, &drawn, &previous, false);
+    let plan = plan_of(CAMERA, &rule, &drawn, &previous, true, Some(west.cone()));
+    check_wave(&plan, Some(west.cone()), CAMERA, &drawn);
+    let free = plan_of(CAMERA, &rule, &drawn, &previous, false, None);
     let wave = plan.wave.expect("the west is coarse: a wave");
+    assert!(!plan.wave_behind, "the west on screen is coarse");
+    // The east got finer than the west is now.
+    assert!(
+        built.iter().any(|k| k.distance(CAMERA) > NEAR && k.level + 1 < wave),
+        "the east is no finer than the west"
+    );
     // What the plan without waves keeps of the east, this plan keeps too:
     // the wave never merges a built piece.
     let kept: FxHashSet<CubeKey> = plan.leaves.iter().copied().collect();
@@ -210,8 +235,8 @@ fn turning_keeps_the_finer_pieces_and_catches_the_coarse_ones_up() {
         assert!(k.level + 1 >= wave, "{k:?} starts before the west caught up to {wave}");
     }
     let mut previous = plan.leaves;
-    settle(&west, &mut drawn, &mut previous);
-    let end = plan_of(CAMERA, &west, &drawn, &previous, false);
+    settle(&rule, west.cone(), false, &mut drawn, &mut previous);
+    let end = plan_of(CAMERA, &rule, &drawn, &previous, false, None);
     let (mut a, mut b) = (previous.clone(), end.leaves.clone());
     a.sort();
     b.sort();
@@ -352,7 +377,7 @@ fn the_single_cut_holds_at_every_step_of_waves_and_merges() {
         while quiet < 3 {
             frame += 1;
             if frame % 4 == 0 {
-                let plan = plan_of(camera, &rule, &delivered, &previous, true);
+                let plan = plan_of(camera, &rule, &delivered, &previous, true, None);
                 building.extend(feed(&mut swap, &scene, &last, &plan.leaves));
                 last = plan.leaves.iter().copied().collect();
                 building.retain(|k| last.contains(k));
@@ -465,7 +490,7 @@ fn walk(meshed_rule: bool) -> (usize, usize) {
                 class: &sky,
                 surface: None,
                 refined: None,
-                wave_near: None,
+                waves: None,
             });
             for k in feed(&mut swap, &scene, &last, &plan.leaves) {
                 queued.push((frame + BUILD_FRAMES, k));

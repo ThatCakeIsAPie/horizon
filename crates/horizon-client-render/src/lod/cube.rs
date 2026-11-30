@@ -696,12 +696,13 @@ impl FarView {
         Rule {
             in_view,
             out_of_view,
-            cone: Some(Cone::new(
-                self.forward,
-                self.half_diagonal() + self.turn_margin(),
-            )),
+            cone: Some(self.cone()),
             budget,
         }
+    }
+    /// The screen's cone of directions, widened by the turn margin.
+    pub fn cone(&self) -> Cone {
+        Cone::new(self.forward, self.half_diagonal() + self.turn_margin())
     }
 }
 
@@ -1049,7 +1050,7 @@ pub struct Plan {
     /// drawn, so making it whole meanwhile is wasted work
     /// (`HORIZON_FAR_LATE_SKIP_HELD`).
     pub held_keys: Vec<CubeKey>,
-    /// The wave ([`PlanInput::wave_near`]): the level the visible far view is
+    /// The wave ([`PlanInput::waves`]): the level the visible far view is
     /// still bringing every over-target node to, the coarsest level an
     /// over-target in-view node outside the near ring has reached (a node not
     /// drawn yet has reached its parent's level). No node outside the near
@@ -1061,6 +1062,9 @@ pub struct Plan {
     pub wave_min_split: Option<u8>,
     /// The leaves the wave waits for (built at its level, not drawn yet).
     pub wave_pending: usize,
+    /// The view on screen is at its target: the wave is the one behind the
+    /// player ([`Waves::view`]).
+    pub wave_behind: bool,
 }
 
 /// What the plan needs to draw the coarse far terrain as surface tiles
@@ -1099,10 +1103,22 @@ pub struct PlanInput<'a> {
     /// children, which split again in a later plan once they are in. `None`:
     /// the plan goes straight to the target.
     pub refined: Option<&'a FxHashSet<CubeKey>>,
-    /// With [`PlanInput::refined`]: refine in waves ([`plan_far`]), nodes
-    /// within this many blocks of the camera (the near ring) outside the
-    /// wave rule. `None`: each node steps on its own.
-    pub wave_near: Option<f64>,
+    /// With [`PlanInput::refined`]: refine in waves ([`plan_far`]).
+    /// `None`: each node steps on its own.
+    pub waves: Option<Waves>,
+}
+
+/// How a stepping plan refines in waves ([`PlanInput::waves`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waves {
+    /// Nodes within this many blocks of the camera (the near ring) are
+    /// outside the wave rule.
+    pub near: f64,
+    /// The screen (widened by the turn margin): the wave is the level the
+    /// nodes in it are at. Once they are all at their target, the rest of
+    /// the view (behind the player) refines in waves of its own. `None`:
+    /// every direction counts.
+    pub view: Option<Cone>,
 }
 
 /// The nodes `drawn` lists and every node holding one: what
@@ -1461,7 +1477,7 @@ pub fn plan_classified(
         class,
         surface: None,
         refined: None,
-        wave_near: None,
+        waves: None,
     })
 }
 
@@ -1475,7 +1491,7 @@ pub fn plan_classified(
 /// a node under a tile is left out, a node that is partly under one splits
 /// (or, all rock, is left out: the tiles' skirts close the ground).
 ///
-/// With [`PlanInput::wave_near`] the far view refines in waves, breadth
+/// With [`PlanInput::waves`] the far view refines in waves, breadth
 /// first by level ([`Plan::wave`]): a node outside the near ring starts a
 /// finer level only once every over-target node in view has reached its
 /// level. A node that has a drawn finer node keeps it (built pieces stay;
@@ -1484,17 +1500,18 @@ pub fn plan_classified(
 /// started a level the wave has not reached.
 pub fn plan_far(input: &PlanInput) -> Plan {
     let first = plan_pass(input, None);
-    match (input.wave_near, first.wave, first.wave_min_split) {
+    match (input.waves, first.wave, first.wave_min_split) {
         (Some(_), Some(wave), Some(split)) if split < wave => {
             let mut capped = plan_pass(input, Some(wave));
-            (capped.wave, capped.wave_pending) = (first.wave, first.wave_pending);
+            (capped.wave, capped.wave_pending, capped.wave_behind) =
+                (first.wave, first.wave_pending, first.wave_behind);
             capped
         }
         _ => first,
     }
 }
 
-/// The near ring of a wave plan ([`PlanInput::wave_near`]) for the loaded
+/// The near ring of a wave plan ([`Waves::near`]) for the loaded
 /// box `loaded`: twice the loaded box's reach and the cube beyond it
 /// (`HORIZON_FAR_WAVE_NEAR` blocks; `HORIZON_FAR_WAVE=0`: no waves).
 pub fn wave_near(loaded: LoadedBox) -> Option<f64> {
@@ -1508,26 +1525,37 @@ pub fn wave_near(loaded: LoadedBox) -> Option<f64> {
     }
 }
 
-/// The wave of a stepping plan's `leaves` ([`Plan::wave`]), and the leaves
-/// holding it there: an in-view leaf outside the near ring not drawn yet
-/// (nor holding a drawn node, `refined`) has reached its parent's level.
+/// The wave of a stepping plan's `leaves` ([`Plan::wave`]), the leaves
+/// holding it there, and whether it is the wave behind the player
+/// ([`Plan::wave_behind`]): a leaf outside the near ring not drawn yet (nor
+/// holding a drawn node, `refined`) has reached its parent's level. The
+/// leaves on screen ([`Waves::view`]) count first; once none of them is
+/// building, the rest.
 pub fn wave_of(
     leaves: &[CubeKey],
     camera: [f64; 3],
-    rule: &Rule,
-    near: f64,
+    waves: &Waves,
     refined: &FxHashSet<CubeKey>,
-) -> (Option<u8>, usize) {
-    let building = || {
-        leaves.iter().filter(|&&k| {
+) -> (Option<u8>, usize, bool) {
+    let building = |on_screen: bool| {
+        leaves.iter().filter(move |&&k| {
             !refined.contains(&k)
-                && k.distance(camera) > near
-                && rule.cone.is_none_or(|c| c.meets(camera, k))
+                && k.distance(camera) > waves.near
+                && (!on_screen || waves.view.is_none_or(|c| c.meets(camera, k)))
         })
     };
-    let wave = building().map(|k| k.level + 1).max();
-    let pending = wave.map_or(0, |w| building().filter(|k| k.level + 1 == w).count());
-    (wave, pending)
+    let of = |on_screen: bool| {
+        let wave = building(on_screen).map(|k| k.level + 1).max();
+        let pending = wave.map_or(0, |w| building(on_screen).filter(|k| k.level + 1 == w).count());
+        (wave, pending)
+    };
+    match of(true) {
+        (None, _) if waves.view.is_some() => {
+            let (wave, pending) = of(false);
+            (wave, pending, wave.is_some())
+        }
+        (wave, pending) => (wave, pending, false),
+    }
 }
 
 /// One pass of [`plan_far`]: with `cap`, no node outside the near ring that
@@ -1543,7 +1571,7 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
         class,
         surface,
         refined,
-        wave_near,
+        waves,
     } = *input;
     let roots = root_nodes(camera, max_distance);
     let max_distance = reach(max_distance);
@@ -1553,7 +1581,8 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
     let held = std::cell::Cell::new(0usize);
     let held_keys = std::cell::RefCell::new(Vec::<CubeKey>::new());
     // Waves only where the plan steps (`refined`).
-    let wave_near = refined.and(wave_near);
+    let waves = refined.and(waves);
+    let wave_near = waves.map(|w| w.near);
     let wave_min_split = std::cell::Cell::new(None::<u8>);
     let wave_held = std::cell::Cell::new(0usize);
     // The nodes holding a leaf of the last plan: the ones it split.
@@ -1741,8 +1770,8 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
     out.leaves = leaves.into_iter().map(|(_, node)| node).collect();
     out.held = held.get();
     out.held_keys = held_keys.into_inner();
-    if let (Some(near), Some(refined)) = (wave_near, refined) {
-        (out.wave, out.wave_pending) = wave_of(&out.leaves, camera, rule, near, refined);
+    if let (Some(waves), Some(refined)) = (waves, refined) {
+        (out.wave, out.wave_pending, out.wave_behind) = wave_of(&out.leaves, camera, &waves, refined);
     }
     out.wave_min_split = wave_min_split.get();
     out.wave_held = wave_held.get();
@@ -3358,9 +3387,11 @@ struct PlanJob {
     /// view sharpens step by step in front of the player (Lyle's design). On
     /// by default; `HORIZON_FAR_STEP=0` goes straight to the target instead.
     step: bool,
-    /// Refine in waves ([`PlanInput::wave_near`]); off while a wave is stuck
+    /// Refine in waves ([`PlanInput::waves`]); off while a wave is stuck
     /// ([`CubeLod::wave_stuck`]).
     waves: bool,
+    /// The screen the wave is for ([`Waves::view`], [`FarView::cone`]).
+    wave_view: Option<Cone>,
     /// Plan surface tiles at the coarse levels.
     surface: Option<SurfaceJob>,
 }
@@ -3436,6 +3467,7 @@ struct PlanDone {
     wave: Option<u8>,
     wave_held: usize,
     wave_pending: usize,
+    wave_behind: bool,
     elapsed: Duration,
 }
 
@@ -3500,7 +3532,10 @@ fn plan_job(
             previous: if fresh { &[] } else { s.previous.as_slice() },
         }),
         refined,
-        wave_near: refined.and(job.waves.then(|| wave_near(job.loaded)).flatten()),
+        waves: refined.and(job.waves.then(|| wave_near(job.loaded)).flatten()).map(|near| Waves {
+            near,
+            view: job.wave_view,
+        }),
     })
 }
 
@@ -3583,6 +3618,7 @@ fn make_plan(
         wave: plan.wave,
         wave_held: plan.wave_held,
         wave_pending: plan.wave_pending,
+        wave_behind: plan.wave_behind,
         elapsed: Duration::ZERO,
     };
     if changed {
@@ -3919,7 +3955,7 @@ pub struct CubeLod {
     /// When the far view started (its first update, or the last jump), and
     /// the wave's level last logged: `Horizon far wave` lines time each level.
     wave_since: Option<Instant>,
-    wave_logged: Option<u8>,
+    wave_logged: (Option<u8>, bool),
     /// The wave's level and the leaves it waits for, and when either last
     /// moved ([`CubeLod::wave_stuck`]).
     wave_progress: (Option<u8>, usize, Instant),
@@ -4111,7 +4147,7 @@ impl CubeLod {
             refreshed_at: FxHashMap::default(),
             held_keys: FxHashSet::default(),
             wave_since: None,
-            wave_logged: None,
+            wave_logged: (None, false),
             wave_progress: (None, 0, now),
             near_revision: 0,
             near_dirty: false,
@@ -4595,7 +4631,7 @@ impl CubeLod {
         {
             self.jumped = Some(now);
             self.wave_since = Some(now);
-            self.wave_logged = None;
+            self.wave_logged = (None, false);
             self.stats.wave_times = Default::default();
             self.stats.sharp_s = None;
         }
@@ -4651,6 +4687,7 @@ impl CubeLod {
                     drawn: self.drawn_input(),
                     step: far_knob("HORIZON_FAR_STEP", 1) != 0,
                     waves: !self.wave_stuck(now),
+                    wave_view: Some(view.cone()),
                     surface: self.tiles.on.then(|| SurfaceJob {
                         info: self.tiles.info.clone(),
                         sea_level: self.tiles.sea_level,
@@ -5047,28 +5084,31 @@ impl CubeLod {
 
     /// Logs each level the wave reaches (`Horizon far wave`), timed from the
     /// far view's start: a level is reached when the wave moves past it.
-    fn log_wave(&mut self, wave: Option<u8>, held: usize, now: Instant) {
+    /// `behind`: the view on screen is at its target and the wave is the one
+    /// behind the player ([`Plan::wave_behind`]); the times are the screen's.
+    fn log_wave(&mut self, wave: Option<u8>, behind: bool, held: usize, now: Instant) {
         let since = *self.wave_since.get_or_insert(now);
-        if wave == self.wave_logged {
+        if (wave, behind) == self.wave_logged {
             return;
         }
         let at = now.saturating_duration_since(since).as_secs_f32();
         match wave {
-            Some(level) => {
+            Some(level) if !behind => {
                 self.stats.wave_times[usize::from(level.min(MAX_CUBE_LEVEL))].get_or_insert(at);
             }
-            None => {
+            _ => {
                 self.stats.sharp_s.get_or_insert(at);
             }
         }
         match wave {
             Some(level) => log::info!(
-                "Horizon far wave: level {level} in progress at {at:.1} s ({held} nodes waiting for it, {} planned)",
+                "Horizon far wave: level {level} {} at {at:.1} s ({held} nodes waiting for it, {} planned)",
+                if behind { "behind the player (the screen is sharp)" } else { "in progress" },
                 self.wanted.len()
             ),
-            None => log::info!("Horizon far wave: done (every node in view at its target) at {at:.1} s"),
+            None => log::info!("Horizon far wave: done (every node at its target) at {at:.1} s"),
         }
-        self.wave_logged = wave;
+        self.wave_logged = (wave, behind);
     }
 
     /// Counts the near sections let go over far nodes ([`CubeLod::handover_ready`]):
@@ -5126,7 +5166,7 @@ impl CubeLod {
         } else {
             self.wave_progress.1 = done.wave_pending;
         }
-        self.log_wave(done.wave, done.wave_held, now);
+        self.log_wave(done.wave, done.wave_behind, done.wave_held, now);
         if !done.changed {
             return;
         }
@@ -7497,6 +7537,7 @@ mod tests {
             wave: None,
             wave_held: 0,
             wave_pending: 0,
+            wave_behind: false,
             elapsed: Duration::ZERO,
         };
         lod.install(done, Instant::now());
@@ -7520,7 +7561,7 @@ mod tests {
             class: &|_| NodeClass::Mixed,
             surface: None,
             refined: refined.as_ref(),
-            wave_near: None,
+            waves: None,
         })
         .leaves
     }
@@ -7605,7 +7646,7 @@ mod tests {
                 class: &class,
                 surface: None,
                 refined: Some(&refined),
-                wave_near: None,
+                waves: None,
             })
             .leaves
         };
@@ -8185,7 +8226,7 @@ mod tests {
                 previous: &[],
             }),
             refined: None,
-            wave_near: None,
+            waves: None,
         })
     }
 
@@ -8356,6 +8397,7 @@ mod tests {
             drawn: Drawn::default(),
             step: false,
             waves: false,
+            wave_view: None,
             surface: None,
         };
         let done = make_plan(
@@ -9225,6 +9267,7 @@ mod waste_tests {
             wave: None,
             wave_held: 0,
             wave_pending: 0,
+            wave_behind: false,
             elapsed: Duration::ZERO,
         };
         lod.install(done, Instant::now());
@@ -9394,6 +9437,7 @@ mod waste_tests {
             wave: None,
             wave_held: 0,
             wave_pending: 0,
+            wave_behind: false,
             elapsed: Duration::ZERO,
         };
         lod.install(done, Instant::now());
@@ -9542,7 +9586,7 @@ mod waste_tests {
                 class: &|_| NodeClass::Mixed,
                 surface: None,
                 refined: Some(&refined),
-                wave_near: None,
+                waves: None,
             })
         };
         // Nothing drawn: the roots wait.
@@ -9704,7 +9748,7 @@ mod world_plan_tests {
             class: &flat,
             surface: None,
             refined: Some(&drawn),
-            wave_near: None,
+            waves: None,
         });
         // The top nodes over the surface wait to be drawn, the ones under it
         // are rock: the whole world in the 8 roots, but for the nodes round
@@ -9735,7 +9779,7 @@ mod world_plan_tests {
             class: &flat,
             surface: None,
             refined: Some(&drawn),
-            wave_near: None,
+            waves: None,
         });
         assert_disjoint(&second.leaves);
         assert_eq!(

@@ -1817,15 +1817,6 @@ impl Game<'_> {
                     "held": s.held,
                     "linger_nodes": s.linger_nodes,
                     "linger_ms": s.linger_ms,
-                    // Waves: the level the view is at now, the nodes waiting for it, and
-                    // when each level started (seconds from the far view's start).
-                    "wave": s.wave,
-                    "wave_held": s.wave_held,
-                    "wave_times": s.wave_times,
-                    "sharp_s": s.sharp_s,
-                    // Walking away: near sections let go over drawn far nodes, and by the time limit.
-                    "handover_ready": s.handover_ready,
-                    "handover_timeout": s.handover_timeout,
                     // Surface tiles (counted in planned and ready too).
                     "surface": lod.surface_on(),
                     "tiles": s.tiles,
@@ -1845,6 +1836,18 @@ impl Game<'_> {
                         _ => None,
                     },
                 });
+                // Waves: the level the view is at now, the nodes waiting for it, when each
+                // level started and when the screen was sharp (seconds from the far view's
+                // start); walking away, near sections let go over drawn far nodes, and by the
+                // time limit. Set apart: one `json!` more is past the macro's recursion limit.
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("wave".into(), json!(s.wave));
+                    map.insert("wave_held".into(), json!(s.wave_held));
+                    map.insert("wave_times".into(), json!(s.wave_times));
+                    map.insert("sharp_s".into(), json!(s.sharp_s));
+                    map.insert("handover_ready".into(), json!(s.handover_ready));
+                    map.insert("handover_timeout".into(), json!(s.handover_timeout));
+                }
                 // The waste counters in a second `json!` (one is past the macro's recursion limit).
                 let waste = json!({
                     "jobs": s.jobs,
