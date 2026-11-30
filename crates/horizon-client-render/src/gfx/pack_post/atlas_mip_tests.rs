@@ -94,6 +94,7 @@ fn the_atlas_blends_its_two_nearest_levels() {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: [16, 16],
             clouds: None,

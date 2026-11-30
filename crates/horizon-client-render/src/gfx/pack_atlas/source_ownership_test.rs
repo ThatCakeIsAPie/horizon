@@ -178,7 +178,7 @@ fn terrain_source_ownership_gpu() {
     ]));
     let vertex_storage = storage(bytemuck::cast_slice(&vertices));
     let rects = storage(bytemuck::cast_slice(
-        &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1]),
+        &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1], &[]),
     ));
     let group = |set: u32, buffers: &[&wgpu::Buffer]| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -385,7 +385,7 @@ fn terrain_source_ownership_gpu() {
     // Reload changes only the immutable mapping; the same raw state/owner records
     // resolve to new material ids without baking a previous pack's ids into a mesh.
     let changed = storage(bytemuck::cast_slice(
-        &super::super::pack_post::terrain_tables(&[211, -1, 223, 59], &[0, 1]),
+        &super::super::pack_post::terrain_tables(&[211, -1, 223, 59], &[0, 1], &[]),
     ));
     let changed_groups = [
         groups[0].clone(),
@@ -592,7 +592,7 @@ fn packed_and_fallback_sources_reach_shader_gpu() {
     let ids = storage(bytemuck::cast_slice(&expanded));
     let vertex_storage = storage(bytemuck::cast_slice(&packed));
     let rects = storage(bytemuck::cast_slice(
-        &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1]),
+        &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1], &[]),
     ));
     let group = |set: u32, buffers: &[&wgpu::Buffer]| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -778,7 +778,7 @@ fn far_packed_sources_reach_shader_gpu() {
     let ids = storage(bytemuck::cast_slice(&expanded));
     let vertex_storage = storage(bytemuck::cast_slice(&packed));
     let rects = storage(bytemuck::cast_slice(
-        &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1]),
+        &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1], &[]),
     ));
     let group = |set: u32, buffers: &[&wgpu::Buffer]| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {

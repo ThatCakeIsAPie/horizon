@@ -73,6 +73,7 @@ fn an_rgba16_image_over_an_rgba16f_texture_is_stored_into() {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

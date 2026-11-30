@@ -826,6 +826,15 @@ fn far_material(water: &[u16], lava: &[u16]) -> String {
     expr
 }
 
+/// GLSL, in a far program's vertex stage: the vertex colour times its sprite layer's average
+/// colour, from the terrain tables (`pack_post::terrain_tables`: header, rects, two ids per
+/// state, then one colour per layer). A layer past the table keeps its colour.
+const FAR_COLOUR: &str = "    uint hz_cw = 2u + uint(hz_tables[0]) + 2u * uint(hz_tables[1]) + hz_layer;\n    \
+     if (hz_cw < uint(hz_tables.length())) {\n        \
+     uint hz_avg = uint(hz_tables[hz_cw]);\n        \
+     hz_Color.rgb *= vec3(float(hz_avg & 255u), float((hz_avg >> 8u) & 255u), float((hz_avg >> 16u) & 255u)) * (1.0 / 255.0);\n    \
+     }\n";
+
 /// The far terrain's inputs from the game's `terrain` ones (not yet cut of far tiles): for
 /// `dh_*` programs, with only far tiles' vertices and their `dhMaterialId`; for the terrain
 /// programs drawing far terrain (spec 2.7 rule 2), with only far tiles' vertices.
@@ -844,6 +853,13 @@ pub fn far_inputs(
     // (which lands on other sprites: Sildur's drew a far quilt of random blocks with holes).
     dh.body
         .push_str("    hz_MultiTexCoord0 = vec4((hz_cell + hz_mid) * hz_scale, 0.0, 1.0);\n");
+    // Far programs read white (`pack_post`'s far atlas rule), so the colour carries the block's:
+    // its sprite's average colour (`sprite_colours`, past the ids in the terrain tables) times
+    // the tint the tile already has. Red canyon rock reads red, not the tint's pale grey. Only
+    // flat draws have the tables; others keep the tint alone.
+    if terrain.declarations.contains("hz_tables[]") {
+        dh.body.push_str(FAR_COLOUR);
+    }
     horizon_shaders::FarInputs { dh, fallback }
 }
 

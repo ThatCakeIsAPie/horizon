@@ -13,7 +13,9 @@ fn files(dh: bool) -> Vec<(String, String)> {
     let program = |colour: &str| {
         (
             "#version 120\nvoid main(){gl_Position=vec4(gl_Vertex.xy,0.4,1.0);}".to_owned(),
-            format!("#version 120\n/* DRAWBUFFERS:0 */\nvoid main(){{gl_FragData[0]=vec4({colour});}}"),
+            format!(
+                "#version 120\n/* DRAWBUFFERS:0 */\nvoid main(){{gl_FragData[0]=vec4({colour});}}"
+            ),
         )
     };
     let mut files = vec![
@@ -91,6 +93,7 @@ fn columns(far_view: bool, dh: bool) -> Option<Vec<[u8; 4]>> {
             }),
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,
@@ -157,7 +160,10 @@ fn dh_terrain_draws_the_far_tiles_and_gbuffers_terrain_the_near_ones() {
     let w = SIZE[0] as usize;
     for (x, c) in row.iter().enumerate() {
         let want = if x < w / 2 { GREEN } else { MAGENTA_FAR };
-        assert!(near(*c, want), "column {x}: {c:?}, want {want:?}; row {row:?}");
+        assert!(
+            near(*c, want),
+            "column {x}: {c:?}, want {want:?}; row {row:?}"
+        );
     }
 }
 

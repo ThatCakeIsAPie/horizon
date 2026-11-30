@@ -342,6 +342,7 @@ fn check(sampler: &str, stage: Stage, scene: Scene, expected: [u8; 4]) {
             }),
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,
@@ -759,6 +760,7 @@ fn shadow_depth_map_reads(
         files,
         World {
             sprite_rects: &[],
+            sprite_colours: &[],
             atlas: None,
             material_maps: None,
             lightmap: color.clone(),
@@ -903,6 +905,7 @@ fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

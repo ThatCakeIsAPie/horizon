@@ -80,6 +80,7 @@ fn authored_material_programs_render_and_legacy_draws_stay_unsplit() {
                 terrain: None,
                 block_ids: &[],
                 sprite_rects: &[],
+                sprite_colours: &[],
                 celestial: None,
                 gui_size: SIZE,
                 clouds: None,

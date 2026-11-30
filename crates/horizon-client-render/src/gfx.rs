@@ -607,6 +607,7 @@ mod oit_features;
 pub(crate) mod output;
 mod output_apply;
 mod pack_atlas;
+mod sprite_colours;
 mod pack_center_depth;
 pub mod pack_draw;
 mod pack_entities;
@@ -1933,6 +1934,9 @@ pub struct Renderer {
     sprite_minimum_size: u32,
     /// Each sprite layer's own side, before the arrays scaled it up (`mipmap::Settings::native_size`).
     sprite_native: Vec<u32>,
+    /// Each sprite layer's average colour (`sprite_colours`), which far terrain carries under a
+    /// shader pack's far programs.
+    sprite_colours: Vec<u32>,
     /// The Mipmap Levels option (`set_mipmap_levels`), which sets a shader pack atlas's padding.
     mipmap_option: u32,
     indices: wgpu::Buffer,
@@ -3439,6 +3443,7 @@ impl Renderer {
                 split,
             ),
         };
+        let sprite_colours = sprite_colours::layer_colours(&prepared.sprites, sprite_size, layers);
         let mut mip_levels = 1;
         let gl = adapter.get_info().backend == wgpu::Backend::Gl;
         // Keep every colour layer's companion, split by the same device limit. Native
@@ -5084,6 +5089,7 @@ impl Renderer {
             border_stale: false,
             sprite_minimum_size,
             sprite_native: sprite_mips.iter().map(|s| s.native_size).collect(),
+            sprite_colours,
             mipmap_option: 4,
             indices,
             index_quads,
@@ -7243,6 +7249,7 @@ impl Renderer {
             let world = pack_post::World {
                 atlas: self.pack_atlas.as_ref().map(|a| (a.view.clone(), a.size())),
                 sprite_rects: &sprite_rects,
+                sprite_colours: &self.sprite_colours,
                 material_maps: self
                     .pack_material_atlases
                     .as_ref()
@@ -7474,6 +7481,7 @@ impl Renderer {
             .as_ref()
             .map(|a| [a[0].view.clone(), a[1].view.clone()]);
         let lightmap = self.lightmap_view.clone();
+        let sprite_colours = self.sprite_colours.clone();
         let gui_size = self
             .hud
             .atlas_texture
@@ -7508,6 +7516,7 @@ impl Renderer {
             let world = pack_post::World {
                 atlas,
                 sprite_rects: &sprite_rects,
+                sprite_colours: &sprite_colours,
                 material_maps,
                 lightmap,
                 gui_size,

@@ -70,6 +70,7 @@ fn picture(
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: Some(sun),
             gui_size: SIZE,
             clouds: None,

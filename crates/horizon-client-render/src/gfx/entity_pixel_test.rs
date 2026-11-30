@@ -530,6 +530,7 @@ pub fn render_pack(
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: [SIZE; 2],
             clouds: None,

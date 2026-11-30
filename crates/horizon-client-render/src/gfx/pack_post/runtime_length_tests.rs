@@ -33,6 +33,7 @@ fn a_runtime_arrays_length_is_the_buffers() {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

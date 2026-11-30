@@ -619,6 +619,9 @@ pub(super) struct World<'a> {
     /// Of a stitched block atlas, each sprite layer's place (`PackAtlas::rects_table`); empty
     /// for a grid.
     pub sprite_rects: &'a [u32],
+    /// Each sprite layer's average colour, `0xAABBGGRR` (`sprite_colours::layer_colours`): far
+    /// programs multiply the far vertex colour by it (`pack_atlas::far_inputs`). Empty: none.
+    pub sprite_colours: &'a [u32],
     pub material_maps: Option<[wgpu::TextureView; 2]>,
     pub lightmap: wgpu::TextureView,
     /// Terrain's geometry, when the pack draws it.
@@ -1312,14 +1315,16 @@ pub(super) use super::external::ShadowView;
 /// An arena page's key, native vertices and optional per-quad source records.
 pub(super) type TerrainPage = (u32, wgpu::Buffer, Option<wgpu::Buffer>);
 
-/// Header (sprite-rect words, state count), sprite rectangles, then model/fluid ids.
+/// Header (sprite-rect words, state count), sprite rectangles, then model/fluid ids, then each
+/// sprite layer's average colour (`pack_atlas::far_inputs` reads it past the ids).
 /// Keeping immutable tables together leaves the existing three storage bindings intact.
-pub(super) fn terrain_tables(table: &[i32], rects: &[u32]) -> Vec<i32> {
+pub(super) fn terrain_tables(table: &[i32], rects: &[u32], colours: &[u32]) -> Vec<i32> {
     let rects = if rects.is_empty() { &[0, 0][..] } else { rects };
     [rects.len() as i32, (table.len() / 2) as i32]
         .into_iter()
         .chain(rects.iter().map(|&v| v as i32))
         .chain(table.iter().copied())
+        .chain(colours.iter().map(|&v| v as i32))
         .collect()
 }
 
@@ -1328,6 +1333,7 @@ pub(super) fn block_ids(
     queue: &wgpu::Queue,
     table: &[i32],
     rects: &[u32],
+    colours: &[u32],
 ) -> Option<(wgpu::BindGroupLayout, wgpu::Buffer, wgpu::Buffer)> {
     let buffer = |label, contents: &[u8]| {
         if contents.len() as u64 > device.limits().max_storage_buffer_binding_size {
@@ -1345,7 +1351,7 @@ pub(super) fn block_ids(
     let ids = buffer("Unknown terrain sources", &[0; 8])?;
     let rects = buffer(
         "Shader pack terrain tables",
-        bytemuck::cast_slice(&terrain_tables(table, rects)),
+        bytemuck::cast_slice(&terrain_tables(table, rects, colours)),
     )?;
     let storage = |binding| wgpu::BindGroupLayoutEntry {
         binding,
@@ -2705,12 +2711,13 @@ impl PackPost {
             .as_ref()
             .filter(|g| g.table.is_some())
             .map(|_| {
-                block_ids(device, queue, world.block_ids, world.sprite_rects).ok_or_else(|| {
-                    Refused {
+                let colours = world.sprite_colours;
+                block_ids(device, queue, world.block_ids, world.sprite_rects, colours).ok_or_else(
+                    || Refused {
                         reason: "terrain source tables could not be allocated".into(),
                         notes: notes.clone(),
-                    }
-                })
+                    },
+                )
             })
             .transpose()?;
         // The next pass built also gets a depth-only pipeline for the boats' water patches.
