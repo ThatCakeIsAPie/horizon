@@ -36,6 +36,7 @@ use horizon_world::cubic::custom::{
 use std::{cell::RefCell, collections::BTreeSet, path::Path, rc::Rc};
 
 mod earth;
+mod earth_map;
 mod ores;
 
 /// Makes this test's games offer Earth a tile address and a land cover address.
@@ -686,6 +687,8 @@ enum Kind {
     Slider(f32),
     /// Text box `n` of Earth's page.
     Field(usize),
+    /// Earth's spawn picker map.
+    Map,
 }
 struct Item {
     kind: Kind,
@@ -2049,9 +2052,14 @@ pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> 
     if !widget.item.enabled {
         return false;
     }
-    let (x, _, wd, _) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
+    let (x, y, wd, _) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
     let set = widget.item.set.clone();
     match (widget.item.kind, set) {
+        (Kind::Map, _) => {
+            // A press: a click (on release) or the start of a drag.
+            state.earth.map.press((cursor.0 - x, cursor.1 - y));
+            return false;
+        }
         (Kind::Slider(_), Some(set)) => {
             state.dragging = Some(at);
             set(state, ui::slider_value(x, wd, cursor.0));
@@ -2085,7 +2093,10 @@ fn widget_at(
     origin: (f32, f32),
 ) -> Option<(usize, &Widget)> {
     page.widgets.iter().enumerate().find(|(_, w)| {
-        matches!(w.item.kind, Kind::Button | Kind::Slider(_) | Kind::Field(_)) && {
+        matches!(
+            w.item.kind,
+            Kind::Button | Kind::Slider(_) | Kind::Field(_) | Kind::Map
+        ) && {
             let (x, y, wd, h) = absolute(w.rect, offset, origin);
             ui::hovered(cursor, x, y, wd, h)
         }
@@ -2137,6 +2148,12 @@ pub(super) fn drag(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
         Overlay::None => {}
     }
     settle(state, size);
+    if state.earth.map.pressed() {
+        if let Some([x, y, ..]) = map_rect(state, size) {
+            state.earth.map.drag((cursor.0 - x, cursor.1 - y));
+        }
+        return;
+    }
     let (top, bottom, left) = list_area(state, size);
     if state.scroll.held() {
         let content = content_height(&page(state));
@@ -2154,6 +2171,9 @@ pub(super) fn drag(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
     }
 }
 pub(super) fn release(state: &mut State) {
+    if let Some(place) = state.earth.map.release() {
+        state.earth.set_place(place.lat, place.lon);
+    }
     state.scroll.release();
     if let Overlay::Picker(picker) = &mut state.overlay {
         picker.scroll.release();
@@ -2184,10 +2204,30 @@ pub(super) fn wheel(state: &mut State, delta: f32, cursor: (f32, f32), size: (f3
         }
         Overlay::None => {
             let (top, bottom, _) = list_area(state, size);
+            if let Some([x, y, w, h]) = map_rect(state, size)
+                && cursor.1 >= top
+                && cursor.1 < bottom
+                && ui::hovered(cursor, x, y, w, h)
+            {
+                state.earth.map.wheel(delta, (cursor.0 - x, cursor.1 - y));
+                return;
+            }
             let content = content_height(&page(state));
             state.scroll.wheel(delta, 20.0, top, bottom, content);
         }
     }
+}
+
+/// Earth's spawn map on the screen (`[x, y, w, h]`, as scrolled), when the open page has it.
+fn map_rect(state: &State, size: (f32, f32)) -> Option<[f32; 4]> {
+    if state.page_id() != Some(PageId::Earth) {
+        return None;
+    }
+    let (top, _, left) = list_area(state, size);
+    let widgets = page(state);
+    let widget = widgets.widgets.iter().find(|w| w.item.kind == Kind::Map)?;
+    let (x, y, w, h) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
+    Some([x, y, w, h])
 }
 
 /// The focus landed on a row of a single-choice picker (the controller): it is
@@ -2276,6 +2316,20 @@ pub(super) fn draw(
                     title.started,
                 );
                 crate::widgets::name_last_edit_box(|| earth::label(n));
+            }
+            Kind::Map => {
+                state
+                    .earth
+                    .draw_map(batch, atlas, [x, y, wd, ht], (top, bottom));
+                let rect = [x, y, wd, ht];
+                crate::widgets::record_with_id(
+                    Some("spawn-map"),
+                    &item.label,
+                    rect,
+                    true,
+                    crate::widgets::Kind::Button,
+                );
+                crate::widgets::target(rect);
             }
             Kind::Button => {
                 ui::button(
@@ -2994,7 +3048,7 @@ mod tests {
         // lands on the last set's switch.
         let (top, bottom, left) = list_area(&s, SIZE);
         assert!(content_height(&page(&s)) > 3.0 * (bottom - top));
-        wheel(&mut s, -1000.0, (240.0, 100.0), SIZE);
+        wheel(&mut s, -1000.0, (2.0, 100.0), SIZE);
         assert!(s.scroll.amount > 0.0);
         let at = switch_of("minecraft:strongholds");
         let (x, y, _, h) = absolute(
@@ -3294,13 +3348,13 @@ mod tests {
             .find(|w| w.item.kind == Kind::Field(n))
             .unwrap();
         // The page is taller than the list: scroll the box into the middle of it.
-        wheel(state, 1000.0, (240.0, 100.0), SIZE);
+        wheel(state, 1000.0, (2.0, 100.0), SIZE);
         for _ in 0..100 {
             let (_, y, _, h) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
             if y + h <= bottom {
                 break;
             }
-            wheel(state, -1.0, (240.0, 100.0), SIZE);
+            wheel(state, -1.0, (2.0, 100.0), SIZE);
         }
         let (x, y, w, h) = absolute(widget.rect, state.scroll.amount.trunc(), (left, top));
         assert!(y >= top && y + h <= bottom, "box {n} is in view");
@@ -3316,7 +3370,8 @@ mod tests {
             .iter()
             .filter(|w| matches!(w.item.kind, Kind::Field(_)))
             .count();
-        assert_eq!(fields, 4, "latitude, longitude, scale and the tile address");
+        // The scale is a preset (its row), so its number box is not shown.
+        assert_eq!(fields, 3, "latitude, longitude and the tile address");
         // The starting values are the defaults: no server, downloads off.
         let defaults = earth_settings(&s).unwrap();
         assert_eq!(defaults, cubic_settings::default_earth());
@@ -3534,20 +3589,174 @@ mod tests {
         // Manual entry still works after a place.
         type_into(&mut s, 0, "1.5");
         assert_eq!(earth_settings(&s).unwrap().origin_latitude, 1.5);
-        // The mouse reaches a place button.
-        let (top, _, left) = list_area(&s, SIZE);
-        let widgets = page(&s);
+        // The mouse reaches a place button (below the map: the list scrolls to it, beside the map).
+        let (top, bottom, left) = list_area(&s, SIZE);
         let everest = english(|| tr("horizon.cubic.earth.place.everest"));
-        let at = widgets
-            .widgets
-            .iter()
-            .find(|w| {
-                w.item.label == everest || w.item.label == "horizon.cubic.earth.place.everest"
-            })
-            .unwrap();
-        let (x, y, w, h) = absolute(at.rect, 0.0, (left, top));
+        let rect = |s: &State| {
+            page(s)
+                .widgets
+                .iter()
+                .find(|w| {
+                    w.item.label == everest || w.item.label == "horizon.cubic.earth.place.everest"
+                })
+                .unwrap()
+                .rect
+        };
+        let mut at = absolute(rect(&s), s.scroll.amount.trunc(), (left, top));
+        for _ in 0..200 {
+            if at.1 + at.3 <= bottom {
+                break;
+            }
+            wheel(&mut s, -1.0, (2.0, top + 1.0), SIZE);
+            at = absolute(rect(&s), s.scroll.amount.trunc(), (left, top));
+        }
+        let (x, y, w, h) = at;
+        assert!(y >= top && y + h <= bottom, "the place button is in view");
         assert!(click(&mut s, (x + w / 2.0, y + h / 2.0), SIZE));
         assert_eq!(earth_settings(&s).unwrap().origin_latitude, 27.9881);
+    }
+
+    /// Scrolls Earth's spawn map into the list and gives its rectangle on the screen.
+    fn map_in_view(state: &mut State) -> [f32; 4] {
+        let (top, bottom, _) = list_area(state, SIZE);
+        wheel(state, 1000.0, (2.0, top + 1.0), SIZE);
+        for _ in 0..200 {
+            let [_, y, _, h] = map_rect(state, SIZE).expect("Earth's page has the map");
+            if y + h <= bottom {
+                break;
+            }
+            // Scroll the list beside the map (not over it: the wheel zooms the map there).
+            wheel(state, -1.0, (2.0, top + 1.0), SIZE);
+        }
+        let rect = map_rect(state, SIZE).unwrap();
+        assert!(rect[1] >= top && rect[1] + rect[3] <= bottom, "the map is in view");
+        rect
+    }
+
+    #[test]
+    fn a_click_on_the_spawn_map_sets_the_spawn_and_a_drag_only_moves_the_map() {
+        let mut s = state(CubicKind::Earth, "");
+        let [x, y, w, h] = map_in_view(&mut s);
+        let at = (x + w * 0.25, y + h * 0.75);
+        let expected = s
+            .earth
+            .map
+            .view()
+            .to_latlon((f64::from(at.0 - x), f64::from(at.1 - y)), earth_map::size());
+        click(&mut s, at, SIZE);
+        release(&mut s);
+        let settings = earth_settings(&s).unwrap();
+        assert!((settings.origin_latitude - expected.lat).abs() < 1e-4);
+        assert!((settings.origin_longitude - expected.lon).abs() < 1e-4);
+        assert_eq!(s.earth.marker(), Some((settings.origin_latitude, settings.origin_longitude)));
+
+        // A drag pans the map and leaves the spawn alone.
+        let before = s.earth.map.view().centre();
+        click(&mut s, (x + w / 2.0, y + h / 2.0), SIZE);
+        drag(&mut s, (x + w / 2.0 + 30.0, y + h / 2.0 + 5.0), SIZE);
+        drag(&mut s, (x + w / 2.0 + 50.0, y + h / 2.0 + 10.0), SIZE);
+        release(&mut s);
+        assert_eq!(earth_settings(&s).unwrap(), settings);
+        assert_ne!(s.earth.map.view().centre(), before);
+
+        // The wheel over the map zooms it (about the pointer) and does not scroll the page.
+        let (scroll, zoom) = (s.scroll.amount, s.earth.map.view().zoom);
+        wheel(&mut s, 3.0, (x + w / 2.0, y + h / 2.0), SIZE);
+        assert_eq!(s.scroll.amount, scroll);
+        assert!(s.earth.map.view().zoom > zoom);
+    }
+
+    #[test]
+    fn a_place_button_or_typed_place_moves_the_spawn_map() {
+        let mut s = state(CubicKind::Earth, "");
+        s.earth.pick(0);
+        let (_, lat, lon) = earth::PLACES[0];
+        let view = s.earth.map.view();
+        assert!((view.centre().lat - lat).abs() < 1e-6 && (view.centre().lon - lon).abs() < 1e-6);
+        assert_eq!(view.zoom, earth_map::PLACE_ZOOM);
+        assert_eq!(s.earth.marker(), Some((lat, lon)));
+        // Typing a place off the map moves the map to it (at the next draw), keeping the zoom.
+        type_into(&mut s, 0, "-33.87");
+        type_into(&mut s, 1, "151.21");
+        let moved = s.earth.map.follow(s.earth.marker());
+        assert!((moved.centre().lat + 33.87).abs() < 1e-6);
+        assert_eq!(moved.zoom, earth_map::PLACE_ZOOM);
+    }
+
+    /// The Scale row's label, in English.
+    fn scale_row(state: &State) -> String {
+        english(|| {
+            let wanted = tr("horizon.cubic.earth.scale.heading");
+            page(state)
+                .widgets
+                .iter()
+                .find(|w| w.item.kind == Kind::Button && w.item.label.starts_with(&wanted))
+                .map(|w| w.item.label.clone())
+                .expect("a Scale row")
+        })
+    }
+    fn scale_box_shown(state: &State) -> bool {
+        page(state)
+            .widgets
+            .iter()
+            .any(|w| w.item.kind == Kind::Field(2))
+    }
+
+    #[test]
+    fn the_scale_row_picks_1_1_to_1_8_or_custom_with_its_number_box() {
+        let mut s = earth_with(crate::earth_consent::Approved::of(&[]), None);
+        s.earth = s
+            .earth
+            .reload(r#"{"originLatitude":1,"originLongitude":2,"metresPerBlock":1}"#)
+            .unwrap();
+        let mut seen = Vec::new();
+        for n in 0..5 {
+            if n > 0 {
+                press_button(&mut s, "horizon.cubic.earth.scale.heading");
+            }
+            seen.push((
+                scale_row(&s),
+                scale_box_shown(&s),
+                earth_settings(&s).unwrap().metres_per_block,
+            ));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("Scale: 1:1".to_owned(), false, 1.0),
+                ("Scale: 1:2".to_owned(), false, 2.0),
+                ("Scale: 1:4".to_owned(), false, 4.0),
+                ("Scale: 1:8".to_owned(), false, 8.0),
+                ("Scale: Custom".to_owned(), true, 8.0),
+            ]
+        );
+        // Custom: the box takes any number; the row stays Custom even on a preset's number.
+        type_into(&mut s, 2, "2.5");
+        assert_eq!(earth_settings(&s).unwrap().metres_per_block, 2.5);
+        type_into(&mut s, 2, "4");
+        assert_eq!(scale_row(&s), "Scale: Custom");
+        // Round again to 1:1.
+        press_button(&mut s, "horizon.cubic.earth.scale.heading");
+        assert_eq!(
+            (scale_row(&s), scale_box_shown(&s)),
+            ("Scale: 1:1".to_owned(), false)
+        );
+        // A world or preset read with a preset's scale shows it; any other scale shows Custom and its box.
+        for (scale, row, shown) in [
+            (4.0, "Scale: 1:4", false),
+            (16.0, "Scale: Custom", true),
+            (0.5, "Scale: Custom", true),
+        ] {
+            let mut settings = earth_settings(&s).unwrap();
+            settings.metres_per_block = scale;
+            s.earth = s.earth.reload(&settings.to_json_compact()).unwrap();
+            assert_eq!(
+                (scale_row(&s).as_str(), scale_box_shown(&s)),
+                (row, shown),
+                "{scale}"
+            );
+            assert_eq!(earth_settings(&s).unwrap().metres_per_block, scale);
+        }
     }
 
     #[test]
@@ -3758,7 +3967,7 @@ mod tests {
         // The credits scroll, and the screen's Done and Cancel still work.
         let (top, bottom, _) = list_area(&s, SIZE);
         assert!(content_height(&page(&s)) > bottom - top);
-        wheel(&mut s, -1000.0, (240.0, 100.0), SIZE);
+        wheel(&mut s, -1000.0, (2.0, 100.0), SIZE);
         assert!(s.scroll.amount > 0.0);
         assert!(done_enabled(&s));
         // Escape closes the credits first, then the screen.

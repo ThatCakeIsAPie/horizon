@@ -108,6 +108,12 @@ impl Game<'_> {
             }
             _ => {}
         }
+        // A control that shows a live value (the Earth spawn map's centre, zoom, marker).
+        if !matches!(node.kind, Kind::Slider { .. })
+            && let Some(value) = widgets::last_value(&node.id)
+        {
+            v["value"] = json!(value);
+        }
         v
     }
 
