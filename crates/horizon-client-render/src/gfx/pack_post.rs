@@ -6087,6 +6087,10 @@ mod snorm_tests;
 mod depth_test;
 
 #[cfg(test)]
+#[path = "pack_post/far_tiles_tests.rs"]
+mod far_tiles_tests;
+
+#[cfg(test)]
 #[path = "pack_post/terrain_parts_tests.rs"]
 mod terrain_parts_tests;
 

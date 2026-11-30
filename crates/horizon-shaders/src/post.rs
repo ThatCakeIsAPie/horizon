@@ -722,6 +722,21 @@ pub fn dimension_folder_named(pack: &Pack, id: &str, legacy_id: i32) -> String {
     }
 }
 
+/// Whether `pack` has a `dh_terrain` program (a vertex or a fragment stage) in `folder`, the
+/// dimension's ([`dimension_folder_named`]): with the game's far view on, the pack then loads
+/// with `DISTANT_HORIZONS` and far inputs, to draw far terrain with its own programs (spec 2.7
+/// rule 1). A dimension folder replaces the base one, so the base's files do not count in it.
+pub fn has_dh_terrain(pack: &Pack, folder: &str) -> bool {
+    ["vsh", "fsh"].iter().any(|ext| {
+        let file = format!("dh_terrain.{ext}");
+        pack.exists(&if folder.is_empty() {
+            file
+        } else {
+            format!("{folder}/{file}")
+        })
+    })
+}
+
 /// The game's geometry a pack may draw with its gbuffers programs: each kind's vertex inputs,
 /// when the game can draw it with a pack.
 #[derive(Clone, Debug, Default)]
@@ -4284,6 +4299,29 @@ blend.composite1.colortex3 = ONE ONE ONE ONE
             assert_eq!(post.far.terrain.as_ref().unwrap().name, name, "{fixture}");
             assert_eq!(post.terrain.as_ref().unwrap().name, "gbuffers_terrain");
         }
+    }
+
+    /// Only a pack with `dh_terrain` in the dimension's own folder draws far terrain itself.
+    #[test]
+    fn a_pack_draws_far_terrain_itself_only_with_dh_terrain_in_its_folder() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/fixtures/shaderpacks");
+        let with = Pack::open(&fixtures.join("dh-known-colour")).unwrap();
+        let without = Pack::open(&fixtures.join("no-dh")).unwrap();
+        assert!(has_dh_terrain(&with, ""));
+        assert!(!has_dh_terrain(&without, ""));
+        // A dimension folder replaces the base one: the base's program is not in `world-1`.
+        assert!(!has_dh_terrain(&with, "world-1"));
+
+        let root = std::env::temp_dir().join(format!("horizon-dh-folder-{}", std::process::id()));
+        let folder = root.join("shaders/world-1");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Either stage counts: the loader then says why a half program is not used.
+        std::fs::write(folder.join("dh_terrain.fsh"), "void main(){}").unwrap();
+        let nether = Pack::open(&root).unwrap();
+        let found = (has_dh_terrain(&nether, "world-1"), has_dh_terrain(&nether, ""));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, (true, false));
     }
 }
 

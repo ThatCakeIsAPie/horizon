@@ -395,20 +395,6 @@ mod block_tag_source_tests {
     }
 }
 
-/// Whether `pack` has a `dh_terrain` program (a vertex or a fragment stage) in the folder of its
-/// dimension: the pack draws far terrain with its own programs (spec 2.7 rule 1) when the game
-/// has a far view. A pack's folder replaces the base one, so the base's files do not count in it.
-fn pack_has_dh(pack: &Pack, folder: &str) -> bool {
-    ["vsh", "fsh"].iter().any(|ext| {
-        let file = format!("dh_terrain.{ext}");
-        pack.exists(&if folder.is_empty() {
-            file
-        } else {
-            format!("{folder}/{file}")
-        })
-    })
-}
-
 /// The ids a pack gives entities and block entities (4.1, 5.3), for the spans of the entity
 /// geometry.
 #[cfg_attr(test, derive(Default))]
@@ -580,7 +566,7 @@ impl Game<'_> {
                         // The far view draws with a pack that has `dh_terrain` (spec 2.7 rule 1):
                         // its terrain inputs, and `DISTANT_HORIZONS` for its conditionals, follow.
                         let folder = dimension_folder_named(&pack, self.dim.id(), dimension);
-                        let far = renderer.begin_pack_far(pack_has_dh(&pack, &folder));
+                        let far = renderer.begin_pack_far(horizon_shaders::has_dh_terrain(&pack, &folder));
                         let mut macros = Macros::standard();
                         renderer.define_pack_macros(&mut macros);
                         if far {
@@ -1698,32 +1684,5 @@ mod native_pack_tests {
         assert_eq!(active_pack("golden_hour", &mods), "golden_hour");
         mods.installed[0].native = None;
         assert_eq!(active_pack(owned, &mods), owned);
-    }
-}
-
-#[cfg(test)]
-mod far_view_tests {
-    use super::*;
-
-    #[test]
-    fn a_pack_draws_far_terrain_itself_only_with_dh_terrain_in_its_folder() {
-        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/fixtures/shaderpacks");
-        let with = Pack::open(&fixtures.join("dh-known-colour")).unwrap();
-        let without = Pack::open(&fixtures.join("no-dh")).unwrap();
-        assert!(pack_has_dh(&with, ""));
-        assert!(!pack_has_dh(&without, ""));
-        // A dimension folder replaces the base one: the base's program is not in `world-1`.
-        assert!(!pack_has_dh(&with, "world-1"));
-
-        let root = std::env::temp_dir().join(format!("horizon-dh-folder-{}", std::process::id()));
-        let folder = root.join("shaders/world-1");
-        std::fs::create_dir_all(&folder).unwrap();
-        // Either stage counts: the loader then says why a half program is not used.
-        std::fs::write(folder.join("dh_terrain.fsh"), "void main(){}").unwrap();
-        let nether = Pack::open(&root).unwrap();
-        let found = (pack_has_dh(&nether, "world-1"), pack_has_dh(&nether, ""));
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(found, (true, false));
     }
 }

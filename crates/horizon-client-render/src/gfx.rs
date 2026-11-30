@@ -8004,10 +8004,11 @@ impl Renderer {
     }
     /// The far plane the world is drawn with (`world_projection`): `depth_far` while a shader
     /// pack runs, which reads the world's depth and matrices with the finite lens it always
-    /// had; else none (`WORLD_FAR`), for terrain out to the planet's far side.
+    /// had (at most `pack_uniforms::PACK_LENS_FAR`, as its `gbufferProjection`); else none
+    /// (`WORLD_FAR`), for terrain out to the planet's far side.
     fn lens_far(&self, depth_far: f32) -> f32 {
         if self.shader_pack_kind().is_some() {
-            depth_far
+            pack_uniforms::pack_lens_far(depth_far)
         } else {
             WORLD_FAR
         }

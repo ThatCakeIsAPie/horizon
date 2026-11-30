@@ -123,6 +123,20 @@ pub fn dh_far_plane(distance: f32) -> f32 {
     (distance * 1.5).clamp(512.0, 1.0e6)
 }
 
+/// The farthest plane a shader pack's lens (`gbufferProjection`, the depth it reads) takes.
+/// Packs rebuild a pixel's view position as `gbufferProjectionInverse * (ndc, 1)` in floats;
+/// at window depth 1 (the sky) its `w` is `1 / far`, the sum of two terms near `±1 / (2 near)`
+/// (±10). Past about 10^6 blocks that sum rounds to 0 and the sky's position is infinite: the
+/// packs' sky and fog turn black. LOD Distance World made `depth_far` 2^28 blocks (4 × 2^26).
+/// 2^18 is LOD Distance 4096's plane, which the packs we test draw well (`w` some 4 float
+/// steps of 10 from 0). Far terrain past it is the far programs' (`dhProjection`, spec 2.7).
+pub const PACK_LENS_FAR: f32 = 262_144.0;
+
+/// The far plane of a shader pack's lens for the game's `depth_far` (`PACK_LENS_FAR`).
+pub fn pack_lens_far(depth_far: f32) -> f32 {
+    depth_far.min(PACK_LENS_FAR)
+}
+
 /// One frame of a scripted pack clock: the frame's number from 1, the seconds since frame 1,
 /// and the seconds since the frame before (0 on frame 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -859,7 +873,7 @@ impl FrameUniforms {
             (view, view.inverse())
         };
         let (projection, projection_inverse) =
-            pack_projection(frame.fov_degrees, aspect, frame.depth_far);
+            pack_projection(frame.fov_degrees, aspect, pack_lens_far(frame.depth_far));
         let camera = frame.camera.as_vec3();
         let first_frame = self.previous.is_none();
         let (previous_exact, previous_view, previous_projection) =
@@ -2856,6 +2870,37 @@ pub(super) mod initial_history_tests {
         ] {
             let value = u.values[index(name).unwrap()];
             assert_eq!(value.read_as(name, ty), ok, "{name} as {ty}");
+        }
+    }
+
+    /// LOD Distance World made the lens's far plane 2^28 blocks (`camera::depth_far` of 2^22
+    /// chunks), and packs' skies black: rebuilt through `gbufferProjectionInverse` in floats, a
+    /// sky pixel (window depth 1) had `w` 0, an endless position. The pack lens stops at
+    /// `PACK_LENS_FAR`, and the far projection at `dh_far_plane`: both rebuild the sky finite
+    /// and in front of the camera.
+    #[test]
+    fn a_whole_world_far_view_rebuilds_the_sky_in_front_of_the_camera() {
+        let hud = HudBatch::scratch([1920, 1080]);
+        let mut f = frame(&hud);
+        f.fov_degrees = 70.0;
+        f.depth_far = 4.0 * 16.0 * crate::lod::MAX_CHUNKS as f32;
+        let mut u = FrameUniforms::default();
+        with_far_view(
+            far_view_blocks(crate::lod::MAX_CHUNKS),
+            &mut u,
+            &f,
+            [1920, 1080],
+        );
+        for name in ["gbufferProjectionInverse", "dhProjectionInverse"] {
+            let inverse = Mat4::from_cols_array(&float(&u, name));
+            for ndc in [[0.0, 0.0], [0.9, -0.7], [-1.0, 1.0]] {
+                let p = inverse * glam::Vec4::new(ndc[0], ndc[1], 1.0, 1.0);
+                let z = p.z / p.w;
+                assert!(
+                    p.w > 0.0 && z.is_finite() && z < 0.0,
+                    "{name} at {ndc:?}: {p:?}"
+                );
+            }
         }
     }
 

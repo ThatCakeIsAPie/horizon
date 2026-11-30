@@ -435,6 +435,10 @@ distance, counts as 2^26 blocks and so gets 1,000,000); `dhRenderDistance` is th
 the perspective of `gbufferProjection`'s field of view and aspect ratio between those planes, in the same OpenGL
 convention. `dhPreviousProjection` is the previous frame's, and the current one on the first frame.
 
+**Far tiles the game draws on the GPU.** Far terrain a game meshes and draws only on the GPU (outside the draws a
+gbuffers program can take) is not drawn while a pack draws terrain: such a game builds its far tiles as ordinary
+meshes instead, which rules 1 and 2 draw. Horizon's choice, so that the far view is never empty under a pack.
+
 **Depth samplers** `[SD:dh-support]`: `dhDepthTex0` and `dhDepthTex1` "behave identically to" `depthtex0` and
 `depthtex1` (6.2) except for their planes and content. `dhDepthTex0` holds the depth of far terrain and far water (all of
 the far geometry drawn so far); `dhDepthTex1` that depth before far water (without translucent far geometry). Their
@@ -920,6 +924,12 @@ whatever its own graphics API does internally `[GL]`, `[GLSL]`:
 - Matrices are column-major as GLSL reads them; `gbufferModelView[3]` is the translation column `[IR:How To/coordinate_spaces]`.
 - Colour encoding: `[SD:uniforms]` notes that `fogColor` and `skyColor` hold sRGB-encoded values. No source describes
   sRGB-encoded render targets; the spec team's reading is that stored values are plain numbers the pack controls (OQ-39).
+- The far plane of `gbufferProjection` must stay where float math still tells it from infinity. Packs rebuild a pixel's
+  view position as `gbufferProjectionInverse * vec4(ndc, 1)` and divide by `w`; at window depth 1 (the sky) `w` is
+  `1 / far`, the sum of two terms close to `±1 / (2 near)`. With near 0.05, a far plane past about 10^6 blocks makes that
+  sum round to 0 in floats: the sky's position is infinite and packs draw it black (measured: the game's far view at
+  its largest distance gave a 2^28-block plane). Horizon's choice: `gbufferProjection`'s far plane (and the depth the
+  pack reads) is at most 262,144 blocks; terrain past it is the far programs' (2.7), with their own planes.
 
 ### 5.6 Smoothing
 
@@ -1325,3 +1335,4 @@ Downloaded copies and their SHA-256 are in [provenance-log.md](provenance-log.md
 
 - Revision 1 (2026-10-24): first version, from the sources of section 10.
 - Revision 2 (2026-11-28): added 2.7 Distant terrain (`dh_terrain`, `dh_water`, `dh_shadow`, `dhShadow.enabled`, the `DISTANT_HORIZONS` and `DH_BLOCK_*` macros, `dhMaterialId`, the `dh*` uniforms and `dhDepthTex0/1`, and Horizon's fallback rules), from two public pages (`[IR:Mod Support/Distant Horizons]`, `[SD:dh-support]`); 5.2 and 6.2 list the new uniforms and samplers; 0.4 no longer leaves Distant Horizons out; OQ-40 to OQ-44; sources and provenance extended.
+- Revision 3 (2026-11-29): 5.5 bounds `gbufferProjection`'s far plane (262,144 blocks) so the sky rebuilds finite in floats; 2.7 says far tiles drawn only on the GPU are meshed for the pack's programs instead. Implementer's choices, from the projection's algebra and Horizon's own measurements; no pack source.

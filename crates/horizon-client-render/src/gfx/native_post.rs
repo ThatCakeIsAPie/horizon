@@ -1673,7 +1673,7 @@ pub fn frame_inputs(
         eye_light: [level(pack.eye_light[0]), level(pack.eye_light[1])],
         fog_gap: [0.0; 2],
         render_distance: frame.distance,
-        far: frame.depth_far,
+        far: super::pack_uniforms::pack_lens_far(frame.depth_far),
         night_vision: frame.night_vision,
         blindness: pack.blindness,
         darkness: frame.darkness.1.clamp(0.0, 1.0),
