@@ -604,6 +604,72 @@ fn coarse_snow_whitens_cold_tops_speckles_canopies_and_freezes_cold_water() {
     assert!(columns_with(&coarse, &all_leaves(&warm)) > 200);
 }
 
+/// From voxels 16 blocks wide a voxel stands for many trees: snow on a canopy follows the area rule (white
+/// only where white dominates the footprint), so a cold forest is one colour, not white and green noise; open
+/// cold ground stays white; and the frozen sea is opaque ice.
+#[test]
+fn from_wide_voxels_snow_follows_an_area_rule_and_the_frozen_sea_is_opaque() {
+    use super::far_trees::{
+        FAR_ICE_OPAQUE_FROM_STEP, SNOW_AREA_FROM_STEP, cold_canopy_white, snow_dominates,
+    };
+    // The rule: a fifth white is not snow, four fifths is.
+    assert!(!snow_dominates(0.2));
+    assert!(snow_dominates(0.8));
+    // Under the area step one column in two by its hash; from it every column the same.
+    let hashes: Vec<u64> = (1..=4096u64)
+        .map(|i| {
+            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^ (h >> 29)
+        })
+        .collect();
+    let white = hashes.iter().filter(|&&h| cold_canopy_white(4, h)).count();
+    assert!((1700..=2400).contains(&white), "{white} of 4096");
+    for step in [SNOW_AREA_FROM_STEP, 256, 65536] {
+        let white = hashes
+            .iter()
+            .filter(|&&h| cold_canopy_white(step, h))
+            .count();
+        assert!(white == 0 || white == hashes.len(), "step {step}: {white}");
+    }
+    // A cold forest at level 4 (16-block voxels): canopy on every column, none of it white, no bare speck.
+    let rig = LandRig::level(70.0, 100.0, TREE);
+    let w = plain(&rig);
+    let b = rig.blocks;
+    let leaves = all_leaves(&rig);
+    let level = SNOW_AREA_FROM_STEP.ilog2();
+    let tops = node_tops(&w, level, 0, 0, SNOWY);
+    let kinds: std::collections::HashSet<u32> = tops
+        .iter()
+        .map(|col| *col.iter().rev().find(|&&v| v != b.air).unwrap())
+        .collect();
+    assert!(
+        kinds.iter().all(|k| leaves.contains(k)),
+        "every top over level forest is leaves: {kinds:?}"
+    );
+    assert_eq!(columns_with(&tops, &[b.far.snow]), 0);
+    // Open cold ground at the same level: every top a snow block.
+    let open = LandRig::level(70.0, 100.0, GRASS);
+    let ow = plain(&open);
+    let tops = node_tops(&ow, level, 0, 0, SNOWY);
+    for col in &tops {
+        let top = *col.iter().rev().find(|&&v| v != b.air).unwrap();
+        assert_eq!(top, b.snow_block);
+    }
+    // The frozen sea: see-through ice under the step, packed ice from it.
+    let (frozen, g, _d) = climate_world(70.0, -50.0, WATER, -10.0);
+    let fw = World {
+        rig: &frozen,
+        g: &g,
+    };
+    let level = FAR_ICE_OPAQUE_FROM_STEP.ilog2();
+    let tops = node_tops(&fw, level, 0, 0, SNOWY);
+    assert_eq!(columns_with(&tops, &[b.packed_ice]), 256);
+    assert_eq!(columns_with(&tops, &[b.far.ice]), 0);
+    let tops = node_tops(&fw, level - 1, 0, 0, SNOWY);
+    assert_eq!(columns_with(&tops, &[b.far.ice]), 256);
+    assert_eq!(columns_with(&tops, &[b.packed_ice]), 0);
+}
+
 #[test]
 fn with_trees_and_snow_off_the_far_node_is_what_it_was() {
     let rig = LandRig::level(70.0, 100.0, TREE);

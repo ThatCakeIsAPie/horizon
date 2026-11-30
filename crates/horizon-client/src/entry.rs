@@ -141,15 +141,31 @@ pub fn start<G>(
     {
         (launch.context.game_dir.clone(), "server", "Server thread")
     } else {
-        // A player's own log stays separate; crash reports follow the shared home.
+        // A player's own log stays separate; crash reports follow the shared home, or the game
+        // folder when the command line names only that (`logging::log_home_for`).
         if let Some(dir) = launch.rest.iter().find_map(|arg| match arg {
             Argument::Value(name, value) if name == "--player-dir" => Some(value),
             _ => None,
         }) {
             logging::set_player_dir(std::path::absolute(dir).unwrap_or_else(|_| dir.into()));
         }
-        (launch.context.home.clone(), "client", "Render thread")
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let named = |names: &[&str]| {
+            args.iter()
+                .take_while(|a| *a != "--dedicated")
+                .any(|a| names.contains(&a.as_str()))
+        };
+        let home_named = named(&["--home"])
+            || std::env::var_os("HORIZON_HOME").is_some_and(|h| !h.is_empty());
+        let log_home = logging::log_home_for(
+            &launch.context.home,
+            &launch.context.game_dir,
+            named(&["--game-dir", "--gameDir"]),
+            home_named,
+        );
+        (log_home, "client", "Render thread")
     };
+    logging::set_log_home(home.clone());
     logging::init(
         logging::player_dir_override().unwrap_or(home.as_path()),
         thread,

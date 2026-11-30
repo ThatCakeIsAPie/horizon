@@ -55,6 +55,11 @@
 //! (speckled white and green, like snowy spruce from afar). A layer, not a block: light passes it as it passes
 //! leaves, so the far view's sky light keeps the ground under the canopy lit (a snow block roofed it black).
 //!
+//! From voxels [`SNOW_AREA_FROM_STEP`] blocks wide the canopy's snow follows an area rule
+//! ([`cold_canopy_white`]): a voxel stands for many trees, so it is white only when white dominates its
+//! footprint ([`SNOW_DOMINATES_SHARE`]); a cold forest, half white, stays green and open cold ground stays
+//! white, with no noise between. From [`FAR_ICE_OPAQUE_FROM_STEP`] the frozen sea is packed ice.
+//!
 //! Trees reach up to [`MAX_TREE_UP`] blocks over the ground, so a node is called air only from there on
 //! ([`EarthGenerator::classify_node_above`]).
 
@@ -73,14 +78,50 @@ use horizon_core::position::SectionPos;
 /// Blocks over the ground the highest tree block (and the snow on it) can be: the tallest tree is 28 blocks.
 pub const MAX_TREE_UP: i32 = 32;
 /// The version of the far view's trees. It is in the terrain key while vegetation is on (`#fartrees<N>`), so far
-/// caches made by older rules are rebuilt. 2: a cold canopy's top is a snow layer, not a snow block.
-pub const FAR_TREE_RULES: u32 = 2;
+/// caches made by older rules are rebuilt. 2: a cold canopy's top is a snow layer, not a snow block. 3: from
+/// [`SNOW_AREA_FROM_STEP`] a cold canopy is white by its share, not by a hash of the column, and from
+/// [`FAR_ICE_OPAQUE_FROM_STEP`] far sea ice is packed ice.
+pub const FAR_TREE_RULES: u32 = 3;
 /// The widest canopy radius.
 pub const MAX_RADIUS: i32 = 3;
 /// A canopy cover at or over this makes a column leaves at the steps from [`SOLID_FROM_STEP`].
 const SOLID_COVER: f64 = 0.4;
 /// The voxel width from which a canopy is decided by its cover and not by a hash of the column.
 const SOLID_FROM_STEP: i32 = 16;
+/// The share of a cold canopy's columns whose top is white (a snow layer) under [`SNOW_AREA_FROM_STEP`]: one
+/// column in two, by a bit of the column's hash ([`cold_canopy_white`]; the bit is the rule there, this is the
+/// share the area rule compares).
+pub const COLD_CANOPY_WHITE_SHARE: f64 = 0.5;
+/// The voxel width from which snow on a canopy follows an area rule: a voxel that wide covers many trees, so
+/// one column's coin flip standing for all of them drew cold forest as white and green noise (salt and
+/// pepper from high up). From here the canopy is white only when white dominates it:
+/// [`COLD_CANOPY_WHITE_SHARE`] at least [`SNOW_DOMINATES_SHARE`].
+pub const SNOW_AREA_FROM_STEP: i32 = 16;
+/// The share of a voxel's footprint that must be white for the voxel to be drawn white, from
+/// [`SNOW_AREA_FROM_STEP`]. Cold forest is half white, so it stays green; open cold ground is all white.
+pub const SNOW_DOMINATES_SHARE: f64 = 0.6;
+/// The voxel width from which the frozen sea's top voxel is packed ice, not ice. Ice is see-through, and a far
+/// node is a closed shell: the walls of each node's ice showed through its top as a square grid over the
+/// frozen sea, and the bed showed through as grey. Packed ice has the same colour and hides both.
+pub const FAR_ICE_OPAQUE_FROM_STEP: i32 = 16;
+
+/// The area rule of snow: whether a voxel whose footprint is white over the share `white` (0 to 1) is drawn
+/// white: at least [`SNOW_DOMINATES_SHARE`] of it.
+pub fn snow_dominates(white: f64) -> bool {
+    white >= SNOW_DOMINATES_SHARE
+}
+
+/// Whether a cold canopy's top voxel of a far grid of `step` is white: under [`SNOW_AREA_FROM_STEP`] one
+/// column in two ([`COLD_CANOPY_WHITE_SHARE`]) by the column's hash `h`, from it only when white dominates
+/// ([`SNOW_DOMINATES_SHARE`]), the same for every column.
+pub fn cold_canopy_white(step: i32, h: u64) -> bool {
+    if step >= SNOW_AREA_FROM_STEP {
+        snow_dominates(COLD_CANOPY_WHITE_SHARE)
+    } else {
+        // One bit of the hash: one column in two.
+        h >> 7 & 1 == 1
+    }
+}
 
 /// What the far view trees and snow are made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,7 +649,7 @@ impl EarthGenerator {
                     let (bottom, top) = crown(&style, s, height);
                     c.leaves = b.far.leaves[species as usize];
                     (c.bottom, c.top) = (bottom, top);
-                    c.white = h >> 7 & 1 == 1;
+                    c.white = cold_canopy_white(step, h);
                     // The highest voxel over the ground voxel whose middle the canopy covers.
                     let half = step / 2;
                     let lo = floor(top - half);
@@ -656,7 +697,11 @@ impl EarthGenerator {
         }
         if c.snow && lo == c.top_lo && block != b.air {
             block = if c.wet {
-                b.far.ice
+                if step >= FAR_ICE_OPAQUE_FROM_STEP {
+                    b.packed_ice
+                } else {
+                    b.far.ice
+                }
             } else if block == c.leaves && c.white {
                 // A snow layer, not a block: light passes it as it passes the leaves, so the
                 // far view's sky light keeps the ground under the canopy lit.

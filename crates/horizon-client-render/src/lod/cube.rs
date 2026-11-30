@@ -292,10 +292,22 @@ pub enum Kind {
 
 /// The node above eight children (in [`CubeKey::children`] order), each voxel
 /// from its 2×2×2 child voxels: solid when at least 4 of 8 are solid (a tie
-/// keeps solid), as the state seen most often among the solid ones, the
-/// highest in Y winning a tie (grass over its dirt). Fluids do not count for
-/// the majority; with no solid winner, at least 4 fluid voxels make a fluid
-/// voxel. The rest is air.
+/// keeps solid), as the state seen most often among the tops of its four
+/// columns (the upper voxel of a column, or the lower one under air), the
+/// higher layer winning a tie. Fluids do not count for the majority; with no
+/// solid winner, at least 4 fluid voxels make a fluid voxel. The rest is air.
+///
+/// The tops, not all the solid voxels: a far voxel is seen from outside, and
+/// what lies under a top is hidden. Counting every solid let the four stone
+/// voxels under a mixed surface (three grass and one leaves, sand beside
+/// grass, snow beside rock) outvote it, so each merge turned uneven ground
+/// to stone: grey specks, then whole grey mountains a few levels up.
+///
+/// A solid voxel right under a fluid one of the same 2×2×2 counts as fluid: it is the bed of
+/// water whose surface the parent voxel holds, and from above the column is water. Without
+/// this a sea shallower than a child voxel is tall (every sea, at the coarse levels) had four
+/// bed voxels under its four water voxels, the tie kept solid, and the parent drew the bed
+/// with no water over it (Earth's oceans stone grey from high up, a bay sand at distance).
 pub fn downsample(
     children: [&CubeNode; 8],
     air: BlockStateId,
@@ -398,7 +410,14 @@ fn merge_eight(
     kind: &impl Fn(BlockStateId) -> Kind,
 ) -> Voxel {
     let kinds = eight.map(|v| kind(v.state));
-    let count = |of: Kind| kinds.iter().filter(|&&k| k == of).count();
+    // The voxels as the majority counts them: a bed under its fluid is fluid (`downsample`).
+    let mut counted = kinds;
+    for low in 0..4 {
+        if kinds[low] == Kind::Solid && kinds[low + 4] == Kind::Fluid {
+            counted[low] = Kind::Fluid;
+        }
+    }
+    let count = |of: Kind| counted.iter().filter(|&&k| k == of).count();
     let wanted = if count(Kind::Solid) >= 4 {
         Kind::Solid
     } else if count(Kind::Fluid) >= 4 {
@@ -413,6 +432,10 @@ fn merge_eight(
     let mut tally: smallvec::SmallVec<[(BlockStateId, u8, u8, Voxel); 8]> = Default::default();
     for (i, &voxel) in eight.iter().enumerate() {
         if kinds[i] != wanted {
+            continue;
+        }
+        // A solid voxel under a solid one is hidden: only its column's top is counted.
+        if wanted == Kind::Solid && i < 4 && kinds[i + 4] == Kind::Solid {
             continue;
         }
         let layer = (i >> 2) as u8;
@@ -6648,7 +6671,7 @@ mod tests {
     }
 
     #[test]
-    fn the_most_common_solid_wins_and_ties_go_to_the_higher_layer() {
+    fn the_most_common_top_wins_and_ties_go_to_the_higher_layer() {
         let at = |top: BlockStateId, bottom: BlockStateId| {
             let children = children_of(|c, x, y, z| {
                 if c == 0 && x < 2 && y < 2 && z < 2 {
@@ -6659,31 +6682,77 @@ mod tests {
             });
             down(&children).get(0, 0, 0).state
         };
-        assert_eq!(at(GRASS, DIRT), GRASS, "4 against 4: the top layer's");
+        assert_eq!(
+            at(GRASS, DIRT),
+            GRASS,
+            "the top layer's, whatever is under it"
+        );
         assert_eq!(at(DIRT, GRASS), DIRT);
-        // Five stone cells against three grass: stone, wherever it is.
+        // A mixed surface over stone: three grass tops and one of dirt over four stone. The
+        // stone is hidden under the tops and is not counted (it used to win, 4 against 3).
+        let mixed = |x: usize, y: usize, z: usize| match (y, x, z) {
+            (0, _, _) => STONE,
+            (_, 0, 0) => DIRT,
+            _ => GRASS,
+        };
         let children = children_of(|c, x, y, z| {
             if c == 0 && x < 2 && y < 2 && z < 2 {
-                if y == 1 && ((x == 0 && z == 0) || z == 1) {
-                    GRASS
-                } else {
-                    STONE
-                }
+                mixed(x, y, z)
             } else {
                 AIR
             }
         });
-        // y=1 cells with (x=0,z=0) or z=1: three grass; five stone.
-        assert_eq!(down(&children).get(0, 0, 0).state, STONE);
+        assert_eq!(down(&children).get(0, 0, 0).state, GRASS);
+        // Uneven ground: two columns reach the upper layer (grass), two end in the lower one
+        // (dirt, stone under air). Tops: two grass, one dirt, one stone: grass.
+        let uneven = |x: usize, y: usize, z: usize| match (y, x, z) {
+            (1, 0, _) => GRASS,
+            (1, _, _) => AIR,
+            (0, 1, 0) => DIRT,
+            _ => STONE,
+        };
+        let children = children_of(|c, x, y, z| {
+            if c == 0 && x < 2 && y < 2 && z < 2 {
+                uneven(x, y, z)
+            } else {
+                AIR
+            }
+        });
+        assert_eq!(down(&children).get(0, 0, 0).state, GRASS);
+        // Tops two and two in different layers: the higher layer's.
+        let stepped = |x: usize, y: usize, _: usize| match (y, x) {
+            (1, 0) => GRASS,
+            (1, _) => AIR,
+            (0, 0) => STONE,
+            _ => DIRT,
+        };
+        let children = children_of(|c, x, y, z| {
+            if c == 0 && x < 2 && y < 2 && z < 2 {
+                stepped(x, y, z)
+            } else {
+                AIR
+            }
+        });
+        assert_eq!(down(&children).get(0, 0, 0).state, GRASS);
+    }
+
+    /// The parent voxel (0,0,0) of child 0 whose eight cells are `cell(x, y, z)` (each 0 or 1).
+    fn merged(cell: impl Fn(usize, usize, usize) -> BlockStateId) -> BlockStateId {
+        let children = children_of(|c, x, y, z| {
+            if c != 0 || x >= 2 || y >= 2 || z >= 2 {
+                AIR
+            } else {
+                cell(x, y, z)
+            }
+        });
+        down(&children).get(0, 0, 0).state
     }
 
     #[test]
     fn fluid_never_beats_a_solid_majority_and_needs_four_to_stand() {
+        // Cells in order x, z, y: the first `solid` stone, the next `fluid` water, the rest air.
         let mix = |solid: usize, fluid: usize| {
-            let children = children_of(|c, x, y, z| {
-                if c != 0 || x >= 2 || y >= 2 || z >= 2 {
-                    return AIR;
-                }
+            merged(|x, y, z| {
                 let cell = (x & 1) | ((z & 1) << 1) | ((y & 1) << 2);
                 if cell < solid {
                     STONE
@@ -6692,14 +6761,93 @@ mod tests {
                 } else {
                     AIR
                 }
-            });
-            down(&children).get(0, 0, 0).state
+            })
         };
-        assert_eq!(mix(4, 4), STONE);
         assert_eq!(mix(3, 5), WATER, "no solid majority, fluid has 5");
         assert_eq!(mix(0, 4), WATER);
-        assert_eq!(mix(3, 3), AIR);
-        assert_eq!(mix(2, 3), AIR);
+        assert_eq!(mix(0, 3), AIR);
+        // Stone beside water, none under it: four solid keep solid, fewer of each is air.
+        let beside = |solid: usize, fluid: usize| {
+            merged(|x, _, z| {
+                let column = x | (z << 1);
+                if column < solid {
+                    STONE
+                } else if column < solid + fluid {
+                    WATER
+                } else {
+                    AIR
+                }
+            })
+        };
+        assert_eq!(
+            beside(2, 2),
+            STONE,
+            "four solid against four fluid beside them"
+        );
+        assert_eq!(beside(1, 1), AIR);
+        assert_eq!(beside(1, 3), WATER);
+        // Stone over water (an overhang, ice in spirit): the solid layer counts.
+        assert_eq!(merged(|_, y, _| if y == 1 { STONE } else { WATER }), STONE);
+    }
+
+    /// The sea at the coarse levels: a water layer over its bed inside one parent voxel is water
+    /// (the bed under a fluid counts as fluid), so the parent of nodes over the sea draws the sea.
+    #[test]
+    fn a_water_layer_over_its_bed_merges_to_water_and_a_shore_keeps_the_half_rule() {
+        // Four water voxels over four bed voxels: the open sea.
+        assert_eq!(merged(|_, y, _| if y == 1 { WATER } else { STONE }), WATER);
+        // The same with the bed of sand and stone mixed.
+        assert_eq!(
+            merged(|x, y, _| match (y, x) {
+                (1, _) => WATER,
+                (_, 0) => STONE,
+                _ => DIRT,
+            }),
+            WATER
+        );
+        // A shore: two columns of land to the voxel's top, two of water over the bed: land (a tie
+        // keeps solid, as the half rule of the ground).
+        assert_eq!(
+            merged(|x, y, _| if x == 0 || y == 0 { STONE } else { WATER }),
+            STONE
+        );
+        // Three columns of sea and one of land: sea.
+        assert_eq!(
+            merged(|x, y, z| if (x == 0 && z == 0) || y == 0 {
+                STONE
+            } else {
+                WATER
+            }),
+            WATER
+        );
+        // Low land (the lower half) beside the sea: the water's top is over it, so sea.
+        assert_eq!(
+            merged(|x, y, _| match (x, y) {
+                (_, 0) => STONE,
+                (0, 1) => WATER,
+                _ => AIR,
+            }),
+            WATER
+        );
+        // Bed with no water over it (air) stays what it was: four solid, solid.
+        assert_eq!(merged(|_, y, _| if y == 0 { STONE } else { AIR }), STONE);
+        // And it holds level after level: the parent of such parents is still the sea over stone.
+        let sea = |_: usize, _: usize, y: usize, _: usize| match y {
+            15 => WATER,
+            _ => STONE,
+        };
+        let parent = down(&children_of(sea));
+        // The top child voxels (water) and the ones under them (stone) merge into the parent's
+        // top layer, in the upper children only.
+        for (x, z) in [(0, 0), (7, 9), (15, 15)] {
+            assert_eq!(parent.get(x, 15, z).state, WATER, "{x} {z}");
+            assert_eq!(parent.get(x, 14, z).state, STONE);
+            assert_eq!(
+                parent.get(x, 7, z).state,
+                WATER,
+                "the lower children's own top"
+            );
+        }
     }
 
     #[test]
