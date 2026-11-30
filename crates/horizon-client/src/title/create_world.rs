@@ -73,6 +73,9 @@ pub struct WorldOptions {
     /// The Cubic Chunks type the button had before it came to Earth, which Cancel on Earth's consent
     /// question goes back to.
     pub cubic_before: Option<crate::cubic_settings::CubicKind>,
+    /// Pregenerate Spawn: the terrain and far view round the spawn are made
+    /// and saved before the player drops in (`cubic_pregen`).
+    pub pregen_spawn: bool,
     /// Additional repository sources retained for this creation configuration.
     pub additional_data_packs: std::sync::Arc<[std::sync::Arc<crate::datapack::DataPack>]>,
     /// Alt is held (`CycleButton.DEFAULT_ALT_LIST_SELECTOR`): the world type
@@ -139,6 +142,7 @@ impl Default for WorldOptions {
             cubic: None,
             cubic_json: String::new(),
             cubic_before: None,
+            pregen_spawn: false,
             additional_data_packs: std::sync::Arc::from([]),
             alt_down: false,
         }
@@ -313,6 +317,15 @@ impl WorldOptions {
         !self.hardcore && self.commands.unwrap_or(creative)
     }
     /// `isBonusChest`: never in Hardcore.
+    /// Whether Pregenerate Spawn is offered: a cubic world swept by cubes
+    /// (not Hybrid, whose terrain is vanilla's columns).
+    pub fn pregen_spawn_allowed(&self) -> bool {
+        crate::cubic_pregen::applies(self.cubic_kind())
+    }
+    /// Pregenerate Spawn, when offered.
+    pub fn pregen_spawn(&self) -> bool {
+        self.pregen_spawn && self.pregen_spawn_allowed()
+    }
     /// Whether the world type can be cubic: not the flat or debug presets.
     pub fn cubic_allowed(&self) -> bool {
         !matches!(
@@ -412,6 +425,7 @@ impl WorldOptions {
             27 => self.structures = !self.structures,
             28 => self.bonus_chest = !self.bonus_chest,
             36 => self.cycle_cubic(step),
+            42 if self.pregen_spawn_allowed() => self.pregen_spawn = !self.pregen_spawn,
             _ => {}
         }
     }
@@ -664,7 +678,13 @@ pub(super) fn buttons(
                 o.cubic_kind().is_some(),
                 37,
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(o.pregen_spawn_allowed().then(|| {
+            b(gx + 266.0, gy + 145.0, 44.0, on_off(o.pregen_spawn), true, 42)
+                .identified("pregen-spawn")
+        }))
+        .collect(),
         // The More tab, as vanilla lays it out: Game Rules, Experiments
         // (the resources' feature packs), Data Packs.
         _ => [
@@ -778,6 +798,7 @@ pub(super) fn button_narration(
             o.structures,
         ),
         28 => switch("selectWorld.bonusItems", None, o.bonus_chest()),
+        42 => switch("horizon.cubic.pregen_spawn", None, o.pregen_spawn),
         36 => {
             let next = crate::cubic_settings::CubicKind::cycle(o.cubic_kind(), 1)
                 .map_or_else(|| tr("options.off"), |kind| tr(kind.label()));
@@ -941,6 +962,9 @@ impl Title {
                 // SwitchGrid labels, centred on their switch rows.
                 label(batch, "selectWorld.mapFeatures", gx, gy + 78.0);
                 label(batch, "selectWorld.bonusItems", gx, gy + 102.0);
+                if o.pregen_spawn_allowed() {
+                    label(batch, "horizon.cubic.pregen_spawn", gx, gy + 150.0);
+                }
             }
             _ => {}
         }

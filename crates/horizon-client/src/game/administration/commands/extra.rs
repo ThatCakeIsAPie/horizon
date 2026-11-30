@@ -141,6 +141,8 @@ pub(in crate::game) struct CommandExtras {
     pub broadcast_announced: usize,
     /// The running `/pregen` task.
     pub pregen: Option<super::pregen::PregenTask>,
+    /// The running `/pregen` task of a cubic world.
+    pub cubic_pregen: Option<super::pregen::CubicTask>,
 }
 
 fn num(n: impl std::fmt::Display) -> Text {

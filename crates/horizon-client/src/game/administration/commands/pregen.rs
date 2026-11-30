@@ -3,6 +3,12 @@
 //! lives on the server and hands its band to the level's streaming, whose
 //! workers do the work; chunks behind the band unload and are saved as any
 //! chunk the players leave.
+//!
+//! A cubic world (Custom Cubic, Earth, Flat Cubic) has no fixed columns:
+//! there the task is `cubic_pregen`'s, which sweeps cubes where the terrain
+//! is, stores the far view over the area and runs on threads of its own
+//! behind the game ([`CubicTask`]). Pregenerate Spawn runs the same job
+//! before the player drops in ([`Game::pregen_spawn`]).
 use super::{CommandError, Context, Dim, Game, R};
 use horizon_client::{
     lan::data::component_nbt,
@@ -64,6 +70,37 @@ impl PregenTask {
     }
 }
 
+/// A running cubic `/pregen` (`cubic_pregen::Job`).
+pub(in crate::game) struct CubicTask {
+    job: horizon_client::cubic_pregen::Job,
+    dim: Dim,
+    reported: Instant,
+    owner: Option<u32>,
+}
+
+impl CubicTask {
+    fn progress(&self) -> Text {
+        use horizon_client::cubic_pregen::{Phase, grouped};
+        let p = &self.job.progress;
+        let (done, total) = p.counts(Phase::Terrain);
+        let eta = p
+            .eta()
+            .map_or_else(|| "unknown".into(), duration);
+        Text::literal(format!(
+            "Pregenerating {}: {} ({:.1}%); cubes {} of {}, {} skipped as proven air or rock, \
+             {:.0} cubes/s; {} left",
+            self.dim.id(),
+            p.line(),
+            100.0 * p.fraction(),
+            grouped(done),
+            grouped(total),
+            grouped(p.skipped.load(std::sync::atomic::Ordering::Relaxed)),
+            p.cube_rate(),
+            if p.phase() == Phase::Done { "nothing".into() } else { eta },
+        ))
+    }
+}
+
 fn failure(message: &str) -> CommandError {
     CommandError::new(Text::literal(message))
 }
@@ -81,6 +118,38 @@ fn duration(seconds: f64) -> String {
 impl Game<'_> {
     pub(super) fn cmd_pregen(&mut self, id: &str, ctx: &Context) -> R<i32> {
         match id {
+            "pregen.start" if self.cubic_pregen_applies() => self.start_cubic_pregen(ctx),
+            id if id.starts_with("pregen.") && self.cmds.cubic_pregen.is_some() => {
+                let pause = match id {
+                    "pregen.pause" => Some(true),
+                    "pregen.continue" => Some(false),
+                    _ => None,
+                };
+                let cancel = id == "pregen.cancel";
+                let (progress, done) = {
+                    let task = self.cmds.cubic_pregen.as_ref().unwrap();
+                    if let Some(on) = pause {
+                        task.job.pause(on);
+                    }
+                    if cancel {
+                        task.job.cancel();
+                    }
+                    let phase = horizon_client::cubic_pregen::Phase::Terrain;
+                    (task.progress(), task.job.progress.counts(phase).0)
+                };
+                if cancel {
+                    // Dropped: waits for the cubes in hand; what is done stays saved.
+                    self.cmds.cubic_pregen = None;
+                }
+                let prefix = match (pause, cancel) {
+                    (Some(true), _) => "Paused. ",
+                    (Some(false), _) => "Continuing. ",
+                    (_, true) => "Cancelled. ",
+                    _ => "",
+                };
+                self.feedback(Text::literal(prefix).append(progress));
+                Ok(done as i32)
+            }
             "pregen.start" => {
                 if self.cmds.pregen.is_some() {
                     return Err(failure(
@@ -176,6 +245,7 @@ impl Game<'_> {
     /// level's streaming, and report the progress now and then. Runs before
     /// each streaming update of the level in place.
     pub(in crate::game) fn tick_pregen(&mut self) {
+        self.tick_cubic_pregen();
         let Some(task) = self.cmds.pregen.as_mut() else {
             return;
         };
@@ -286,5 +356,182 @@ impl Game<'_> {
         } else if !self.is_dedicated_server() {
             self.system_message(message);
         }
+    }
+
+    /// Whether `/pregen` here is the cube sweep: a cubic level other than
+    /// Hybrid's.
+    fn cubic_pregen_applies(&self) -> bool {
+        horizon_client::cubic_pregen::applies(self.save.cubic.get().map(|l| l.kind()))
+    }
+
+    /// `/pregen start` in a cubic world.
+    fn start_cubic_pregen(&mut self, ctx: &Context) -> R<i32> {
+        use horizon_client::cubic_pregen::{Area, Far, Job, Request};
+        if self.cmds.cubic_pregen.is_some() || self.cmds.pregen.is_some() {
+            return Err(failure("Pregeneration is already running: /pregen cancel stops it"));
+        }
+        let radius = Self::int(ctx, "radius").unwrap_or(0).max(0);
+        let shape = if ctx.literals.iter().any(|l| l == "circle") {
+            Shape::Circle
+        } else {
+            Shape::Square
+        };
+        let [x, z] = if ctx.get("center").is_some() {
+            self.column_arg(ctx, "center")?
+        } else {
+            let p = self.source_position();
+            [p[0].floor() as i32, p[2].floor() as i32]
+        };
+        let level = self
+            .save
+            .cubic
+            .get()
+            .cloned()
+            .ok_or_else(|| failure("This level is not cubic"))?;
+        let sampler = self
+            .cubic_sampler_in(self.dim)
+            .ok_or_else(|| failure("This level has no far terrain"))?;
+        let request = Request {
+            area: Area {
+                center: (x, z),
+                radius,
+                shape,
+            },
+            depth: self.settings.extras.pregen_depth,
+            far: Far::Area,
+            background: true,
+        };
+        let columns = request.area.columns().len();
+        self.feedback(Text::literal(format!(
+            "Pregenerating the terrain of {} cube columns of {}: a {} of radius {radius} around {x} {z}, \
+             {} blocks deep, then its far view",
+            horizon_client::cubic_pregen::grouped(columns as u64),
+            self.dim.id(),
+            match shape {
+                Shape::Square => "square",
+                Shape::Circle => "circle",
+            },
+            request.depth,
+        )));
+        self.cmds.cubic_pregen = Some(CubicTask {
+            job: Job::start(level, sampler, request),
+            dim: self.dim,
+            reported: Instant::now(),
+            owner: self.lan_acting,
+        });
+        Ok(columns as i32)
+    }
+
+    /// The cubic task's progress now and then, and its end.
+    fn tick_cubic_pregen(&mut self) {
+        let Some(task) = self.cmds.cubic_pregen.as_mut() else {
+            return;
+        };
+        let finished = task.job.is_finished();
+        if !finished && (task.job.is_paused() || task.reported.elapsed() < REPORT_EVERY) {
+            return;
+        }
+        task.reported = Instant::now();
+        let owner = task.owner;
+        let message = if finished {
+            let mut task = self.cmds.cubic_pregen.take().unwrap();
+            let report = task.job.join();
+            log::info!("Horizon: cubic pregeneration: {report:?}");
+            Text::literal("Done. ")
+                .append(task.progress())
+                .append(Text::literal(format!(
+                    "; {} far pieces stored in {}",
+                    horizon_client::cubic_pregen::grouped(report.far_nodes),
+                    duration(report.seconds),
+                )))
+                .with_color(text::GREEN)
+        } else {
+            task.progress()
+        };
+        self.pregen_report(owner, message);
+    }
+
+    /// Pregenerate Spawn: before the player drops in, the terrain round the
+    /// spawn out to the render distance, then the far view out to the LOD
+    /// Distance with the Cubic Far Detail setting, made and saved, the
+    /// loading screen showing `view`'s bar and line until done or skipped.
+    pub(in crate::game) fn pregen_spawn(
+        &mut self,
+        view: &horizon_client::level_loading::ServerLoadView,
+    ) {
+        use horizon_client::cubic_pregen::{Area, Far, Job, Request};
+        use horizon_client::lod::cube::{FarView, LoadedBox};
+        if !self.cubic_pregen_applies() {
+            return;
+        }
+        let (Some(level), Some(sampler)) =
+            (self.save.cubic.get().cloned(), self.cubic_sampler_in(self.dim))
+        else {
+            return;
+        };
+        view.set_pregen(0.0, String::new());
+        let ((cx, cz), height) = match self.spawn_origin() {
+            Ok(origin) => origin,
+            Err(e) => {
+                log::warn!("Horizon: Pregenerate Spawn: no spawn: {e}");
+                view.end_pregen();
+                return;
+            }
+        };
+        let (x, z) = (cx * 16 + 8, cz * 16 + 8);
+        let render = self.settings.render_distance.max(2) as i32;
+        let lod = self
+            .settings
+            .horizon
+            .lod_distance_for(true)
+            .min(horizon_client::lod::MAX_CHUNKS);
+        let fov = f64::from(self.settings.fov.clamp(1.0, 179.0)).to_radians();
+        let far = FarView {
+            forward: [0.0, 0.0, 1.0],
+            fov_y: fov,
+            base_fov_y: fov,
+            aspect: 16.0 / 9.0,
+            height_px: 1080.0,
+            target_px: self.settings.horizon.cubic_far_detail.target_px(),
+        };
+        let request = Request {
+            area: Area {
+                center: (x, z),
+                radius: render * 16,
+                shape: Shape::Circle,
+            },
+            depth: self.settings.extras.pregen_depth,
+            far: if lod == 0 {
+                Far::Off
+            } else {
+                Far::View {
+                    camera: [f64::from(x) + 0.5, f64::from(height) + 1.62, f64::from(z) + 0.5],
+                    distance: f64::from(lod) * 16.0,
+                    view: far,
+                    loaded: LoadedBox {
+                        horizontal: render + 2,
+                        vertical: self.world.shape.section_count() as i32,
+                    },
+                    gpu: self.settings.horizon.gpu_far,
+                }
+            },
+            background: false,
+        };
+        let started = Instant::now();
+        let mut job = Job::start(level, sampler, request);
+        while !job.is_finished() {
+            if view.pregen_skipped() {
+                job.cancel();
+            }
+            let p = &job.progress;
+            view.set_pregen(p.fraction() as f32, p.line());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let report = job.join();
+        log::info!(
+            "Horizon: Pregenerate Spawn at {x} {z}, render {render}, LOD {lod} chunks: {:.1}s {report:?}",
+            started.elapsed().as_secs_f64()
+        );
+        view.end_pregen();
     }
 }

@@ -8189,6 +8189,39 @@ impl Game<'_> {
                 }
                 return Ok(false);
             }
+            // Pregenerate Spawn: its bar, its line and Skip.
+            if let Some((fraction, line)) = starting.handle.load_view().pregen() {
+                horizon_client::widgets::begin_screen(|| {
+                    screen_info::level_loading(Some(fraction), &screen_info::tr)
+                });
+                if let Some(renderer) = &mut self.renderer {
+                    let mut hud = HudBatch::new(
+                        [renderer.config.width, renderer.config.height],
+                        self.settings.gui_scale_inputs(),
+                    );
+                    let (w, h) = (hud.width, hud.height);
+                    horizon_client::ui::menu_background(
+                        &mut hud,
+                        &self.gui.atlas,
+                        0.0,
+                        0.0,
+                        w,
+                        h,
+                        false,
+                    );
+                    horizon_client::level_loading::draw_pregen(
+                        &mut hud,
+                        &self.gui.atlas,
+                        fraction,
+                        &line,
+                        self.cursor,
+                    );
+                    pr.lap("pr_loading");
+                    drop(prepare);
+                    return renderer.render(&loading_frame(&hud));
+                }
+                return Ok(false);
+            }
             // The server's progress once it has some (`hasProgress`).
             let progress = Some(starting.handle.load_view())
                 .filter(|v| v.has_progress())
@@ -9232,6 +9265,39 @@ impl Game<'_> {
         // it; the pointer events the keyboard's focus sends aren't the mouse.
         if !self.key_focus_quiet() {
             narrator::narrate_input(&mut self.narration, &event, self.cursor);
+        }
+        // Pregenerate Spawn's Skip: the player drops in with what is done.
+        if let Some(starting) = &self.integrated_starting
+            && starting.handle.load_view().pregen().is_some()
+        {
+            let view = starting.handle.load_view().clone();
+            match &event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(r) = &self.renderer {
+                        let b = Self::gui_metrics(
+                            [r.config.width, r.config.height],
+                            self.settings.gui_scale_inputs(),
+                        );
+                        self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } if !view.pregen_skipped() => {
+                    let (w, h) = self.gui_size();
+                    let (x, y) = horizon_client::level_loading::pregen_skip(w, h);
+                    if horizon_client::ui::hovered(self.cursor, x, y, 200.0, 20.0) {
+                        self.audio.play_button_click();
+                        view.skip_pregen();
+                    }
+                }
+                _ => {}
+            }
+            if matches!(&event, WindowEvent::KeyboardInput { .. }) {
+                return;
+            }
         }
         // FileFixerProgressScreen: Cancel is the only way out (`shouldCloseOnEsc`
         // is false), so it takes the pointer and Escape does nothing.
