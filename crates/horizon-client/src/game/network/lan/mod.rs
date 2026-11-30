@@ -3491,6 +3491,17 @@ impl Game<'_> {
             // The chunk the world spawn search is waiting for after a reset, which no player has loaded.
             .chain(self.world_spawn_search_area())
             .collect();
+        // A fast player's terrain is generated ahead of them (flight_lead).
+        let ahead = horizon_client::flight_lead::areas_ahead(
+            host.hub
+                .loading_players(|g| super::game_mode::loads_chunks(rule, g.spectator())),
+            radius,
+            20.0,
+        );
+        self.streaming.extra.extend(ahead);
+        horizon_client::flight_stats::set_server_near_pending(
+            self.streaming.terrain_loading() || host.hub.cubes_pending(),
+        );
     }
 
     /// The bed at `head` as a sleeping model lies in it (`ints[1]`,

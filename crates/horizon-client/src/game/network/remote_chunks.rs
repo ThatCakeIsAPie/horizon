@@ -1217,6 +1217,7 @@ impl Game<'_> {
             return;
         }
         let mut changed = Vec::with_capacity(decoded.len());
+        horizon_client::flight_stats::CUBES_RECEIVED.add(decoded.len() as u64);
         if let Some(chunk) = self.world.chunks.get_mut(&(x, z)) {
             let chunk = Arc::make_mut(chunk);
             for (index, _, section) in &decoded {

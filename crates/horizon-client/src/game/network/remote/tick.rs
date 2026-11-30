@@ -155,7 +155,22 @@ impl Game<'_> {
             player.flying,
             player.position.y,
         );
-        if waits && !self.streaming.is_lit(cx, cz) {
+        // A cubic level's player in space this process proved air goes on at once: nothing there
+        // will load (horizon_client::flight_hold::known_air).
+        let in_known_air = self.world.shape.cubic && edge_hold_on() && {
+            let half = f64::from(player.dimensions.width) / 2.0;
+            let height = f64::from(player.dimensions.height);
+            let p = player.position;
+            !horizon_client::flight_hold::touches_pending(
+                [p.x - half, p.y, p.z - half],
+                [p.x + half, p.y + height, p.z + half],
+                &mut |x, y, z| !horizon_client::flight_hold::known_air(x, y, z),
+            )
+        };
+        if in_known_air && !self.streaming.is_lit(cx, cz) {
+            horizon_client::flight_stats::KNOWN_AIR_TICKS.bump();
+        }
+        if waits && !self.streaming.is_lit(cx, cz) && !in_known_air {
             // LocalPlayer.tick can wait for chunks, but Minecraft.tick still
             // calls sendChanges: rotations and the 20-tick position reminder
             // must continue, as well as moves into the unloaded area.
@@ -340,6 +355,13 @@ impl Game<'_> {
                 block_registries: None,
             }
             .controlled_simulation_tick_with_sprint_window(keys, sprint_window)?;
+            // A cubic level: the move stops at the edge of the cubes this client has, rather than
+            // flying into space the server holds stone in and being sent back (flight_hold).
+            if self.world.shape.cubic && edge_hold_on() {
+                let streaming = &self.streaming;
+                let lit = |x: i32, z: i32| streaming.is_lit(x, z);
+                hold_at_loaded_edge(player, before.2, &self.world, self.remote.as_ref(), &lit);
+            }
         } else {
             // LivingEntity.baseTick counts hurtTime down for a dead or riding
             // player too (controlled_simulation_tick does it otherwise): left
@@ -509,5 +531,63 @@ impl Game<'_> {
         let auto_jumped = self.player.as_ref().is_some_and(|p| p.was_auto_jump);
         self.remote_send_state(input | u8::from(auto_jumped) << 4);
         Ok(())
+    }
+}
+
+/// `HORIZON_EDGE_HOLD=0` turns the hold at the loaded edge off (to compare, or if it misbehaves).
+fn edge_hold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HORIZON_EDGE_HOLD").map_or(true, |v| v != "0"))
+}
+
+/// Stops the local player's move of this tick (from feet at `from`) at the edge of the cubes the
+/// client has: a column it has not received (or not lit), a cube the window left a placeholder in, or a layer
+/// past the window all read as air here while the server may hold stone there, and a move into them
+/// is the server's to refuse (`horizon_client::flight_hold`).
+fn hold_at_loaded_edge(
+    player: &mut horizon_client::motion::PlayerMotion,
+    from: [f64; 3],
+    world: &horizon_client::world::World,
+    remote: Option<&super::Remote>,
+    lit: &dyn Fn(i32, i32) -> bool,
+) {
+    let shape = world.shape;
+    let low = shape.min_y >> 4;
+    let high = low + (shape.height >> 4);
+    let placeholders = remote.map(|r| &r.cubic_placeholders);
+    let mut pending = |x: i32, y: i32, z: i32| {
+        if horizon_client::flight_hold::known_air(x, y, z) {
+            return false;
+        }
+        if !(low..high).contains(&y) {
+            return true;
+        }
+        // A column not lit yet stops the player's tick (`LocalPlayer.tick` waits for it): a
+        // move into one would freeze there with its speed and burst on once it is in.
+        if !world.chunks.contains_key(&(x, z)) || !lit(x, z) {
+            return true;
+        }
+        placeholders.is_some_and(|p| {
+            p.get(&(x, z))
+                .is_some_and(|mask| mask.contains((y - low) as usize))
+        })
+    };
+    let to = [player.position.x, player.position.y, player.position.z];
+    let half = f64::from(player.dimensions.width) / 2.0;
+    let height = f64::from(player.dimensions.height);
+    if let Some((at, cut)) = horizon_client::flight_hold::hold_move(from, to, half, height, &mut pending) {
+        player.position.x = at[0];
+        player.position.y = at[1];
+        player.position.z = at[2];
+        if cut[0] {
+            player.velocity.x = 0.0;
+        }
+        if cut[1] {
+            player.velocity.y = 0.0;
+        }
+        if cut[2] {
+            player.velocity.z = 0.0;
+        }
+        horizon_client::flight_stats::EDGE_HOLDS.bump();
     }
 }

@@ -1003,12 +1003,7 @@ impl MotionWorld<'_, '_, '_> {
             return 1.0;
         }
         let p = self.player.position;
-        let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
-        let air = self.scene.air;
-        let top = self.scene.motion_blocking(x, z, |b| b != air);
-        let loaded = (top > self.scene.layout().min_y()).then_some(top);
-        let ground = crate::altitude_flight::ground_y(loaded, 0);
-        crate::altitude_flight::flight_speed_scale(p.y - f64::from(ground))
+        crate::altitude_flight::scale_over(&*self.scene, [p.x, p.y, p.z])
     }
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(

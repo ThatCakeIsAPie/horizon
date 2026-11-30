@@ -134,6 +134,114 @@ pub struct Generation {
     /// An Earth world's settings and tiles; `None` for the other types.
     pub earth: Option<EarthParts>,
     pub seed: i64,
+    /// Whether and how a population's region can be proven to stay air ([`Generation::population_is_empty`]).
+    pub air_proof: AirProof,
+    /// What [`Generation::population_is_empty`] read of each population column.
+    pub column_proofs: ColumnProofs,
+    /// The populations proven empty lately: what a client in this process may fly into at once
+    /// ([`Generation::cube_known_air`]).
+    pub empty_populations: EmptyPopulations,
+}
+
+/// How far above the ground anything a population grows can reach, in blocks, with headroom: the tallest
+/// tree (the mega jungle tree's top leaves at 32 over the ground, 33 with a snow layer), meteors (21 with
+/// snow), huge mushrooms (12). See the feature audit in the flight notes.
+pub const AIR_MARGIN_UP: i32 = 48;
+/// How far sideways from the ground a population's work can reach into air: a meteor's footprint and
+/// ground samples (22), tree crowns (9, and clipped to the region anyway).
+pub const AIR_MARGIN_SIDE: i32 = 32;
+/// How far a structure's terrain adaptation (beard) and kernel reach out of its box.
+pub const STRUCTURE_REACH: i32 = 25;
+
+/// What [`Generation::population_is_empty`] needs: the air block, and whether the world's settings let the
+/// proof hold at all.
+#[derive(Clone, Copy, Debug)]
+pub struct AirProof {
+    pub air: Option<u32>,
+    pub enabled: bool,
+}
+
+impl AirProof {
+    /// From the world's settings text: off where a setting can put blocks into air (an ore or a lake with a
+    /// `placeBlockWhen` condition, a surface decoration under density 0), or with `HORIZON_AIR_FAST=0`.
+    pub fn new(settings_json: &str, registry: &BlockRegistry) -> Self {
+        let air = registry.default_state("minecraft:air").map(|s| s.0);
+        let off = std::env::var("HORIZON_AIR_FAST").is_ok_and(|v| v == "0");
+        let value = serde_json::from_str::<serde_json::Value>(settings_json).ok();
+        let enabled = !off && air.is_some() && value.as_ref().is_none_or(settings_allow_air_proof);
+        Self { air, enabled }
+    }
+}
+
+/// Populations proven empty, kept (to [`EmptyPopulations::MAX`]) for [`Generation::cube_known_air`].
+#[derive(Default)]
+pub struct EmptyPopulations(std::sync::Mutex<std::collections::HashSet<(i32, i32, i32)>>);
+
+impl EmptyPopulations {
+    /// Populations kept before the set starts again.
+    const MAX: usize = 1 << 18;
+
+    pub fn add(&self, p: SectionPos) {
+        let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if set.len() >= Self::MAX {
+            set.clear();
+        }
+        set.insert((p.x, p.y, p.z));
+    }
+
+    /// Whether every population writing in cube `c` (`c - 1 ..= c` on each axis) is in the set.
+    pub fn covers(&self, c: SectionPos) -> bool {
+        let set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (0..8).all(|i| set.contains(&(c.x - (i & 1), c.y - (i >> 1 & 1), c.z - (i >> 2 & 1))))
+    }
+}
+
+/// What a population column's proofs share, whatever the height ([`Generation::population_is_empty`]).
+#[derive(Default)]
+pub struct ColumnProof {
+    /// An Earth world's air floor over the column's footprint and margins.
+    pub floor: Option<i32>,
+    /// The (bottom, top) heights of the structure starts that may reach the column; `None` without structures.
+    pub structures: Option<Vec<[i32; 2]>>,
+}
+
+/// [`ColumnProof`]s by population column, kept (to [`ColumnProofs::MAX`]) while the columns are near.
+#[derive(Default)]
+pub struct ColumnProofs(std::sync::Mutex<std::collections::HashMap<(i32, i32), std::sync::Arc<ColumnProof>>>);
+
+impl ColumnProofs {
+    /// Columns kept before the map starts again (a flight crosses ~3,000 a minute at 60 blocks/s).
+    const MAX: usize = 1 << 16;
+
+    /// Population `p`'s column proof, made by `make` the first time (outside the lock).
+    pub fn get(&self, p: SectionPos, make: impl FnOnce() -> ColumnProof) -> std::sync::Arc<ColumnProof> {
+        let key = (p.x, p.z);
+        if let Some(c) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return c.clone();
+        }
+        let made = std::sync::Arc::new(make());
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= Self::MAX {
+            map.clear();
+        }
+        map.entry(key).or_insert(made).clone()
+    }
+}
+
+/// Whether nothing in settings `v` can write a block into air above the ground (see [`AirProof::new`]).
+pub fn settings_allow_air_proof(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(map) => map.iter().all(|(k, v)| {
+            let risky = match k.as_str() {
+                "placeBlockWhen" => !v.is_null(),
+                "surfaceDensityThreshold" => v.as_f64().is_some_and(|t| t < 0.0),
+                _ => false,
+            };
+            !risky && settings_allow_air_proof(v)
+        }),
+        serde_json::Value::Array(items) => items.iter().all(settings_allow_air_proof),
+        _ => true,
+    }
 }
 
 /// What an Earth world is made of besides the generator.
@@ -183,6 +291,9 @@ impl Generation {
                 structures: None,
                 earth: None,
                 seed,
+                air_proof: AirProof::new(&text, registry),
+                column_proofs: ColumnProofs::default(),
+                empty_populations: EmptyPopulations::default(),
             });
         }
         if choice.kind == CubicKind::Earth {
@@ -279,6 +390,9 @@ impl Generation {
                 structures,
                 earth: Some(EarthParts { settings, tiles }),
                 seed,
+                air_proof: AirProof::new(&text, registry),
+                column_proofs: ColumnProofs::default(),
+                empty_populations: EmptyPopulations::default(),
             });
         }
         let (settings, warnings) = CustomGeneratorSettings::from_json_with_warnings(&text)?;
@@ -336,7 +450,68 @@ impl Generation {
             structures,
             earth: None,
             seed,
+            air_proof: AirProof::new(&text, registry),
+            column_proofs: ColumnProofs::default(),
+            empty_populations: EmptyPopulations::default(),
         })
+    }
+
+    /// This generation with the proven-air fast path on or off (tests compare the two).
+    pub fn with_air_fast(mut self, on: bool) -> Self {
+        self.air_proof.enabled &= on;
+        self
+    }
+
+    /// Whether the population of cube `p` provably writes nothing, so it need not run (nor its cube be
+    /// recorded): its whole 2 x 2 x 2 region, and [`AIR_MARGIN_UP`] blocks under it and [`AIR_MARGIN_SIDE`]
+    /// around, is air by the generator's bounds, and no structure (grown by its reach and the margins)
+    /// touches it. A population plants only on ground inside its region and every other feature stands on
+    /// ground too, so above the margin there is nothing to plant on and nothing reaches up.
+    pub fn population_is_empty(&self, p: SectionPos) -> bool {
+        let proof = self.air_proof;
+        let (true, Some(air)) = (proof.enabled, proof.air) else {
+            return false;
+        };
+        let start = std::time::Instant::now();
+        let (x0, y0, z0) = (p.x * 16, p.y * 16, p.z * 16);
+        let min = [x0 - AIR_MARGIN_SIDE, y0 - AIR_MARGIN_UP, z0 - AIR_MARGIN_SIDE];
+        let max = [x0 + 31 + AIR_MARGIN_SIDE, y0 + 31, z0 + 31 + AIR_MARGIN_SIDE];
+        // Per population column what does not depend on the height is read once (ColumnProofs): an
+        // Earth world's air floor (one elevation read) and the structures near the column.
+        let column = self.column_proofs.get(p, || ColumnProof {
+            floor: self.generator.air_floor([min[0], min[2]], [max[0], max[2]]),
+            structures: self.structures.as_ref().map(|structures| {
+                let reach = STRUCTURE_REACH + AIR_MARGIN_SIDE;
+                let starts =
+                    structures.touching([min[0] - reach, min[2] - reach], [max[0] + reach, max[2] + reach]);
+                starts.iter().map(|s| [s.bounding_box.min[1], s.bounding_box.max[1]]).collect()
+            }),
+        });
+        let mut empty = match column.floor {
+            Some(floor) => min[1] >= floor,
+            None => self.generator.uniform_block(min, max) == Some(air),
+        };
+        if empty && let Some(boxes) = &column.structures {
+            let up = STRUCTURE_REACH + AIR_MARGIN_UP;
+            empty = !boxes
+                .iter()
+                .any(|&[lo, hi]| lo - STRUCTURE_REACH <= max[1] && hi + up >= min[1]);
+        }
+        crate::flight_stats::AIR_PROOF_NANOS.add_since(start);
+        if empty {
+            self.empty_populations.add(p);
+            crate::flight_stats::AIR_PROVEN.bump();
+        } else {
+            crate::flight_stats::AIR_UNPROVEN.bump();
+        }
+        empty
+    }
+
+    /// Whether cube `c` is air for good as far as this process has proven: every population that writes
+    /// in it (those of `c - 1 ..= c` on each axis) was proven empty ([`Self::population_is_empty`]), and
+    /// with them its own terrain. Never waits.
+    pub fn cube_known_air(&self, c: SectionPos) -> bool {
+        self.empty_populations.covers(c)
     }
 
     /// Whether the population of cube `p` runs: [`needs_population`] for the
@@ -948,6 +1123,37 @@ mod tests {
         }
         assert!(needs_population(CubicKind::Custom, at(5)));
         assert!(!needs_population(CubicKind::Flat, at(500)));
+    }
+
+    #[test]
+    fn a_cube_is_known_air_once_every_population_writing_in_it_is_proven_empty() {
+        let set = EmptyPopulations::default();
+        let c = SectionPos::new(5, 20, -3);
+        for i in 0..7 {
+            set.add(SectionPos::new(c.x - (i & 1), c.y - (i >> 1 & 1), c.z - (i >> 2 & 1)));
+            assert!(!set.covers(c), "{i}");
+        }
+        set.add(SectionPos::new(c.x - 1, c.y - 1, c.z - 1));
+        assert!(set.covers(c));
+        assert!(!set.covers(SectionPos::new(c.x + 1, c.y, c.z)));
+    }
+
+    #[test]
+    fn a_column_proof_is_made_once() {
+        let proofs = ColumnProofs::default();
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            ColumnProof {
+                floor: Some(9_000),
+                structures: None,
+            }
+        };
+        assert_eq!(proofs.get(SectionPos::new(3, 10, -4), make).floor, Some(9_000));
+        assert_eq!(proofs.get(SectionPos::new(3, -50, -4), make).floor, Some(9_000));
+        assert_eq!(made.get(), 1, "the same column at another height");
+        proofs.get(SectionPos::new(4, 10, -4), make);
+        assert_eq!(made.get(), 2);
     }
 
     #[test]
