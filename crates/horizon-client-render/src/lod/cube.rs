@@ -3927,6 +3927,9 @@ struct TileState {
     work: TileWork,
 }
 
+/// After a jump, the wave log ([`CubeLod::log_wave`]) starts over only if the last jump was this long ago.
+const WAVE_LOG_QUIET: Duration = Duration::from_secs(5);
+
 /// The far terrain of a cubic level, built in the background.
 ///
 /// ```ignore
@@ -4754,8 +4757,15 @@ impl CubeLod {
                 .is_some_and(|a| distance(a.camera, camera) > JUMP)
         {
             self.jumped = Some(now);
+            // A flight fast enough that every plan is a jump logs the wave once, not every plan:
+            // the log starts over only after a jump from a view that held still for a while.
+            if self
+                .wave_since
+                .is_none_or(|s| now.saturating_duration_since(s) > WAVE_LOG_QUIET)
+            {
+                self.wave_logged = (None, false);
+            }
             self.wave_since = Some(now);
-            self.wave_logged = (None, false);
             self.stats.wave_times = Default::default();
             self.stats.sharp_s = None;
         }
