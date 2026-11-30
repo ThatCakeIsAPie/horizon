@@ -182,6 +182,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_cube_passed_on_the_way_stops_the_move() {
+        // Only cube x = 3 (blocks 48..64) is pending; a move from 10 to 100 ends in loaded space.
+        let mut gap = |x: i32, _: i32, _: i32| x == 3;
+        let (at, cut) = hold_move([10.0, 64.0, 5.0], [100.0, 64.0, 5.0], 0.3, 1.8, &mut gap).unwrap();
+        assert!((at[0] - (48.0 - 0.3)).abs() < 1e-3, "{at:?}");
+        assert_eq!(cut, [true, false, false]);
+    }
+
+    #[test]
+    fn outrunning_loading_never_moves_back_and_goes_on_as_it_loads() {
+        // The player asks 250 blocks a tick; loading brings one cube (16 blocks) a tick, then stops.
+        let mut x = 10.0;
+        let mut frontier = 2;
+        for tick in 0..60 {
+            if tick < 40 {
+                frontier += 1;
+            }
+            let mut ahead = |cx: i32, _: i32, _: i32| cx >= frontier;
+            let to = [x + 250.0, 64.0, 5.0];
+            let next = hold_move([x, 64.0, 5.0], to, 0.3, 1.8, &mut ahead).map_or(to[0], |(at, _)| at[0]);
+            assert!(next >= x, "tick {tick}: back from {x} to {next}");
+            assert!(next + 0.3 <= f64::from(frontier * 16), "tick {tick}: into pending space at {next}");
+            x = next;
+        }
+        // Held at the face of the last cube loaded, still there once loading stopped: no loop.
+        assert!((x - (f64::from(frontier * 16) - 0.3)).abs() < 1e-3, "{x}");
+    }
+
+    #[test]
     fn a_body_already_in_pending_space_is_never_held() {
         assert_eq!(hold_move([40.0, 64.0, 5.0], [45.0, 64.0, 5.0], 0.3, 1.8, &mut wall), None);
     }

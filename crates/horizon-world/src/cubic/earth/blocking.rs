@@ -128,6 +128,20 @@ impl EarthGenerator {
         self.wait_for(r, || self.tops_core(Access::Fetch, cx, cz))
     }
 
+    /// The lowest block height from which every box over the block columns `min..=max` (X, Z) is proven
+    /// air, as [`EarthGenerator::classify_box_blocking`] with a step of 1 proves it, loading the tiles it
+    /// needs. `None` when cancelled.
+    pub fn air_floor_blocking(&self, min: [i32; 2], max: [i32; 2]) -> Option<i32> {
+        let r = Rect {
+            x0: min[0],
+            z0: min[1],
+            x1: max[0],
+            z1: max[1],
+            zoom: self.zoom_for_step(1),
+        };
+        self.wait_for(r, || self.air_floor_core(Access::Fetch, r))
+    }
+
     /// [`EarthGenerator::classify_box_at`], loading the tiles it needs. `Mixed` when cancelled.
     pub fn classify_box_blocking(&self, min: [i32; 3], max: [i32; 3], step: i32) -> Fill {
         let r = Rect {
