@@ -32,7 +32,11 @@ impl Picture {
             .filter(|&n| n > 0 && n <= MAX_PICTURE_BYTES);
         let (width, height, wanted) = match wanted {
             Some(n) => (width, height, n),
-            None => (1, 1, 4),
+            None => {
+                // No usable size: one transparent pixel.
+                pixels.clear();
+                (1, 1, 4)
+            }
         };
         pixels.resize(wanted, 0);
         Arc::new(Picture {
