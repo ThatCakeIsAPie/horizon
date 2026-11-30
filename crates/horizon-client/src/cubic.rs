@@ -552,6 +552,7 @@ impl CubicLevel {
         wg: Generation,
     ) -> Result<Arc<Self>, String> {
         let wg = Arc::new(wg);
+        crate::flight_hold::set_generation(&wg);
         let io = Arc::new(CubeIo {
             store: CubeStore::new(level_dir),
             pending: Mutex::default(),
@@ -919,6 +920,7 @@ impl CubicLevel {
     }
 
     fn queue_record(&self, pos: SectionPos, record: Record) {
+        crate::flight_stats::RECORDS_QUEUED.bump();
         self.pop.forget(pos);
         if let Some(cache) = &self.lod_cache {
             cache.invalidate(pos);
@@ -1026,6 +1028,11 @@ impl CubicLevel {
             })),
             (None, _) => Held::blocks(values, biomes),
         };
+        crate::flight_stats::GEN_CUBES.bump();
+        crate::flight_stats::GEN_NANOS.add_since(start);
+        if uniform.is_some_and(|state| self.wg.air_proof.air == Some(state)) {
+            crate::flight_stats::GEN_AIR.bump();
+        }
         self.pop
             .generated
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1132,6 +1139,14 @@ impl CubicLevel {
                 && horizon_world::cubic::has_cube_y(p.y)
                 && !self.is_populated(p)
             {
+                // Proven to write nothing (all air far above the ground): not run, nothing
+                // recorded. The flag is known in memory only: a reload proves it again.
+                if self.wg.population_is_empty(p) {
+                    let structures = if self.wg.structures.is_some() { STRUCTURES } else { 0 };
+                    let known = self.pop.flags(p).unwrap_or(0);
+                    self.pop.set_flags(p, (known | POPULATED | structures) & !PARTIAL);
+                    continue;
+                }
                 self.populate(p);
             }
         }
@@ -1242,6 +1257,8 @@ impl CubicLevel {
                 self.pop.keep(q, section);
             }
         }
+        crate::flight_stats::POP_RUNS.bump();
+        crate::flight_stats::POP_NANOS.add_since(start);
         self.pop
             .populations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1401,6 +1418,10 @@ impl CubicLevel {
     /// vanilla range must have been generated (`has_vanilla`). The column
     /// holds the entities of its cubes (`entities`) and their ticks.
     fn assemble(&self, x: i32, z: i32, window: ColumnLayout, ctx: &Codec) -> Chunk {
+        let _timed = crate::flight_stats::Timed::start(
+            &crate::flight_stats::COLUMNS_ASSEMBLED,
+            &crate::flight_stats::COLUMN_NANOS,
+        );
         let mut chunk = Chunk::with_layout(x, z, window);
         let base = window.min_y() >> 4;
         let mut surface = None;
@@ -3308,6 +3329,103 @@ mod tests {
             total += bx.len();
         }
         assert!(same * 1000 >= total * 995, "{same}/{total}");
+    }
+
+    /// A Custom level with 26.3's data, its proven-air fast path on or off.
+    fn custom_level_air(f: &Fixture, fast: bool) -> Arc<CubicLevel> {
+        let generation = CubicGeneration {
+            kind: CubicKind::Custom,
+            settings_json: String::new(),
+        };
+        let wg = Generation::new(&generation, 1, f.assets.registry, Some(f.data()))
+            .expect("generation")
+            .with_air_fast(fast);
+        let window = LevelShape::cubic_window(LevelShape::OVERWORLD, -192, 512);
+        let level =
+            CubicLevel::with_generation(&f.dir, 1, f.assets.registry, &f.biomes, window, &generation, wg)
+                .expect("level");
+        level.set_tables(f.tables.clone());
+        level
+    }
+
+    /// Over each column of `columns`, the lowest population (cube y in `ys`) proven empty: the riskiest,
+    /// closest to the ground under it.
+    fn lowest_proven(
+        level: &CubicLevel,
+        columns: impl Iterator<Item = (i32, i32)>,
+        ys: std::ops::Range<i32>,
+    ) -> (Vec<SectionPos>, usize) {
+        let mut unproven = 0;
+        let mut found = Vec::new();
+        for (x, z) in columns {
+            for y in ys.clone() {
+                let p = SectionPos::new(x, y, z);
+                if level.wg.population_is_empty(p) {
+                    found.push(p);
+                    break;
+                }
+                unproven += 1;
+            }
+        }
+        (found, unproven)
+    }
+
+    /// The proven-air populations hold no block once every population touching their region ran in a
+    /// level with the fast path off: the margins cover trees, huge mushrooms, meteors and structures.
+    fn assert_proven_regions_stay_air(f: &Fixture, slow: &CubicLevel, proven: &[SectionPos]) {
+        let air = f.state("minecraft:air");
+        for p in proven {
+            for (dx, dy, dz) in [(0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 0, 1), (0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1)] {
+                let q = SectionPos::new(p.x + dx, p.y + dy, p.z + dz);
+                let blocks = blocks_of(&slow.make_cube(q));
+                let solid = blocks.iter().filter(|&&b| b != air).count();
+                assert_eq!(solid, 0, "population {p:?} was proven empty, yet cube {q:?} holds {solid} blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn proven_air_populations_never_hold_a_block_custom() {
+        let (Some(a), Some(b)) = (Fixture::new("air-proof-a"), Fixture::new("air-proof-b")) else {
+            return;
+        };
+        let fast = custom_level_air(&a, true);
+        let slow = custom_level_air(&b, false);
+        let columns = (0..6).flat_map(|x| (0..6).map(move |z| (x * 3, z * 3)));
+        let (proven, unproven) = lowest_proven(&fast, columns, 0..24);
+        eprintln!("custom: {} columns proven empty from a height, {unproven} populations under them not", proven.len());
+        assert!(proven.len() >= 30, "{} proven", proven.len());
+        assert!(unproven > 0, "the ground itself is never proven air");
+        assert!(!slow.wg.population_is_empty(proven[0]), "the fast path off proves nothing");
+        assert_proven_regions_stay_air(&b, &slow, &proven);
+        // The fast level skips them and makes the same cubes.
+        let before = fast.population_stats().populations;
+        for p in &proven {
+            let _ = fast.make_cube(SectionPos::new(p.x, p.y + 1, p.z));
+        }
+        let _ = before;
+        for p in proven.iter().take(6) {
+            let q = SectionPos::new(p.x, p.y + 1, p.z);
+            assert_eq!(blocks_of(&fast.make_cube(q)), blocks_of(&slow.make_cube(q)), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn proven_air_populations_never_hold_a_block_earth() {
+        let (Some(a), Some(b)) = (Fixture::new("air-proof-earth-a"), Fixture::new("air-proof-earth-b")) else {
+            return;
+        };
+        let data = a.data();
+        let fetcher = || Arc::new(MemoryFetcher::new(hills));
+        let fast = a.earth_level_with(&earth_settings(), fetcher(), None, Some(data));
+        let slow_level = b.earth_level_with(&earth_settings(), fetcher(), None, Some(data));
+        let columns = (0..5).flat_map(|x| (0..5).map(move |z| (x * 3 - 6, z * 3 - 6)));
+        // The ground is near y 63 + 150..218 here: cubes 13..14.
+        let (proven, unproven) = lowest_proven(&fast, columns, 8..30);
+        eprintln!("earth: {} columns proven empty from a height, {unproven} populations under them not", proven.len());
+        assert!(proven.len() >= 20, "{} proven", proven.len());
+        assert!(unproven > 0);
+        assert_proven_regions_stay_air(&b, &slow_level, &proven);
     }
 
     #[test]

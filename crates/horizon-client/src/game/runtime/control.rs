@@ -1760,6 +1760,16 @@ impl Game<'_> {
         status["lod"] = lod;
         // Memory by part: the process, the far view, the Earth stores, what the title keeps.
         status["memory"] = self.memory_status();
+        // Fast flight's counters (flight_stats): the near pipeline's per-cube work, the
+        // server's corrections, the client's holds at the loaded edge, and the near cubes
+        // still on their way (window placeholders).
+        let mut flight = horizon_client::flight_stats::snapshot();
+        let placeholders: usize = self
+            .remote
+            .as_ref()
+            .map_or(0, |r| r.cubic_placeholders.values().map(|m| m.len()).sum());
+        flight.insert("near_cubes_pending".into(), placeholders.into());
+        status["flight"] = flight.into();
         // Why `frames` stands still, if it does (#19436).
         let not_drawn = self.renderer.as_ref().and_then(|r| r.not_drawn());
         status["not_drawn"] = not_drawn.map(|n| n.as_str()).into();

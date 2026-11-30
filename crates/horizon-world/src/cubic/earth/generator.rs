@@ -1161,6 +1161,17 @@ impl EarthGenerator {
         Ok(self.classify_heights(ymin, ymax, s_lo, s_hi))
     }
 
+    /// The lowest block height `floor` such that [`EarthGenerator::box_core`] proves air every box over the
+    /// columns of `r` whose bottom is at or over it ([`EarthGenerator::classify_heights`]: over the highest
+    /// surface the rules may raise, and not under the sea level). One elevation read for a whole column.
+    pub(super) fn air_floor_core(&self, a: Access, r: Rect) -> Result<i32, Gap> {
+        let (_, hi) = self.range_of(a, r)?;
+        let raise = if self.land.is_some() { MAX_RAISE } else { 0 };
+        let over = i64::from(self.vertical_block(hi)) + i64::from(raise) + 1;
+        let floor = over.max(i64::from(self.sea_level));
+        Ok(floor.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    }
+
     pub(super) fn node_core(
         &self,
         a: Access,
