@@ -110,6 +110,7 @@ fn progress_is_monotone_from_0_to_100_with_the_right_totals() {
     }
     assert_eq!(p.line(), "Building terrain 3,000 / 3,000");
     p.enter(Phase::Far);
+    assert_eq!(p.line(), "Planning far view");
     p.plan(Phase::Far, 50);
     p.far_levels.store(12, Relaxed);
     p.far_level.store(6, Relaxed);

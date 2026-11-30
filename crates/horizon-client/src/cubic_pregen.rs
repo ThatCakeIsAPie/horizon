@@ -317,6 +317,8 @@ impl Progress {
                 let (d, t) = self.counts(Phase::Terrain);
                 format!("Building terrain {} / {}", grouped(d), grouped(t))
             }
+            // Its levels are known once the far view's plan is made.
+            Phase::Far if self.far_levels.load(Relaxed) == 0 => "Planning far view".into(),
             Phase::Far => format!(
                 "Far view level {} of {}",
                 self.far_level.load(Relaxed),
