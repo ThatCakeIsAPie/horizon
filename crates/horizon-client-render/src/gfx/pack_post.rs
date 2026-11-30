@@ -1730,6 +1730,12 @@ fn bindings(
                 {
                     src = unit_0;
                 }
+                // Far terrain has no texture (spec 2.7's far inputs carry none): its programs
+                // read white through the atlas's names, so a pack's sample of it keeps
+                // `gl_Color`. The atlas there drew a quilt of sprites over Sildur's far view.
+                if src == Source::Atlas && matches!(name, "dh_terrain" | "dh_water") {
+                    src = Source::Dummy;
+                }
                 let blank = match src {
                     // The shadow pass writes the shadow map.
                     Source::ShadowDepth(..) => group == Group::Shadow,

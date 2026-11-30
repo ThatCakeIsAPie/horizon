@@ -435,6 +435,10 @@ distance, counts as 2^26 blocks and so gets 1,000,000); `dhRenderDistance` is th
 the perspective of `gbufferProjection`'s field of view and aspect ratio between those planes, in the same OpenGL
 convention. `dhPreviousProjection` is the previous frame's, and the current one on the first frame.
 
+**No texture in far terrain.** The far programs' inputs carry no texture coordinate. Horizon's choice: in
+`dh_terrain` and `dh_water` the atlas's sampler names (`gtexture`, `texture`) read white, and `gl_MultiTexCoord0` is the
+centre of the tile's sprite, so a program that samples the atlas anyway keeps `gl_Color` and never reads other sprites.
+
 **Far tiles the game draws on the GPU.** Far terrain a game meshes and draws only on the GPU (outside the draws a
 gbuffers program can take) is not drawn while a pack draws terrain: such a game builds its far tiles as ordinary
 meshes instead, which rules 1 and 2 draw. Horizon's choice, so that the far view is never empty under a pack.
@@ -1335,4 +1339,4 @@ Downloaded copies and their SHA-256 are in [provenance-log.md](provenance-log.md
 
 - Revision 1 (2026-10-24): first version, from the sources of section 10.
 - Revision 2 (2026-11-28): added 2.7 Distant terrain (`dh_terrain`, `dh_water`, `dh_shadow`, `dhShadow.enabled`, the `DISTANT_HORIZONS` and `DH_BLOCK_*` macros, `dhMaterialId`, the `dh*` uniforms and `dhDepthTex0/1`, and Horizon's fallback rules), from two public pages (`[IR:Mod Support/Distant Horizons]`, `[SD:dh-support]`); 5.2 and 6.2 list the new uniforms and samplers; 0.4 no longer leaves Distant Horizons out; OQ-40 to OQ-44; sources and provenance extended.
-- Revision 3 (2026-11-29): 5.5 bounds `gbufferProjection`'s far plane (262,144 blocks) so the sky rebuilds finite in floats; 2.7 says far tiles drawn only on the GPU are meshed for the pack's programs instead. Implementer's choices, from the projection's algebra and Horizon's own measurements; no pack source.
+- Revision 3 (2026-11-29): 5.5 bounds `gbufferProjection`'s far plane (262,144 blocks) so the sky rebuilds finite in floats; 2.7 says far tiles drawn only on the GPU are meshed for the pack's programs instead, and that far programs read white through the atlas's names. Implementer's choices, from the projection's algebra and Horizon's own measurements; no pack source.

@@ -80,9 +80,18 @@ fn the_far_inputs_keep_only_far_tiles() {
             format!("{}{DROP_NEAR}", terrain.after),
             "{name}"
         );
-        assert_eq!(inputs.body, terrain.body, "{name}");
         assert!(!inputs.after.contains(DROP_FAR), "{name}");
     }
+    assert_eq!(far.fallback.body, terrain.body);
+    // The far programs read the sprite's centre, never the tile's repeat (spec 2.7: no texture
+    // coordinate of their own).
+    assert_eq!(
+        far.dh.body,
+        format!(
+            "{}    hz_MultiTexCoord0 = vec4((hz_cell + hz_mid) * hz_scale, 0.0, 1.0);\n",
+            terrain.body
+        )
+    );
     let material = |inputs: &GbuffersInputs| {
         inputs
             .attributes
