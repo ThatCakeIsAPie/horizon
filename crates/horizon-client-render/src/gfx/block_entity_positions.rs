@@ -38,6 +38,7 @@ impl Renderer {
         }
         if !self.lod_retiring.is_empty() {
             self.lod_retiring.remove(&key);
+            self.cube_held.remove(&key);
         }
         if mesh.translucent && !self.sections.contains(key) {
             // New translucent terrain, not an edit's remesh: large pages wait for it.
@@ -45,7 +46,8 @@ impl Renderer {
         }
         let fading = match self.sections.find(key) {
             Some(old) => old.fading,
-            None if !self.lods.is_empty() => {
+            // Over far terrain (2D tiles, or cubic far nodes handing over): whole at once.
+            None if !self.lods.is_empty() || self.cube_handover => {
                 let now = std::time::Instant::now();
                 self.newest_lod_fade = Some(now);
                 Some(now)

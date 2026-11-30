@@ -419,6 +419,9 @@ impl Game<'_> {
                 drop(upload_span);
                 self.streaming.free(spent);
             }
+            // Cubic far terrain takes over where columns unload: their sections stay
+            // drawn until the far nodes over them are (`release_cube_held` below).
+            renderer.set_cube_handover(self.cube_lod.is_some() && far_distance > 0);
             renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
             // Sections whose mesh the arena refused: meshed again, as an edit's section
             // is, once their retry comes due. The mesh is dropped with the uploads above,
@@ -554,6 +557,11 @@ impl Game<'_> {
                 }
                 cube_lod.surface_feedback(|key| renderer.surface_tile_info(key));
                 cube_lod.set_near_loading(self.streaming.terrain_loading());
+                cube_lod.set_near_revision(renderer.section_meshed_revision());
+                // Near ground counts as loaded for the far planner once its mesh is in
+                // (drawn, or empty): the far ground over it stays until then, so
+                // walking in, no frame shows neither.
+                let near = &*renderer;
                 let meshes = horizon_client::spans::time("cube_lod_update", || {
                     cube_lod.update(camera, f64::from(lod_distance) * 16.0, &view, loaded, |p| {
                         horizon_client::streaming::in_view_distance(
@@ -569,8 +577,41 @@ impl Game<'_> {
                                         .is_ok_and(|i| mask.contains(i))
                                 })
                             })
+                            && near.section_meshed((p.x, p.y - shape.min_section(), p.z))
+                            // Trees whole or not: a trunk's crown is in the cube above, so
+                            // the far ground (and its trees) stays until that is meshed too.
+                            && (!shape.has_section(p.y + 1)
+                                || near.section_meshed((p.x, p.y + 1 - shape.min_section(), p.z)))
                     })
                 });
+                // Walking away: the near sections held over unloaded columns go once
+                // the far node over each is drawn whole (or after HORIZON_FAR_HANDOVER_MS).
+                if renderer.cube_held_len() > 0 {
+                    let now = Instant::now();
+                    let limit = horizon_client::lod::cube::handover_limit();
+                    let min = shape.min_section();
+                    let mut timed_out = 0;
+                    let ready: Vec<(i32, i32, i32)> = renderer
+                        .cube_held()
+                        .filter(|&(key, since)| {
+                            let late = now.saturating_duration_since(since) >= limit;
+                            let ready = cube_lod.handover_ready(
+                                    horizon_client::lod::cube::SectionPos::new(
+                                        key.0,
+                                        key.1 + min,
+                                        key.2,
+                                    ),
+                                    since,
+                                    |node| renderer.cube_node_whole(node),
+                                );
+                            timed_out += usize::from(late && !ready);
+                            late || ready
+                        })
+                        .map(|(key, _)| key)
+                        .collect();
+                    cube_lod.note_handover(ready.len() - timed_out, timed_out);
+                    renderer.release_cube_held(&ready);
+                }
                 renderer.queue_cube_lods(meshes, cube_lod.removed());
                 renderer.queue_surface_tiles(cube_lod.take_tile_work());
                 if cube_lod.gpu_path() {

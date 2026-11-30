@@ -23,12 +23,12 @@ const POOL: (i32, i32) = (36, 60);
 /// The columns the populations decorate: the areas of cubes 1 to 3 on each axis.
 const AREA: (i32, i32) = (24, 72);
 
-struct Rig {
+pub(super) struct Rig {
     registry: &'static BlockRegistry,
     data: Arc<GeneratorData>,
 }
 
-fn rig() -> Option<&'static Rig> {
+pub(super) fn rig() -> Option<&'static Rig> {
     static RIG: OnceLock<Option<Rig>> = OnceLock::new();
     RIG.get_or_init(|| {
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
@@ -53,7 +53,7 @@ fn rig() -> Option<&'static Rig> {
 }
 
 /// Cubes of blocks that populate through the vegetation.
-struct Ground {
+pub(super) struct Ground {
     cubes: HashMap<[i32; 3], Box<[u32; 4096]>>,
     vegetation: Arc<Vegetation>,
     columns: Arc<dyn BiomeColumns>,
@@ -63,7 +63,7 @@ impl Ground {
     fn index(p: [i32; 3]) -> usize {
         (((p[1] & 15) << 8) | ((p[2] & 15) << 4) | (p[0] & 15)) as usize
     }
-    fn at(&self, x: i32, y: i32, z: i32) -> u32 {
+    pub(super) fn at(&self, x: i32, y: i32, z: i32) -> u32 {
         self.block([x, y, z])
     }
 }
@@ -87,7 +87,7 @@ impl CubeWorld for Ground {
 
 /// A flat world of one biome with its ground top at `ground`, and a pool of water level with it when `pool`,
 /// after the population of the 3 x 3 cubes whose areas hold the ground.
-fn populated(rig: &Rig, biome: &str, snow: bool, ground: i32, pool: bool) -> Ground {
+pub(super) fn populated(rig: &Rig, biome: &str, snow: bool, ground: i32, pool: bool) -> Ground {
     let id = |name: &str| rig.registry.default_state(name).expect(name).0;
     let (stone, dirt, grass, water) = (
         id("minecraft:stone"),
@@ -107,7 +107,8 @@ fn populated(rig: &Rig, biome: &str, snow: bool, ground: i32, pool: bool) -> Gro
         vegetation,
         columns: Arc::new(FixedBiome::new(biome)),
     };
-    let row = (ground - 8) >> 4;
+    // The row whose populations decorate the ground (its lower cube, `BAND`).
+    let row = (ground - super::vegetation::BAND.0).div_euclid(16);
     for cx in 0..5 {
         for cz in 0..5 {
             for cy in row - 1..=row + 2 {
@@ -147,7 +148,7 @@ fn populated(rig: &Rig, biome: &str, snow: bool, ground: i32, pool: bool) -> Gro
 }
 
 /// The name and sorted properties of a block state.
-fn state(rig: &Rig, id: u32) -> (String, Vec<(String, String)>) {
+pub(super) fn state(rig: &Rig, id: u32) -> (String, Vec<(String, String)>) {
     let s = rig.registry.state(BlockStateId(id)).expect("a state");
     let mut properties: Vec<_> = s
         .properties
@@ -158,7 +159,7 @@ fn state(rig: &Rig, id: u32) -> (String, Vec<(String, String)>) {
     (s.name.clone(), properties)
 }
 
-fn name(rig: &Rig, id: u32) -> String {
+pub(super) fn name(rig: &Rig, id: u32) -> String {
     state(rig, id).0
 }
 
@@ -290,10 +291,25 @@ fn with_the_step_off_a_cold_biome_has_no_snow_or_ice_and_on_only_adds_to_the_veg
     for wanted in ["minecraft:snow", "minecraft:ice"] {
         assert_eq!(count(rig, &off, GROUND, wanted), 0, "{wanted}");
     }
-    // What the step changes is snow on tops, ice on water and snowy soil, and the plants of the populations
-    // after it; the trees are the same.
     let on = populated(rig, "snowy_taiga", true, GROUND, true);
+    // What the step changes is snow on tops, ice on water and snowy soil, and the plants and trees of the
+    // populations after it: a tree whose room (its trunk's free cylinder) holds the snow an earlier population
+    // put on a neighbour's crown is shorter or not placed, as in vanilla across chunks, and the trees of its
+    // feature after it move with the random. A few trees, not the forest.
     let mut changed = 0;
+    let mut tree_changes = 0;
+    let mut pairs = std::collections::BTreeMap::<(String, String), u32>::new();
+    for (cube, before) in &off.cubes {
+        let after = &on.cubes[cube];
+        for i in 0..4096 {
+            if before[i] != after[i] {
+                *pairs
+                    .entry((name(rig, before[i]), name(rig, after[i])))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    eprintln!("snow step changes: {pairs:?}");
     for (cube, before) in &off.cubes {
         let after = &on.cubes[cube];
         for i in 0..4096 {
@@ -313,8 +329,17 @@ fn with_the_step_off_a_cold_biome_has_no_snow_or_ice_and_on_only_adds_to_the_veg
             // Later populations grow their plants on the ground the layer raised or covered.
             let plant =
                 |n: &str| n.ends_with("fern") || n.ends_with("_grass") || n == "minecraft:air";
+            // A tree moved: its blocks, and the soil under its trunk (dirt for grass).
+            let tree = |n: &str| {
+                n.ends_with("_log") || n.ends_with("_leaves") || n == "minecraft:air" || n == "minecraft:snow"
+            };
+            let soil = |n: &str| n == "minecraft:dirt" || n == "minecraft:grass_block";
+            let moved = (tree(&was) && tree(&now)) || (soil(&was) && soil(&now));
+            if moved && !(snowed || snowy || (plant(&was) && plant(&now))) {
+                tree_changes += 1;
+            }
             assert!(
-                snowed || iced || snowy || (plant(&was) && plant(&now)),
+                snowed || iced || snowy || (plant(&was) && plant(&now)) || moved,
                 "{was} became {now}"
             );
         }
@@ -332,6 +357,9 @@ fn with_the_step_off_a_cold_biome_has_no_snow_or_ice_and_on_only_adds_to_the_veg
         n
     };
     for ending in ["_log", "_leaves"] {
-        assert_eq!(trees(&on, ending), trees(&off, ending), "{ending}");
+        let (a, b) = (trees(&on, ending), trees(&off, ending));
+        assert!(a.abs_diff(b) * 20 <= b, "{ending}: {a} with the step, {b} without");
     }
+    let wood = trees(&off, "_log") + trees(&off, "_leaves");
+    assert!(tree_changes * 5 <= wood, "{tree_changes} tree blocks moved of {wood}");
 }
