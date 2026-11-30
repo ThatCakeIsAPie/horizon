@@ -106,7 +106,7 @@ fn earth(registry: &'static BlockRegistry) -> (Arc<CustomCubicGenerator>, TempDi
         Arc::new(MemoryFetcher::new(hills)),
         64,
     ));
-    let settings = EarthSettings::at(45.0, 7.0);
+    let settings = EarthSettings::local_at(45.0, 7.0);
     let generator = CustomCubicGenerator::earth(&settings, store, registry)
         .expect("earth")
         .with_seed(SEED)

@@ -27,7 +27,7 @@ fn rig() -> Rig {
     let fetcher = Arc::new(MemoryFetcher::new(terrain));
     let store = Arc::new(TileStore::new(dir.path(), fetcher, 256));
     let blocks = EarthBlocks::from_registry(default_registry()).unwrap();
-    let generator = EarthGenerator::new(&EarthSettings::at(LAT0, LON0), store.clone(), blocks)
+    let generator = EarthGenerator::new(&EarthSettings::local_at(LAT0, LON0), store.clone(), blocks)
         .unwrap()
         .with_retry(Duration::from_millis(5), Duration::from_millis(20));
     Rig {
