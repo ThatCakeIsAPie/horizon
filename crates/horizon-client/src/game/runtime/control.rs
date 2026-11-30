@@ -668,7 +668,7 @@ impl Game<'_> {
             // read from disk from terrain made (bl/pregen's probes).
             "cubegen" => {
                 self.require_world()?;
-                let stats = |g: &Self| {
+                fn stats(g: &Game<'_>) -> serde_json::Value {
                     g.save.cubic.get().map_or(serde_json::Value::Null, |l| {
                         let s = l.population_stats();
                         json!({
@@ -678,7 +678,7 @@ impl Game<'_> {
                             "populate_us": s.populate_micros,
                         })
                     })
-                };
+                }
                 Ok(Some(if let Some(server) = &self.integrated {
                     server
                         .call(move |g| g.in_owner_level(|g| stats(g)))
