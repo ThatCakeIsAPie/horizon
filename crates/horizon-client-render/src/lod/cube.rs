@@ -521,6 +521,12 @@ pub trait CubeSampler: Send {
     fn sea_surface(&self) -> Option<i32> {
         None
     }
+    /// The sea's surface (the top of its top water block + 1) the far view's light under
+    /// water is measured from (`lod::water_depth`): where a column's water goes on over a
+    /// node, it is taken to reach up to here. The sea surface by default.
+    fn water_surface(&self) -> Option<i32> {
+        self.sea_surface()
+    }
     /// Cubes that changed since this was last asked (the producer drops the
     /// nodes it kept in memory over them). Nothing by default.
     fn changes(&mut self) -> Changes {
@@ -2333,6 +2339,9 @@ pub struct GpuNode {
     pub states: Vec<u32>,
     /// [`CubeNode::content_hash`] of the CPU node it was made from.
     pub hash: Option<u64>,
+    /// The sea's surface the light under water is measured from
+    /// ([`CubeSampler::water_surface`], `lod::water_depth`).
+    pub water: Option<i32>,
 }
 
 /// What `CubeLod::take_gpu_nodes` hands the renderer.
@@ -6155,7 +6164,12 @@ fn work(
                     backend,
                     fetched.remove(&key),
                 )
-                .map(Product::Gpu),
+                .map(|node| {
+                    Product::Gpu(GpuNode {
+                        water: sampler.water_surface(),
+                        ..node
+                    })
+                }),
                 None => node(&shared, sampler.as_mut(), key, air, &kind).map(|node| {
                     mesh_hash = Some(node.content_hash());
                     if let Some(voxel) = node.as_uniform() {
@@ -6166,8 +6180,9 @@ fn work(
                     }
                     let mut mesh = SectionMesh::default();
                     let sea = sampler.sea_surface();
+                    let water = sampler.water_surface();
                     let timed = crate::geometry_stats::on().then(std::time::Instant::now);
-                    mesh::mesh_cube(&mut mesher, &node, air, sea, &context, &mut mesh);
+                    mesh::mesh_cube(&mut mesher, &node, air, sea, water, &context, &mut mesh);
                     mesh.sort_solid();
                     if let Some(t) = timed {
                         crate::geometry_stats::FAR_MESH_NS.add(t.elapsed().as_nanos() as u64);
@@ -6296,6 +6311,7 @@ fn gpu_from_node(node: &CubeNode, air: BlockStateId, backend: &GpuBackend) -> Op
         fluid_tops: node.fluid_tops().map(|tops| Box::new(*tops)),
         states,
         hash: Some(node.content_hash()),
+        water: None,
     })
 }
 
@@ -6338,6 +6354,7 @@ fn gpu_node(
             fluid_tops: None,
             states: Vec::new(),
             hash: None,
+            water: None,
         }),
         Some(Resident::Node(node)) => {
             debug_assert_eq!(node.key, key);

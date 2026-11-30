@@ -4,6 +4,7 @@ use super::Column;
 use super::{
     Span, Spans, TileKey,
     cube::{CubeNode, SIDE as CUBE_SIDE, VOLUME, Voxel},
+    water_depth,
 };
 use crate::{
     fast_hash::{FxHashMap, FxHashSet},
@@ -878,23 +879,49 @@ fn mesh_columns_with_edges<L: Look>(
 /// appended to `out` (the caller sorts the solid quads: `SectionMesh::sort_solid`).
 /// A fluid voxel holding `sea_surface` (the sea level + 1, from
 /// `CubeSampler::sea_surface`) is drawn up to it, not to its top.
+/// `water`: the sea's surface for the light under water (`CubeSampler::water_surface`).
 pub(super) fn mesh_cube(
     mesher: &mut Mesher,
     node: &CubeNode,
     air: BlockStateId,
     sea_surface: Option<i32>,
+    water: Option<i32>,
     context: &WorkerContext,
     out: &mut SectionMesh,
 ) {
     let through = |state| lets_sky_through(context, state);
+    let seas = Seas {
+        surface: sea_surface,
+        water,
+    };
     match mesher.looks != 0 {
         false => {
             let material = |s: &Span, d, at| mesher.material(s, d, at, context);
-            mesh_voxels::<()>(node, air, sea_surface, material, through, out);
+            mesh_voxels::<()>(node, air, seas, material, through, out);
         }
         true => {
             let material = |s: &Span, d, at| mesher.material(s, d, at, context);
-            mesh_voxels::<[u32; 2]>(node, air, sea_surface, material, through, out);
+            mesh_voxels::<[u32; 2]>(node, air, seas, material, through, out);
+        }
+    }
+}
+
+/// The seas a cube node is meshed with.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Seas {
+    /// The sea's surface the sampler's water voxels stop at (`CubeSampler::sea_surface`).
+    pub surface: Option<i32>,
+    /// The sea's surface the light under water is measured from
+    /// (`CubeSampler::water_surface`, `lod::water_depth`).
+    pub water: Option<i32>,
+}
+
+/// The sea's surface alone (no light under water): as before `Seas`.
+impl From<Option<i32>> for Seas {
+    fn from(surface: Option<i32>) -> Self {
+        Self {
+            surface,
+            water: None,
         }
     }
 }
@@ -962,12 +989,12 @@ fn sky_lit(node: &CubeNode, mut roof: impl FnMut(Voxel) -> Roof) -> Box<[u16; VO
 fn mesh_voxels<L: Look>(
     node: &CubeNode,
     air: BlockStateId,
-    sea_surface: Option<i32>,
+    seas: impl Into<Seas>,
     material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
     lets_sky_through: impl Fn(BlockStateId) -> bool,
     out: &mut SectionMesh,
 ) {
-    let faces = voxel_faces(node, air, sea_surface, material, lets_sky_through);
+    let faces = voxel_faces(node, air, seas.into(), material, lets_sky_through);
     let unit = (1_i32 << node.key.level) as f32;
     let stats = crate::geometry_stats::on();
     let quads_before = (out.solid.len() + out.translucent.len()) / 4;
@@ -1006,13 +1033,15 @@ fn mesh_voxels<L: Look>(
 fn voxel_faces<L: Look>(
     node: &CubeNode,
     air: BlockStateId,
-    sea_surface: Option<i32>,
+    seas: impl Into<Seas>,
     mut material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
     lets_sky_through: impl Fn(BlockStateId) -> bool,
 ) -> Faces<L> {
+    let seas: Seas = seas.into();
     if node.as_uniform().is_some_and(|v| v.state == air) {
         return Faces::new();
     }
+    let sea_surface = seas.surface;
     let scale = (1_i32 << node.key.level) as f32;
     let [ox, oy, oz] = node.key.origin();
     // The sea's surface in node-local blocks: a fluid voxel holding it (one of
@@ -1047,6 +1076,58 @@ fn voxel_faces<L: Look>(
             (true, false) => Roof::Solid,
         }
     });
+    // Which voxels are water, and the sea's surface over the node's bottom: the light of a
+    // face under water (`water_depth`, as `gfx/cube_mesh.wgsl`'s `wet_code_of`).
+    let water = seas.water.map(|top| water_depth::node_local(top, oy));
+    let mut wet = vec![false; VOLUME];
+    let mut last: Option<(BlockStateId, bool)> = None;
+    for (i, wet) in wet.iter_mut().enumerate() {
+        let state = node.at(i).state;
+        *wet = match last {
+            Some((s, w)) if s == state => w,
+            _ => {
+                let w = state != air
+                    && hiding
+                        .entry(state.0)
+                        .or_insert_with(|| {
+                            let m = material(&span(node.at(i), SUNLIT), Direction::Up, [0, 0]);
+                            (m.opaque, m.fluid)
+                        })
+                        .1
+                        == 1;
+                last = Some((state, w));
+                w
+            }
+        };
+    }
+    let wet_code = |direction: Direction, inside: bool, [x, y, z]: [i32; 3]| -> u8 {
+        let up = matches!(direction, Direction::Up);
+        if inside {
+            let (x, y, z) = (x as usize, y as usize, z as usize);
+            if !wet[CubeNode::index(x, y, z)] {
+                return 0;
+            }
+            let surface = water_depth::surface_over(
+                y,
+                scale,
+                |y| wet[CubeNode::index(x, y, z)],
+                node.fluid_top(x, z),
+                water,
+            );
+            water_depth::face_code(surface, y as f32 * scale, scale, up)
+        } else if matches!(direction, Direction::Down) {
+            0
+        } else {
+            // Past the node's edge nothing is known of the water but the sea's: a face
+            // under it looks into it (open ground below the sea is under water).
+            let front_bottom = if up {
+                CUBE_SIDE as f32 * scale
+            } else {
+                y as f32 * scale
+            };
+            water_depth::open_code(water, front_bottom, scale, up)
+        }
+    };
     let mut faces = Faces::new();
     const SIDES: [(Direction, [i32; 3]); 6] = [
         (Direction::Up, [0, 1, 0]),
@@ -1157,6 +1238,8 @@ fn voxel_faces<L: Look>(
                             _ => SUNLIT,
                         }
                     };
+                    let wet = wet_code(direction, inside, [nx, ny, nz]);
+                    let front = water_depth::under_water(front, water_depth::wet_sky(wet));
                     let face = span(voxel, front);
                     add_face(
                         &mut faces,
@@ -1199,7 +1282,7 @@ pub(crate) type TestPaint = (u16, u32, bool);
 pub(crate) fn voxel_faces_for_test(
     node: &CubeNode,
     air: BlockStateId,
-    sea_surface: Option<i32>,
+    seas: impl Into<Seas>,
     style: impl Fn(BlockStateId, u16, Direction) -> ([Option<TestPaint>; 2], u8, bool),
     lets_sky_through: impl Fn(BlockStateId) -> bool,
 ) -> Vec<TestFace> {
@@ -1219,7 +1302,7 @@ pub(crate) fn voxel_faces_for_test(
             opaque,
         }
     };
-    voxel_faces(node, air, sea_surface, material, lets_sky_through)
+    voxel_faces(node, air, seas.into(), material, lets_sky_through)
         .into_iter()
         .flat_map(|((key, ()), rects)| {
             rects.into_iter().map(move |r| TestFace {

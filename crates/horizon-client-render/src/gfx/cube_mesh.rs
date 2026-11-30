@@ -18,7 +18,9 @@
 //! word 1   bits 0..16  block state id
 //!          bits 17..24 biome id (0 for faces with no biome tint)
 //!          bits 25..26 top, high two bits
-//!          bits 27..31 spare
+//!          bits 27..30 wet      under water: 0 dry, else the sky light the water
+//!                               over it leaves + 1 (`lod::water_depth`)
+//!          bit  31     spare
 //! ```
 //!
 //! `top` (8 bits, 0 for none) is where a fluid's surface lies inside the
@@ -56,6 +58,7 @@ use crate::{
     lod::{
         cube::CubeKey,
         mesh::{self, Styles, Tint},
+        water_depth,
     },
     mesher::OPAQUE_LAYER,
     streaming::WorkerContext,
@@ -109,6 +112,9 @@ pub struct Quad {
     /// The fluid surface inside the top voxel row, 1/256 voxel units over
     /// its bottom (1..=255); 0: none (the module doc's `top`).
     pub top: u8,
+    /// Under water: 0 dry, else the sky light under the water + 1
+    /// (`lod::water_depth::wet_code`), what it is lit by when darker than `shaded`/`dim`.
+    pub wet: u8,
 }
 
 impl Quad {
@@ -116,6 +122,7 @@ impl Quad {
         debug_assert!(self.x < 16 && self.y < 16 && self.z < 16);
         debug_assert!((1..=16).contains(&self.w) && (1..=16).contains(&self.h));
         debug_assert!(self.dir < 6 && self.overlay < 2 && self.state <= MAX_STATE);
+        debug_assert!(self.wet < 16);
         [
             u32::from(self.x)
                 | u32::from(self.y) << 4
@@ -127,7 +134,10 @@ impl Quad {
                 | u32::from(self.overlay) << 24
                 | u32::from(self.dim) << 25
                 | u32::from(self.top & 63) << 26,
-            self.state | u32::from(self.biome) << 17 | u32::from(self.top >> 6) << 25,
+            self.state
+                | u32::from(self.biome) << 17
+                | u32::from(self.top >> 6) << 25
+                | u32::from(self.wet & 15) << 27,
         ]
     }
     pub fn unpack(words: [u32; 2]) -> Self {
@@ -145,6 +155,7 @@ impl Quad {
             state: b & MAX_STATE,
             biome: (b >> 17 & 255) as u8,
             top: (a >> 26 & 63 | (b >> 25 & 3) << 6) as u8,
+            wet: (b >> 27 & 15) as u8,
         }
     }
 }
@@ -365,6 +376,10 @@ pub struct MeshJob {
     /// a fluid voxel is that voxel's surface (its Up face there, its sides'
     /// top edge lowered to it; the quad's `top`). `None`: as before.
     pub fluid_tops: Option<Box<[u16; 256]>>,
+    /// The sea's surface in blocks over the node's bottom
+    /// (`lod::water_depth::node_local` of `CubeSampler::water_surface`): what the light
+    /// under water is measured from where a column's water goes on over the node.
+    pub water: Option<f32>,
 }
 
 impl MeshJob {
@@ -377,9 +392,11 @@ impl MeshJob {
         let tops_at = tops_at.filter(|_| self.fluid_tops.is_some());
         w[2] = u32::from(self.cover.is_some())
             | u32::from(self.sea_top) << 1
-            | u32::from(tops_at.is_some()) << 2;
+            | u32::from(tops_at.is_some()) << 2
+            | u32::from(self.water.is_some()) << 3;
         w[3] = tops_at.unwrap_or(0);
         w[4..10].copy_from_slice(&self.neighbours);
+        w[10] = self.water.unwrap_or(0.0).to_bits();
         if let Some(cover) = self.cover {
             w[12..20].copy_from_slice(&cover);
         }
@@ -830,27 +847,53 @@ impl CubeMesher {
 /// fluid's top where it ends on the node's top (`sea_top`, or a column with a
 /// fluid top in `tops`, as [`MeshJob`] and `lod::mesh::voxel_faces` draw them).
 /// `(solid, translucent)` lists by the table, as the shader would split them.
+/// A solid's faces under the sea `water` (blocks over the node's bottom,
+/// [`MeshJob::water`]; voxels of 2^`level` blocks) are lit as under water, a wall
+/// row by row (`lod::water_depth::open_code`).
 pub fn uniform_quads(
     table: &MaterialTable,
     state: u32,
     biome: u8,
     sea_top: bool,
     tops: Option<&[u16; 256]>,
+    level: u8,
+    water: Option<f32>,
 ) -> (Vec<[u32; 2]>, Vec<(u8, [u32; 2])>) {
     let mut solid = Vec::new();
     let mut translucent = Vec::new();
     let Some(record) = table.record(state) else {
         return (solid, translucent);
     };
-    // (x, y, z, w, h, top) per direction.
-    let mut rects: [Vec<(u8, u8, u8, u8, u8, u8)>; 6] = Default::default();
+    // (x, y, z, w, h, top, wet) per direction.
+    let mut rects: [Vec<(u8, u8, u8, u8, u8, u8, u8)>; 6] = Default::default();
     if table.fluid(state) == 0 {
+        let scale = (1i64 << level) as f32;
+        let wall = |y: u8| water_depth::open_code(water, f32::from(y) * scale, scale, false);
         for (dir, rects) in rects.iter_mut().enumerate() {
             // A face lies on its cell's plane, pushed one voxel for Up, South
             // and East: theirs is the far layer's.
             let far = if dir % 2 == 1 { 15 } else { 0 };
             let at = |d| if dir == d { far } else { 0 };
-            rects.push((at(5), at(1), at(3), 16, 16, 0));
+            match dir {
+                0 => rects.push((0, 0, 0, 16, 16, 0, 0)),
+                1 => {
+                    let wet = water_depth::open_code(water, 16.0 * scale, scale, true);
+                    rects.push((0, 15, 0, 16, 16, 0, wet));
+                }
+                _ => {
+                    // Rows of the same light, bottom up.
+                    let mut y = 0u8;
+                    while y < 16 {
+                        let wet = wall(y);
+                        let mut h = 1;
+                        while y + h < 16 && wall(y + h) == wet {
+                            h += 1;
+                        }
+                        rects.push((at(5), y, at(3), 16, h, 0, wet));
+                        y += h;
+                    }
+                }
+            }
         }
     } else {
         // A fluid draws only its top where it ends on the node's top: the sea's
@@ -869,7 +912,7 @@ pub fn uniform_quads(
         let all = column(0);
         if (0..256).all(|col| column(col) == all) {
             if let Some(top) = all {
-                rects[1].push((0, 15, 0, 16, 16, top));
+                rects[1].push((0, 15, 0, 16, 16, top, 0));
             }
         } else {
             for z in 0..16u8 {
@@ -881,7 +924,7 @@ pub fn uniform_quads(
                         w += 1;
                     }
                     if let Some(top) = here {
-                        rects[1].push((x, 15, z, w, 1, top));
+                        rects[1].push((x, 15, z, w, 1, top, 0));
                     }
                     x += w;
                 }
@@ -893,7 +936,7 @@ pub fn uniform_quads(
             let Some(face) = decode_face(&record, dir, overlay) else {
                 continue;
             };
-            for &(x, y, z, w, h, top) in rects {
+            for &(x, y, z, w, h, top, wet) in rects {
                 let quad = Quad {
                     x,
                     y,
@@ -907,6 +950,7 @@ pub fn uniform_quads(
                     state,
                     biome: if face.tint == Tint::None { 0 } else { biome },
                     top,
+                    wet,
                 }
                 .pack();
                 if face.translucent {
@@ -1007,9 +1051,30 @@ mod tests {
                     state: MAX_STATE - u32::from(dir),
                     biome: 255 - dir,
                     top: [0, 1, 63, 64, 200, 255][usize::from(dir)],
+                    wet: [0, 1, 7, 11, 15, 2][usize::from(dir)],
                 };
                 assert_eq!(Quad::unpack(q.pack()), q);
             }
+        }
+        // The wet code (the light under water) round-trips every value, with every
+        // other field full.
+        for wet in 0..16u8 {
+            let q = Quad {
+                x: 15,
+                y: 15,
+                z: 15,
+                w: 16,
+                h: 16,
+                dir: 5,
+                shaded: true,
+                overlay: 1,
+                dim: true,
+                state: MAX_STATE,
+                biome: 255,
+                top: 255,
+                wet,
+            };
+            assert_eq!(Quad::unpack(q.pack()), q);
         }
         // Fields do not overlap: setting one changes only its bits.
         let base = Quad {
@@ -1025,6 +1090,7 @@ mod tests {
             state: 0,
             biome: 0,
             top: 0,
+            wet: 0,
         };
         assert_eq!(base.pack(), [0, 0]);
         assert_eq!(Quad { dim: true, ..base }.pack()[0], 1 << 25);
@@ -1034,6 +1100,8 @@ mod tests {
         assert_eq!(Quad { top: 63, ..base }.pack(), [63 << 26, 0]);
         assert_eq!(Quad { top: 192, ..base }.pack(), [0, 3 << 25]);
         assert_eq!(Quad { top: 255, ..base }.pack(), [63 << 26, 3 << 25]);
+        // The wet code is word 1's bits 27..30.
+        assert_eq!(Quad { wet: 15, ..base }.pack(), [0, 15 << 27]);
         let full = Quad {
             x: 15,
             y: 15,
@@ -1047,6 +1115,7 @@ mod tests {
             state: MAX_STATE,
             biome: 255,
             top: 0,
+            wet: 0,
         };
         assert_eq!(
             full.pack(),
@@ -1135,7 +1204,7 @@ mod tests {
         assert!(!table.opaque(3), "an unknown state hides nothing");
         assert_eq!(table.fluid(2), 0);
         // A uniform solid node: the six faces, the grass overlay on its sides.
-        let (solid, translucent) = uniform_quads(&table, 2, 5, false, None);
+        let (solid, translucent) = uniform_quads(&table, 2, 5, false, None, 0, None);
         assert_eq!(solid.len(), 6 + 4);
         assert!(translucent.is_empty());
         // Each face on its own side of the node: Up, South and East on the far
@@ -1331,6 +1400,7 @@ mod tests {
             neighbours: [NONE; 6],
             sea_top: false,
             fluid_tops: None,
+            water: None,
         };
         mesher.begin(vec![job(0), job(1)]);
         let mut meshed = None;
@@ -1359,7 +1429,7 @@ mod tests {
 
     use crate::lod::{
         cube::{CoverMask, CubeNode, FLUID_TOP_SCALE, NO_FLUID_TOP, Voxel},
-        mesh::voxel_faces_for_test,
+        mesh::{Seas, voxel_faces_for_test},
     };
     use horizon_world::registry::BlockStateId;
 
@@ -1431,6 +1501,11 @@ mod tests {
 
     /// The CPU mesher's (`lod::mesh::voxel_faces`) faces of `node`, no sea surface (Earth).
     fn cpu_faces(table: &MaterialTable, node: &CubeNode) -> FaceSet {
+        cpu_faces_under(table, node, None)
+    }
+
+    /// [`cpu_faces`] with the sea's surface `water` (a block y) for the light under water.
+    fn cpu_faces_under(table: &MaterialTable, node: &CubeNode, water: Option<i32>) -> FaceSet {
         let scale = (1i32 << node.key.level) as f32;
         let dir_of = |d: Direction| Direction::ALL.iter().position(|&x| x == d).unwrap();
         let style = |state: BlockStateId, biome: u16, d: Direction| {
@@ -1451,7 +1526,11 @@ mod tests {
                 .is_some_and(|r| r[0] >> SKY_THROUGH_BIT & 1 == 1)
         };
         let mut out = FaceSet::new();
-        for f in voxel_faces_for_test(node, BlockStateId(AIR), None, style, through) {
+        let seas = Seas {
+            surface: None,
+            water,
+        };
+        for f in voxel_faces_for_test(node, BlockStateId(AIR), seas, style, through) {
             let dir = dir_of(f.direction);
             let [u0, v0, u1, v1] = f.rect;
             assert_eq!(u1 - u0, scale, "an unmerged face is one voxel wide");
@@ -1482,13 +1561,15 @@ mod tests {
 
     /// A GPU quad's unit faces, as `cube_far.wgsl` places them.
     fn expand(out: &mut FaceSet, q: Quad, translucent: bool, scale: f32) {
-        let light = if q.shaded {
+        let open = if q.shaded {
             64
         } else if q.dim {
             208
         } else {
             240
         };
+        // Under water, as `cube_far.wgsl`: the darker light.
+        let light = water_depth::under_water(open, water_depth::wet_sky(q.wet));
         let top_of = |row: u8| {
             (f32::from(row)
                 + if q.top != 0 {
@@ -1534,7 +1615,8 @@ mod tests {
             for words in mesher.read_arena(first, n) {
                 let q = Quad::unpack(words);
                 assert_eq!(usize::from(q.dir), k / 2, "{q:?} in range {k}");
-                plain &= words[0] >> 26 == 0 && words[1] >> 25 == 0;
+                // The top's bits only (word 1's 27..30 are the wet code).
+                plain &= words[0] >> 26 == 0 && (words[1] >> 25) & 3 == 0;
                 expand(&mut out, q, k % 2 == 1, scale);
             }
         }
@@ -1748,7 +1830,7 @@ mod tests {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         table: &MaterialTable,
-        jobs: &[(&CubeNode, bool)],
+        jobs: &[(&CubeNode, bool, Option<i32>)],
     ) -> Option<Vec<(FaceSet, bool)>> {
         use crate::gfx::cube_gen::{SLOT_BYTES, slot_words};
         let pool = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1763,7 +1845,7 @@ mod tests {
             .collect();
         mesher.write_materials(&records);
         let mut batch = Vec::new();
-        for (slot, (node, with_tops)) in jobs.iter().enumerate() {
+        for (slot, (node, with_tops, water)) in jobs.iter().enumerate() {
             let words = slot_words(node, AIR);
             queue.write_buffer(
                 &pool,
@@ -1780,6 +1862,7 @@ mod tests {
                     .fluid_tops()
                     .filter(|_| *with_tops)
                     .map(|t| Box::new(*t)),
+                water: water.map(|w| water_depth::node_local(w, node.key.origin()[1])),
             });
         }
         mesher.begin(batch);
@@ -1796,7 +1879,7 @@ mod tests {
             meshed
                 .iter()
                 .zip(jobs)
-                .map(|(m, (node, _))| {
+                .map(|(m, (node, _, _))| {
                     assert!(!m.failed);
                     gpu_faces(&mesher, m, node.key.level)
                 })
@@ -1820,8 +1903,9 @@ mod tests {
             .into_iter()
             .chain(uniform_water_nodes())
             .collect();
-        let mut jobs: Vec<(&CubeNode, bool)> = nodes.iter().map(|(_, n)| (n, true)).collect();
-        jobs.extend(nodes.iter().map(|(_, n)| (n, false)));
+        let mut jobs: Vec<(&CubeNode, bool, Option<i32>)> =
+            nodes.iter().map(|(_, n)| (n, true, None)).collect();
+        jobs.extend(nodes.iter().map(|(_, n)| (n, false, None)));
         let Some(got) = mesh_on_gpu(&device, &queue, &table, &jobs) else {
             eprintln!("no compute support: skipped");
             return;
@@ -1855,6 +1939,169 @@ mod tests {
         );
     }
 
+    /// Seas over each hand-made node: two blocks over its top voxel row's bottom, far
+    /// over the node, and none.
+    fn seas_of(node: &CubeNode) -> [Option<i32>; 3] {
+        let [_, oy, _] = node.key.origin();
+        let top = oy + node.key.size();
+        [Some(top - (node.key.size() / 16) + 2), Some(top + 40), None]
+    }
+
+    /// Under water the GPU mesher lights every face as the CPU mesher does: the sky
+    /// light the water over it leaves (`lod::water_depth`), on every node and sea.
+    #[test]
+    fn gpu_faces_match_the_cpu_mesher_under_water() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let table = earth_table();
+        let nodes: Vec<(&str, CubeNode)> = earth_nodes()
+            .into_iter()
+            .chain(uniform_water_nodes())
+            .collect();
+        let mut jobs = Vec::new();
+        for (_, node) in &nodes {
+            for sea in seas_of(node) {
+                jobs.push((node, true, sea));
+            }
+        }
+        let Some(got) = mesh_on_gpu(&device, &queue, &table, &jobs) else {
+            eprintln!("no compute support: skipped");
+            return;
+        };
+        let mut wet = 0;
+        for (i, (node, _, sea)) in jobs.iter().enumerate() {
+            let cpu = cpu_faces_under(&table, node, *sea);
+            let name = format!("{} under {sea:?}", nodes[i / 3].0);
+            assert_same_faces(&name, &got[i].0, &cpu, node.key.level);
+            let dry = cpu_faces(&table, node);
+            wet += cpu.keys().filter(|k| k.5 < 240 && !dry.contains_key(k)).count();
+        }
+        assert!(wet > 200, "faces under water came out darker ({wet})");
+    }
+
+    /// A uniform solid node under the sea: its top and walls lit as under water, as the
+    /// CPU mesher lights them; over the sea, as before.
+    #[test]
+    fn uniform_quads_light_a_solid_under_water_as_the_cpu_mesher() {
+        let table = earth_table();
+        for level in [0u8, 2, 5] {
+            let key = CubeKey::new(level, 1, -1, 2);
+            let node = CubeNode::uniform(key, v(STONE, 3));
+            for sea in seas_of(&node).into_iter().chain([Some(key.origin()[1] + 5)]) {
+                let water = sea.map(|w| water_depth::node_local(w, key.origin()[1]));
+                let (solid, translucent) =
+                    uniform_quads(&table, STONE, 3, false, None, level, water);
+                assert!(translucent.is_empty());
+                let mut faces = FaceSet::new();
+                let scale = (1i32 << level) as f32;
+                for quad in solid {
+                    expand(&mut faces, Quad::unpack(quad), false, scale);
+                }
+                // The underside is lit as before (in the sun here, shaded by the CPU
+                // mesher); only the light under water is compared.
+                let mut cpu = cpu_faces_under(&table, &node, sea);
+                faces.retain(|k, _| k.0 != 0);
+                cpu.retain(|k, _| k.0 != 0);
+                assert_same_faces(&format!("level {level} under {sea:?}"), &faces, &cpu, level);
+                let top = faces.keys().find(|k| k.0 == 1).unwrap().5;
+                assert_eq!(top < 240, sea.is_some_and(|s| s > key.origin()[1] + key.size()));
+            }
+        }
+    }
+
+    /// The sea's top over neighbouring far pieces (same level side by side, and a coarse
+    /// piece beside finer ones) is one plane with no gap: every block of their joint
+    /// footprint lies under a water top at the sea's surface, and the tops meet at the
+    /// pieces' shared edges. With the light under water on, the floor under them comes out
+    /// darker than in the open.
+    #[test]
+    fn far_sea_tops_meet_across_piece_edges_with_no_gap() {
+        let table = earth_table();
+        // On the level-2 pieces' top: their top voxels hold the sea's top (sea_top).
+        let sea = 64;
+        let style = |state: BlockStateId, biome: u16, d: Direction| {
+            let dir = Direction::ALL.iter().position(|&x| x == d).unwrap();
+            let Some(record) = table.record(state.0) else {
+                return ([None; 2], 0, false);
+            };
+            let paints = std::array::from_fn(|o| {
+                decode_face(&record, dir, o).map(|f| {
+                    let biome = if f.tint == Tint::None { 0 } else { biome };
+                    (biome, state.0, f.translucent)
+                })
+            });
+            (paints, table.fluid(state.0) as u8, table.opaque(state.0))
+        };
+        let seabed = |key: CubeKey| {
+            let [_, oy, _] = key.origin();
+            let scale = key.size() / 16;
+            CubeNode::from_fn(key, |x, y, z| {
+                let bottom = oy + y as i32 * scale;
+                let floor = 20 + ((x * 7 + z * 3) % 5) as i32;
+                v(
+                    if bottom < floor {
+                        SAND
+                    } else if bottom + scale <= sea {
+                        WATER
+                    } else {
+                        AIR
+                    },
+                    1 + (x / 4) as u16,
+                )
+            })
+        };
+        // Two level-2 pieces side by side along x, a level-3 piece past them along z.
+        let keys = [
+            CubeKey::new(2, 0, 0, 0),
+            CubeKey::new(2, 1, 0, 0),
+            CubeKey::new(3, 0, 0, 1),
+        ];
+        let mut tops: Vec<[f32; 5]> = Vec::new();
+        let mut floor_lights = Vec::new();
+        for key in keys {
+            let node = seabed(key);
+            let [ox, oy, oz] = key.origin().map(|c| c as f32);
+            let seas = Seas {
+                surface: Some(sea),
+                water: Some(sea),
+            };
+            let through = |_| false;
+            for f in voxel_faces_for_test(&node, BlockStateId(AIR), seas, style, through) {
+                if f.direction != Direction::Up {
+                    continue;
+                }
+                let [u0, v0, u1, v1] = f.rect;
+                if f.color == WATER {
+                    tops.push([oy + f.plane, ox + u0, oz + v0, ox + u1, oz + v1]);
+                } else {
+                    floor_lights.push(f.light);
+                }
+            }
+        }
+        assert!(tops.iter().all(|t| t[0] == sea as f32), "one plane: {:?}", tops[0]);
+        // Every block of the joint footprint (x 0..128, z 0..64 for the level-2 pair,
+        // x 0..128, z 128..256 for the level-3 piece; its own footprint whole) is under a
+        // top, and so is every point on the shared edges.
+        let covered = |x: f32, z: f32| {
+            tops.iter()
+                .any(|t| t[1] <= x && x <= t[3] && t[2] <= z && z <= t[4])
+        };
+        for z in (0..64).chain(128..256) {
+            for x in 0..128 {
+                let (x, z) = (x as f32 + 0.5, z as f32 + 0.5);
+                assert!(covered(x, z), "a gap at {x}, {z}");
+            }
+        }
+        for z in 0..64 {
+            assert!(covered(64.0, z as f32 + 0.5), "the level-2 pieces' edge at z {z}");
+        }
+        // The floor under 30-odd blocks of water is dark, never in the open sun.
+        assert!(!floor_lights.is_empty());
+        assert!(floor_lights.iter().all(|&l| l < 240), "{floor_lights:?}");
+    }
+
     /// A uniform, uncovered water node takes no slot: `uniform_quads` draws its
     /// tops as the CPU mesher does; with none it gives the old quads.
     #[test]
@@ -1868,6 +2115,8 @@ mod tests {
                 voxel.biome as u8,
                 false,
                 node.fluid_tops(),
+                node.key.level,
+                None,
             );
             let mut faces = FaceSet::new();
             let scale = (1i32 << node.key.level) as f32;
@@ -1881,10 +2130,10 @@ mod tests {
         }
         // No tops: nothing, or the whole sea top on a sea-top node, as before.
         assert_eq!(
-            uniform_quads(&table, WATER, 2, false, None),
+            uniform_quads(&table, WATER, 2, false, None, 2, None),
             (vec![], vec![])
         );
-        let (solid, translucent) = uniform_quads(&table, WATER, 2, true, None);
+        let (solid, translucent) = uniform_quads(&table, WATER, 2, true, None, 2, None);
         assert!(solid.is_empty());
         let whole = Quad {
             x: 0,
@@ -1899,12 +2148,13 @@ mod tests {
             state: WATER,
             biome: 2,
             top: 0,
+            wet: 0,
         };
         assert_eq!(translucent, vec![(1, whole.pack())]);
         // Tops all on the node's top: the same one quad.
         let on_top = Box::new([FLUID_TOP_SCALE; 256]);
         assert_eq!(
-            uniform_quads(&table, WATER, 2, false, Some(&on_top)).1,
+            uniform_quads(&table, WATER, 2, false, Some(&on_top), 2, None).1,
             vec![(1, whole.pack())]
         );
     }
@@ -1919,6 +2169,7 @@ mod tests {
             neighbours: [NONE; 6],
             sea_top: slot == 0,
             fluid_tops: tops,
+            water: None,
         };
         let plain = jobs_words(&[job(0, None), job(1, None)]);
         assert_eq!(plain.len(), 2 * JOB_WORDS, "no tops: the jobs alone");
