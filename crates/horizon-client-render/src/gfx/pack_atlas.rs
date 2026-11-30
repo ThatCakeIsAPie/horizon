@@ -839,6 +839,11 @@ pub fn far_inputs(
     let mut dh = fallback.clone();
     dh.attributes
         .push(("dhMaterialId".to_owned(), far_material(water, lava)));
+    // Far programs get no texture coordinate (spec 2.7's inputs): a pack that samples the atlas
+    // anyway reads the centre of the tile's sprite, not the tile's repeat across many blocks
+    // (which lands on other sprites: Sildur's drew a far quilt of random blocks with holes).
+    dh.body
+        .push_str("    hz_MultiTexCoord0 = vec4((hz_cell + hz_mid) * hz_scale, 0.0, 1.0);\n");
     horizon_shaders::FarInputs { dh, fallback }
 }
 

@@ -12,7 +12,7 @@ const LAVA: u16 = 7;
 /// The game's terrain inputs as `pack_inputs` builds them, with a recognisable `after`.
 fn game() -> GameInputs {
     let terrain = GbuffersInputs {
-        declarations: "vec4 hz_v_color; float hz_uv_scale; uint hz_v_layer;\n".into(),
+        declarations: "vec4 hz_v_color; float hz_uv_scale; uint hz_v_layer; vec2 hz_cell; vec2 hz_scale; vec2 hz_mid;\n".into(),
         body: "    hz_uv_scale = 0.03125;\n".into(),
         after: "    // pack end\n".into(),
         attributes: vec![("mc_Entity".into(), "vec4(1.0)".into())],

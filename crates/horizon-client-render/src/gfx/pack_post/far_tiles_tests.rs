@@ -51,7 +51,7 @@ fn columns(far_view: bool, dh: bool) -> Option<Vec<[u8; 4]>> {
     gpu.clear(&color, &depth, 0.0);
     let terrain = horizon_shaders::GbuffersInputs {
         declarations: "layout(location=0)in vec3 fixture_position;\n\
-                       float hz_uv_scale; vec4 hz_v_color;\n"
+                       float hz_uv_scale; vec4 hz_v_color; vec2 hz_cell; vec2 hz_scale; vec2 hz_mid;\n"
             .into(),
         body: "hz_Vertex=vec4(fixture_position.xy,0.0,1.0);hz_uv_scale=fixture_position.z;\
                hz_v_color=vec4(1.0);hz_Color=vec4(1.0);hz_MultiTexCoord0=vec4(0.0);\
