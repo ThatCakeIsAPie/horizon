@@ -62,6 +62,7 @@ fn plan_of(
         class: &sky,
         surface: None,
         refined: Some(&refined),
+        x_centre: 0,
         waves: wave.then_some(Waves { near: NEAR, view }),
     })
 }
@@ -490,6 +491,7 @@ fn walk(meshed_rule: bool) -> (usize, usize) {
                 class: &sky,
                 surface: None,
                 refined: None,
+                x_centre: 0,
                 waves: None,
             });
             for k in feed(&mut swap, &scene, &last, &plan.leaves) {

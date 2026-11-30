@@ -10114,6 +10114,7 @@ mod world_plan_tests {
                 surface: None,
                 refined: None,
                 x_centre,
+                waves: None,
             })
         };
         let home = plan(GROUND, wrap_centre(GROUND[0]));
