@@ -115,6 +115,7 @@ fn render_pack_sky(
     let world = World {
         atlas: None,
         sprite_rects: &[],
+        sprite_colours: &[],
         material_maps: None,
         lightmap: texture.create_view(&Default::default()),
         terrain: None,

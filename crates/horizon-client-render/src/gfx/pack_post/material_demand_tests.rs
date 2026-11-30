@@ -136,6 +136,7 @@ fn material_demand_follows_usable_bindings_and_custom_overrides() {
             World {
                 atlas: Some((view.clone(), [1, 1])),
                 sprite_rects: &[],
+                sprite_colours: &[],
                 material_maps: None,
                 lightmap: view.clone(),
                 terrain: Some(Geometry {

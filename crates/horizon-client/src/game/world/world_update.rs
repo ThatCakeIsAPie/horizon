@@ -538,12 +538,14 @@ impl Game<'_> {
                 horizon_client::cubic_lod::earth_window::set_setting(self.settings.horizon.gpu_far);
                 // An Earth world's backend is a node pool alone (its nodes all sampled on
                 // the CPU, `GpuBackend::pool_only`): it takes the GPU path only where every
-                // node fits the GPU mesher (`CubeLod::gpu_path_allowed`) and no shader pack
-                // draws the terrain (the pack draws the CPU's far meshes, not `cube_far`).
+                // node fits the GPU mesher (`CubeLod::gpu_path_allowed`). No world takes it
+                // while a shader pack draws the terrain: the pack draws the CPU's far meshes
+                // (with its far programs, spec 2.7), never `cube_far` or surface tiles, so a
+                // Custom world's far view under a pack would be empty.
                 let pool_only = cube_lod.gpu_pool_only();
                 let gpu = self.settings.horizon.gpu_far
-                    && (!pool_only
-                        || (cube_lod.gpu_path_allowed() && !renderer.pack_draws_terrain()))
+                    && !renderer.pack_draws_terrain()
+                    && (!pool_only || cube_lod.gpu_path_allowed())
                     && cube_lod.gpu_backend().is_some_and(|backend| {
                         renderer.use_gpu_cube_lods(backend, facts.states.len(), facts.air.0)
                     });

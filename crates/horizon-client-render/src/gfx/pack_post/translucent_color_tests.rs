@@ -100,6 +100,7 @@ fn translucent_draws_sample_the_color_written_by_deferred() {
                         }),
                         block_ids: &[],
                         sprite_rects: &[],
+                        sprite_colours: &[],
                         celestial: None,
                         gui_size: SIZE,
                         clouds: None,

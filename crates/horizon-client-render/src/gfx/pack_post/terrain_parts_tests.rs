@@ -134,6 +134,7 @@ fn strips_with_origin(
             }),
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

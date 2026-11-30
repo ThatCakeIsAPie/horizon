@@ -180,6 +180,17 @@ impl Macros {
         self.define("MC_MIPMAP_LEVEL", mipmap_levels.to_string());
     }
 
+    /// The macros of the game's far view being on (spec 2.7): `DISTANT_HORIZONS`, defined for
+    /// every program and for `shaders.properties` (a pack parses its properties with the same
+    /// macros), and the `DH_BLOCK_*` material numbers `dhMaterialId` takes (already defined by
+    /// `standard`, so a pack can compare with them, far view or not; set again here).
+    pub fn define_distant_horizons(&mut self) {
+        self.define("DISTANT_HORIZONS", "");
+        for (i, material) in DH_BLOCK_MATERIALS.iter().enumerate() {
+            self.define(format!("DH_BLOCK_{material}"), i.to_string());
+        }
+    }
+
     /// A note for each feature `iris.features.required` names that Horizon lacks; a name matches
     /// in any case. Optional features need nothing: no macro is defined for them (see `FEATURES`).
     pub fn feature_notes(properties: &crate::Properties) -> Vec<String> {
@@ -578,6 +589,34 @@ mod tests {
                    #ifdef MC_SPECULAR_MAP\nconst float shine = 2.0;\n#endif\n\
                    void main() { c = vec4(bump, shine, 0.0, 1.0); }\n";
         translates(fsh, &Macros::standard()).unwrap();
+    }
+
+    /// The far view's macros: `DISTANT_HORIZONS` is defined only after `define_distant_horizons`,
+    /// the `DH_BLOCK_*` numbers are the mod's, and a program and a properties file both see them.
+    #[test]
+    fn distant_horizons_macros_are_defined_when_the_far_view_is_on() {
+        let fsh = "#version 330\nout vec4 c;\n\
+                   #ifdef DISTANT_HORIZONS\nconst float on = 1.0;\n#endif\n\
+                   #if DH_BLOCK_GRASS == 13 && DH_BLOCK_UNKNOWN == 0 && DH_BLOCK_ILLUMINATED == 15 \\\n\
+                   && DH_BLOCK_WATER == 12 && DH_BLOCK_AIR == 14\nconst float ids = 2.0;\n#endif\n\
+                   void main() { c = vec4(on, ids, 0.0, 1.0); }\n";
+        let mut m = Macros::standard();
+        assert!(!m.is_defined("DISTANT_HORIZONS"));
+        assert!(
+            translates(fsh, &m).is_err(),
+            "`on` is declared only with the far view"
+        );
+        m.define_distant_horizons();
+        assert!(m.is_defined("DISTANT_HORIZONS"));
+        assert_eq!(m.get("DH_BLOCK_GRASS"), Some("13"));
+        translates(fsh, &m).unwrap();
+        // `shaders.properties` is parsed with the same macros.
+        let text = "#ifdef DISTANT_HORIZONS\nfar = yes\n#else\nfar = no\n#endif\n";
+        assert_eq!(crate::Properties::parse(text, &m).get("far"), Some("yes"));
+        assert_eq!(
+            crate::Properties::parse(text, &Macros::standard()).get("far"),
+            Some("no")
+        );
     }
 
     /// A required feature Horizon has loads without a note, one it lacks gets a note, whatever the

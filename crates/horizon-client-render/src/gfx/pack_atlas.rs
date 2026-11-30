@@ -762,6 +762,133 @@ pub fn game_terrain(
     }
 }
 
+/// GLSL, in any terrain program's vertex stage: the vertex is one of a far LOD tile. A far tile's
+/// instance has the UV step 1/32 (`TILED_UV_STEPS`), a near section's 1/32768 (`UV_STEPS`), so
+/// anything above 1/1024 is a tile (the same test `solid` makes).
+pub(crate) const FAR_TILE: &str = "(hz_uv_scale > (1.0 / 1024.0))";
+
+/// A perspective projection's last row is `(0, 0, -1, 0)`: its `[3][3]` is 0. The shadow
+/// camera's is not: an orthographic projection's is 1 and a perspective one's (`shadowMapFov`,
+/// with its eye offset) is the eye's distance. `hz_ProjectionMatrix` is what the translator
+/// sets from the program's own camera (the frame's, `dhProjection`, or the shadow's) before
+/// `after` runs, so this tells the shadow pass from the others in the terrain inputs the shadow
+/// programs share with the main pass.
+const MAIN_PASS: &str = "hz_ProjectionMatrix[3][3] == 0.0";
+
+/// Appended to a program's `after`: in the main pass the vertex lands outside the clip volume
+/// (as `game_terrain`'s parts do), so the program draws no far tile. The shadow pass keeps them
+/// (the far tiles cast shadows through the normal shadow programs; `dh_shadow` is not drawn).
+fn drop_far(inputs: &mut horizon_shaders::GbuffersInputs) {
+    inputs.after.push_str(&format!(
+        "    if ({FAR_TILE} && {MAIN_PASS}) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
+    ));
+}
+
+/// As `drop_far`, for the far programs: no near section's vertex.
+fn drop_near(inputs: &mut horizon_shaders::GbuffersInputs) {
+    inputs.after.push_str(&format!(
+        "    if (!{FAR_TILE}) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
+    ));
+}
+
+// `DH_BLOCK_*` (spec 2.7): the ids a far program's `dhMaterialId` takes.
+const DH_BLOCK_UNKNOWN: u32 = 0;
+const DH_BLOCK_LAVA: u32 = 6;
+const DH_BLOCK_WATER: u32 = 12;
+const DH_BLOCK_GRASS: u32 = 13;
+
+/// GLSL: the far tile vertex's `dhMaterialId` (an `int`). Far tiles carry no block, so the id is
+/// read from what they do carry: the sprite layer of water and of lava (`water`, `lava`: the
+/// layers of the still and flowing sprites; far tiles use the still ones), else grass for a green
+/// tint (green above red and blue) on a face pointing up, else `DH_BLOCK_UNKNOWN`. A guess for
+/// everything else: the tiles hold no more of the block than that.
+fn far_material(water: &[u16], lava: &[u16]) -> String {
+    let layers = |layers: &[u16]| {
+        layers
+            .iter()
+            .map(|l| format!("(hz_v_layer & 32767u) == {l}u"))
+            .collect::<Vec<_>>()
+            .join(" || ")
+    };
+    let mut expr = String::new();
+    for (layers, id) in [
+        (layers(water), DH_BLOCK_WATER),
+        (layers(lava), DH_BLOCK_LAVA),
+    ] {
+        if !layers.is_empty() {
+            expr.push_str(&format!("({layers}) ? {id} : "));
+        }
+    }
+    expr.push_str(&format!(
+        "(hz_v_color.g > hz_v_color.r && hz_v_color.g > hz_v_color.b && hz_Normal.y > 0.5) ? \
+         {DH_BLOCK_GRASS} : {DH_BLOCK_UNKNOWN}"
+    ));
+    expr
+}
+
+/// GLSL, in a far program's vertex stage: the vertex colour times its sprite layer's average
+/// colour, from the terrain tables (`pack_post::terrain_tables`: header, rects, two ids per
+/// state, then one colour per layer). A layer past the table keeps its colour.
+const FAR_COLOUR: &str = "    uint hz_cw = 2u + uint(hz_tables[0]) + 2u * uint(hz_tables[1]) + hz_layer;\n    \
+     if (hz_cw < uint(hz_tables.length())) {\n        \
+     uint hz_avg = uint(hz_tables[hz_cw]);\n        \
+     hz_Color.rgb *= vec3(float(hz_avg & 255u), float((hz_avg >> 8u) & 255u), float((hz_avg >> 16u) & 255u)) * (1.0 / 255.0);\n    \
+     }\n";
+
+/// The far terrain's inputs from the game's `terrain` ones (not yet cut of far tiles): for
+/// `dh_*` programs, with only far tiles' vertices and their `dhMaterialId`; for the terrain
+/// programs drawing far terrain (spec 2.7 rule 2), with only far tiles' vertices.
+pub fn far_inputs(
+    terrain: &horizon_shaders::GbuffersInputs,
+    water: &[u16],
+    lava: &[u16],
+) -> horizon_shaders::FarInputs {
+    let mut fallback = terrain.clone();
+    drop_near(&mut fallback);
+    let mut dh = fallback.clone();
+    dh.attributes
+        .push(("dhMaterialId".to_owned(), far_material(water, lava)));
+    // Far programs get no texture coordinate (spec 2.7's inputs): a pack that samples the atlas
+    // anyway reads the centre of the tile's sprite, not the tile's repeat across many blocks
+    // (which lands on other sprites: Sildur's drew a far quilt of random blocks with holes).
+    dh.body
+        .push_str("    hz_MultiTexCoord0 = vec4((hz_cell + hz_mid) * hz_scale, 0.0, 1.0);\n");
+    // Far programs read white (`pack_post`'s far atlas rule), so the colour carries the block's:
+    // its sprite's average colour (`sprite_colours`, past the ids in the terrain tables) times
+    // the tint the tile already has. Red canyon rock reads red, not the tint's pale grey. Only
+    // flat draws have the tables; others keep the tint alone.
+    if terrain.declarations.contains("hz_tables[]") {
+        dh.body.push_str(FAR_COLOUR);
+    }
+    horizon_shaders::FarInputs { dh, fallback }
+}
+
+/// `inputs` as the game draws terrain with a pack: unchanged with `far` off. With it on, no near
+/// terrain program draws a far tile (`drop_far` on the terrain, its parts, its one-pass form and
+/// the geometry stage's), and `far` has what draws the tiles instead.
+pub fn with_far(
+    mut inputs: horizon_shaders::GameInputs,
+    far: bool,
+    water: &[u16],
+    lava: &[u16],
+) -> horizon_shaders::GameInputs {
+    if !far {
+        return inputs;
+    }
+    inputs.far = inputs
+        .terrain
+        .as_ref()
+        .map(|terrain| far_inputs(terrain, water, lava));
+    let near = inputs
+        .terrain
+        .iter_mut()
+        .chain(inputs.terrain_one_pass.iter_mut())
+        .chain(inputs.terrain_parts.iter_mut().flatten())
+        .chain(inputs.terrain_geometry.iter_mut().map(|g| &mut g.inputs));
+    near.for_each(drop_far);
+    inputs
+}
+
 impl PackAtlas {
     /// The vertex inputs of a gbuffers program drawing terrain (`TerrainVertex`, terrain.wgsl's
     /// `vs_terrain` or, for `flat` draws, `vs_terrain_flat`), in atlas coordinates.
@@ -927,6 +1054,10 @@ impl PackAtlas {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pack_atlas/far_test.rs"]
+mod far_test;
 
 #[cfg(test)]
 #[path = "pack_atlas/fade_test.rs"]
