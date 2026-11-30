@@ -8,7 +8,7 @@ pub mod engine;
 pub mod meteors;
 pub mod settings;
 
-pub use engine::{OreCtx, OreEngine, RichnessFn};
+pub use engine::{OreCtx, OreEngine, RichnessFn, shape_weight};
 pub use settings::{
     Background, MeteorKind, MeteorSettings, ORE_GEN_VERSION, OreEntry, OreGenSettings, RangeMode,
     RichMode, RichZone, Shape,

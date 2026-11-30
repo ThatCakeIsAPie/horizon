@@ -16,15 +16,14 @@
 //! * Earth: `ore_gen`; none means ores are off, and the page is the one switch.
 //!   Turning it on fills [`OreGenSettings::earth_defaults`].
 //!
-//! The size spline of the meteors is edited as one row of sliders a point, not
-//! a drag-the-curve editor.
+//! Tier 1's shape and the meteors' size spline are drag curves ([`curve`]).
 use super::{
-    Builder, Item, Mapping, State, Target, WIDTH, block_name, button, disabled, int, labelled,
-    number, number_shown, on_off, show, toggle, tr,
+    Builder, Item, Mapping, State, Target, WIDTH, block_name, button, curve, disabled, int,
+    labelled, number, number_shown, on_off, show, toggle, tr,
 };
 use crate::cubic_settings::CubicKind;
 use horizon_world::cubic::custom::CustomGeneratorSettings;
-use horizon_world::cubic::custom::settings::{BlockStateDesc, UserFunctionPoint};
+use horizon_world::cubic::custom::settings::{BlockStateDesc, UserFunction, UserFunctionPoint};
 use horizon_world::cubic::ores::{
     Background, MeteorKind, MeteorSettings, OreEntry, OreGenSettings, RangeMode, RichMode,
     RichZone, Shape,
@@ -312,19 +311,96 @@ fn next_mode(mode: RichMode) -> RichMode {
         RichMode::Noise => RichMode::StaticHeight,
     }
 }
-fn shape_key(shape: Shape) -> &'static str {
-    match shape {
-        Shape::Flat => "shape.flat",
-        Shape::Triangle => "shape.triangle",
-        Shape::Bell => "shape.bell",
+/// The X range the shape curve of a band `min..max` shows: the band, its
+/// open ends at the track's.
+fn shown_band(min: f64, max: f64, track: (i32, i32)) -> (f64, f64) {
+    let lo = if min.is_finite() { min } else { f64::from(track.0) };
+    let hi = if max.is_finite() { max } else { f64::from(track.1) };
+    if hi > lo { (lo, hi) } else { (lo, lo + 1.0) }
+}
+
+/// The points the shape curve shows for a zone: its own curve, or its shape
+/// drawn as one (a flat line, a triangle's corners, a bell sampled).
+fn shape_points(r: &RichZone, lo: f64, hi: f64) -> curve::Points {
+    match r.shape {
+        Shape::Curve => {
+            if let Some(c) = &r.curve
+                && !c.0.is_empty()
+            {
+                return curve::tidy(c.0.iter().map(|p| (p.y, p.v)).collect());
+            }
+            vec![(lo, 1.0), (hi, 1.0)]
+        }
+        Shape::Flat => vec![(lo, 1.0), (hi, 1.0)],
+        Shape::Triangle => {
+            let mid = r.peak.filter(|p| p.is_finite()).unwrap_or((lo + hi) / 2.0).clamp(lo, hi);
+            [lo, mid, hi]
+                .into_iter()
+                .map(|y| (y, horizon_world::cubic::ores::shape_weight(r, y)))
+                .collect()
+        }
+        Shape::Bell => {
+            // Every 1/2 standard deviation (a repeating bell: 4 points a
+            // repeat), at most 48 points.
+            let spread = r.spread.filter(|s| *s > 0.0).unwrap_or((hi - lo) / 6.0).max(1.0);
+            let step = if r.repeat > 0.0 {
+                (r.repeat / 4.0).min(spread / 2.0)
+            } else {
+                spread / 2.0
+            }
+            .max((hi - lo) / 47.0);
+            let mut out = Vec::new();
+            let mut y = lo;
+            while y < hi {
+                out.push((y, horizon_world::cubic::ores::shape_weight(r, y)));
+                y += step;
+            }
+            out.push((hi, horizon_world::cubic::ores::shape_weight(r, hi)));
+            out
+        }
     }
 }
-fn next_shape(shape: Shape) -> Shape {
-    match shape {
-        Shape::Flat => Shape::Triangle,
-        Shape::Triangle => Shape::Bell,
-        Shape::Bell => Shape::Flat,
-    }
+
+/// Tier 1's shape as a drag curve over the band. Dragging makes the zone's
+/// shape its curve; Reset puts the default ore's shape back.
+fn shape_curve(b: &mut Builder, i: usize, r: &RichZone, track: (i32, i32), off: bool) {
+    let (lo, hi) = shown_band(r.min, r.max, track);
+    let c = curve::Curve::new(
+        label("shape"),
+        shape_points(r, lo, hi),
+        Mapping::Linear { min: lo, max: hi },
+        Mapping::Linear { min: 0.0, max: 1.0 },
+        move |st, pts| {
+            edit_ore(st, i, |o| {
+                o.rich.shape = Shape::Curve;
+                o.rich.curve = Some(UserFunction::new(&pts));
+            });
+        },
+    )
+    .steps(1.0, 0.01)
+    .shown(|y, v| format!("{}, {}%", show(y), show((v * 100.0).round())));
+    let reset = move |st: &mut State| {
+        let earth = st.kind == CubicKind::Earth;
+        edit_ore(st, i, |o| {
+            let defaults = if earth {
+                OreGenSettings::earth_defaults()
+            } else {
+                OreGenSettings::custom_defaults()
+            };
+            let d = defaults
+                .ores
+                .iter()
+                .find(|d| d.blockstate.name == o.blockstate.name && d.rich.mode == o.rich.mode)
+                .map(|d| d.rich.clone())
+                .unwrap_or_default();
+            o.rich.shape = d.shape;
+            o.rich.peak = d.peak;
+            o.rich.spread = d.spread;
+            o.rich.repeat = d.repeat;
+            o.rich.curve = d.curve;
+        });
+    };
+    b.curve(c, Some(Box::new(reset)), !off);
 }
 fn range_key(range: RangeMode) -> &'static str {
     match range {
@@ -430,26 +506,16 @@ fn ore_rows(b: &mut Builder, i: usize, e: &OreEntry, count: usize) {
 fn tier_one(b: &mut Builder, i: usize, r: &RichZone) {
     let off = !r.enabled;
     let mode = r.mode;
-    let shape = r.shape;
-    b.row(vec![
-        disabled(
-            button(labelled(&key("mode"), label(mode_key(mode))), move |st| {
-                edit_ore(st, i, |o| {
-                    o.rich.mode = next_mode(mode);
-                    o.rich.min = f64::NEG_INFINITY;
-                    o.rich.max = f64::INFINITY;
-                });
-            }),
-            off,
-        ),
-        disabled(
-            button(
-                labelled(&key("shape"), label(shape_key(shape))),
-                move |st| edit_ore(st, i, |o| o.rich.shape = next_shape(shape)),
-            ),
-            off,
-        ),
-    ]);
+    b.row(vec![disabled(
+        button(labelled(&key("mode"), label(mode_key(mode))), move |st| {
+            edit_ore(st, i, |o| {
+                o.rich.mode = next_mode(mode);
+                o.rich.min = f64::NEG_INFINITY;
+                o.rich.max = f64::INFINITY;
+            });
+        }),
+        off,
+    )]);
     match mode {
         RichMode::StaticHeight | RichMode::BelowGround => {
             let (track, low, high) = if mode == RichMode::StaticHeight {
@@ -477,6 +543,7 @@ fn tier_one(b: &mut Builder, i: usize, r: &RichZone) {
                     off,
                 ),
             ]);
+            shape_curve(b, i, r, track, off);
         }
         RichMode::Noise => {
             b.row(vec![
@@ -694,111 +761,41 @@ fn meteor_rows(b: &mut Builder, m: &MeteorSettings) {
     kind_rows(b, m, off);
 }
 
-/// The size spline: a row a point (its diameter, its weight and a delete),
-/// then Add point and the floor. A point's diameter stops at its neighbours',
-/// so the points stay sorted while one is dragged.
+/// The size spline as a drag curve (relative chance by diameter), then its
+/// floor.
 fn spline_rows(b: &mut Builder, m: &MeteorSettings, off: bool) {
-    b.heading(label("meteor.spline"));
-    let points = &m.size_curve.0;
-    let count = points.len();
-    for (p, point) in points.iter().enumerate() {
-        b.sized(
-            vec![
-                (
-                    138.0,
-                    disabled(
-                        number(
-                            &key("meteor.size"),
-                            Mapping::Int {
-                                min: DIAMETER.0,
-                                max: DIAMETER.1,
-                            },
-                            point.y,
-                            move |st, v| {
-                                edit_meteors(st, |m| {
-                                    let pts = &mut m.size_curve.0;
-                                    let below =
-                                        p.checked_sub(1).and_then(|n| pts.get(n)).map(|q| q.y);
-                                    let above = pts.get(p + 1).map(|q| q.y);
-                                    let mut y = v;
-                                    if let Some(a) = above {
-                                        y = y.min(a);
-                                    }
-                                    if let Some(l) = below {
-                                        y = y.max(l);
-                                    }
-                                    if let Some(q) = pts.get_mut(p) {
-                                        q.y = y;
-                                    }
-                                });
-                            },
-                        ),
-                        off,
-                    ),
-                ),
-                (
-                    138.0,
-                    disabled(
-                        number(
-                            &key("meteor.weight"),
-                            Mapping::Linear { min: 0.0, max: 1.0 },
-                            point.v,
-                            move |st, v| {
-                                edit_meteors(st, |m| {
-                                    if let Some(q) = m.size_curve.0.get_mut(p) {
-                                        q.v = hundredths(v);
-                                    }
-                                });
-                            },
-                        ),
-                        off,
-                    ),
-                ),
-                (
-                    24.0,
-                    disabled(
-                        button("x".into(), move |st| {
-                            edit_meteors(st, |m| {
-                                if p < m.size_curve.0.len() {
-                                    m.size_curve.0.remove(p);
-                                }
-                            });
-                        }),
-                        off || count <= 1,
-                    ),
-                ),
-            ],
-            5.0,
-        );
-    }
-    b.row(vec![
-        disabled(
-            button(tr("horizon.cubic.point.add"), |st| {
-                edit_meteors(st, |m| {
-                    let last = m.size_curve.0.last().copied().unwrap_or(UserFunctionPoint {
-                        y: f64::from(DIAMETER.0),
-                        v: 0.5,
-                    });
-                    m.size_curve.0.push(UserFunctionPoint {
-                        y: (last.y + 3.0).min(f64::from(DIAMETER.1)).max(last.y),
-                        v: last.v,
-                    });
-                    m.size_curve.0.sort_by(|a, b| a.y.total_cmp(&b.y));
-                });
-            }),
-            off,
+    let points = curve::tidy(m.size_curve.0.iter().map(|p| (p.y, p.v)).collect());
+    let c = curve::Curve::new(
+        label("meteor.spline"),
+        points,
+        Mapping::Linear {
+            min: f64::from(DIAMETER.0),
+            max: f64::from(DIAMETER.1),
+        },
+        Mapping::Linear { min: 0.0, max: 1.0 },
+        |st, pts| {
+            edit_meteors(st, |m| {
+                m.size_curve.0 = pts.iter().map(|&(y, v)| UserFunctionPoint { y, v }).collect();
+            });
+        },
+    )
+    .steps(1.0, 0.01)
+    .extended()
+    .shown(|d, v| format!("{} m, {}%", show(d), show((v * 100.0).round())));
+    let reset = |st: &mut State| {
+        edit_meteors(st, |m| m.size_curve = MeteorSettings::default().size_curve);
+    };
+    b.curve(c, Some(Box::new(reset)), !off);
+    b.row(vec![disabled(
+        number_shown(
+            &key("meteor.floor"),
+            Mapping::Cubic { max: 1.0 },
+            m.size_floor,
+            show(hundredths(m.size_floor)),
+            |st, v| edit_meteors(st, |m| m.size_floor = hundredths(v)),
         ),
-        disabled(
-            number_shown(
-                &key("meteor.floor"),
-                Mapping::Cubic { max: 1.0 },
-                m.size_floor,
-                show(hundredths(m.size_floor)),
-                |st, v| edit_meteors(st, |m| m.size_floor = hundredths(v)),
-            ),
-            off,
-        ),
-    ]);
+        off,
+    )]);
 }
 
 fn ore_name(short: &str) -> String {

@@ -231,6 +231,68 @@ fn a_triangle_is_densest_at_its_peak() {
 }
 
 #[test]
+fn a_curve_through_a_triangles_corners_places_the_same_ores() {
+    // The triangle as a drag curve (its three corners) weighs every Y the
+    // same, so the same draws place the same blocks: a sample-compare of the
+    // curve against the old shape.
+    let mut tri = entry("coal_ore", 8, 0.0, 64.0, 20.0);
+    tri.rich.shape = Shape::Triangle;
+    let mut cur = tri.clone();
+    cur.rich.shape = Shape::Curve;
+    cur.rich.curve = Some(crate::cubic::custom::settings::UserFunction::new(&[
+        (0.0, 0.0),
+        (32.0, 1.0),
+        (64.0, 0.0),
+    ]));
+    for y in [0.0, 5.0, 31.5, 32.0, 50.0, 64.0] {
+        assert!((shape_weight(&tri.rich, y) - shape_weight(&cur.rich, y)).abs() < 1e-12);
+    }
+    let columns: Vec<(i32, i32)> = (0..8).map(|i| (i * 3, -i)).collect();
+    let cubes = column_cubes(-1..6, &columns);
+    let a = scan(&engine(vec![tri]), &cubes);
+    let b = scan(&engine(vec![cur]), &cubes);
+    assert!(a.len() > 60);
+    assert_eq!(a, b);
+}
+
+#[test]
+fn a_dragged_curve_moves_the_ores() {
+    // All the weight high in the band: the ores follow it.
+    let mut z = entry("coal_ore", 8, 0.0, 64.0, 20.0);
+    z.rich.shape = Shape::Curve;
+    z.rich.curve = Some(crate::cubic::custom::settings::UserFunction::new(&[
+        (0.0, 0.0),
+        (40.0, 0.0),
+        (56.0, 1.0),
+    ]));
+    let e = engine(vec![z]);
+    let columns: Vec<(i32, i32)> = (0..8).map(|i| (i * 3, -i)).collect();
+    let low = scan(&e, &column_cubes(0..2, &columns)).len(); // positions 8..=39
+    let high = scan(&e, &column_cubes(3..4, &columns)).len(); // 56..=64
+    assert!(high > 20 && low < high / 4, "{low} vs {high}");
+}
+
+#[test]
+fn a_curve_survives_the_settings_json() {
+    let mut z = entry("coal_ore", 8, -16.0, 64.0, 4.0);
+    z.rich.shape = Shape::Curve;
+    z.rich.curve = Some(crate::cubic::custom::settings::UserFunction::new(&[
+        (-16.0, 0.25),
+        (10.0, 1.0),
+        (64.0, 0.5),
+    ]));
+    let s = settings(vec![z]);
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.contains("\"curve\""), "{json}");
+    let back: OreGenSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, s);
+    back.validate().unwrap();
+    // A zone without a curve writes none.
+    let plain = serde_json::to_string(&settings(vec![entry("coal_ore", 8, 0.0, 1.0, 1.0)])).unwrap();
+    assert!(!plain.contains("\"curve\""));
+}
+
+#[test]
 fn a_below_ground_band_follows_a_high_and_a_low_ground() {
     let mut z = entry("coal_ore", 8, 10.0, 30.0, 8.0);
     z.rich.mode = RichMode::BelowGround;

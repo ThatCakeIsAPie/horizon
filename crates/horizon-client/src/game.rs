@@ -9882,6 +9882,25 @@ impl Game<'_> {
                         title.release_field();
                     }
                 }
+                // A right press deletes a point of a Customize screen curve.
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } if self.title_input_active()
+                    && self.screen != Screen::Options
+                    && self.title.as_ref().is_some_and(|t| t.on_cubic_customize()) =>
+                {
+                    let size = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| [r.config.width, r.config.height])
+                        .unwrap_or([1, 1]);
+                    let b = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+                    if let Some(title) = &mut self.title {
+                        title.right_click(self.cursor.0, self.cursor.1, (b.width, b.height));
+                    }
+                }
                 WindowEvent::MouseInput {
                     state,
                     button: MouseButton::Left,

@@ -36,6 +36,7 @@ use horizon_core::position::SectionPos;
 use horizon_core::random::XoroshiroRandom;
 
 use super::settings::{OreEntry, OreGenSettings, RangeMode, RichMode, Shape};
+use crate::cubic::custom::settings::UserFunction;
 use crate::cubic::custom::populate::{CubeWorld, VeinEnv, VeinSpec, Window, bell_cyclic, try_vein};
 use crate::cubic::custom::rng::{JRandom, coords_seed_random};
 use crate::registry::BlockRegistry;
@@ -84,6 +85,8 @@ struct Rich {
     repeat: f64,
     noise: Option<Noise>,
     threshold: f64,
+    /// The `Curve` shape's points.
+    curve: Option<UserFunction>,
 }
 
 struct Noise {
@@ -395,6 +398,10 @@ impl Rich {
                     rising.clamp(0.0, 1.0)
                 }
             }
+            Shape::Curve => self
+                .curve
+                .as_ref()
+                .map_or(1.0, |c| c.get_clamped(v).clamp(0.0, 1.0)),
             Shape::Bell => {
                 if self.repeat > 0.0 {
                     bell_cyclic(v, self.peak, self.spread, self.repeat)
@@ -442,6 +449,7 @@ impl Entry {
             repeat: r.repeat,
             noise,
             threshold: r.noise_threshold,
+            curve: r.curve.clone().filter(|c| !c.0.is_empty()),
         });
         let b = &o.background;
         let background = (b.enabled && b.rate > 0.0).then_some(Background {
@@ -507,6 +515,28 @@ fn band_defaults(min: f64, max: f64, peak: Option<f64>, spread: Option<f64>) -> 
         peak.filter(|p| !p.is_nan()).unwrap_or(mid),
         spread.filter(|s| *s > 0.0).unwrap_or(sixth),
     )
+}
+
+/// The zone's shape (0 to 1) at `v`, a Y or a depth inside its band, as
+/// tier 1 weighs a vein there (the editor draws a shape that is not a curve
+/// yet from it).
+pub fn shape_weight(r: &super::settings::RichZone, v: f64) -> f64 {
+    let (peak, spread) = band_defaults(r.min, r.max, r.peak, r.spread);
+    Rich {
+        mode: r.mode,
+        shape: r.shape,
+        min: r.min,
+        max: r.max,
+        intensity: r.intensity,
+        probability: r.probability,
+        peak,
+        spread,
+        repeat: r.repeat,
+        noise: None,
+        threshold: r.noise_threshold,
+        curve: r.curve.clone(),
+    }
+    .shape_at(v)
 }
 
 /// `floor(n)` tries, plus one with the chance of the fraction (a draw from
