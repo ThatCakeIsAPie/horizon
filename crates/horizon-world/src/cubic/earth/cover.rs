@@ -27,6 +27,13 @@ pub const MOSS_MIX: [(MossTop, u16); 5] = [
     (MossTop::CoarseDirt, 80),
 ];
 
+/// The top a far voxel of moss and lichen ground shows from [`MOSS_FAR_FROM_STEP`]: one voxel stands for many
+/// columns, so it is the mix's main block (the largest share of [`MOSS_MIX`]), not one column's pick, which
+/// drew tundra as green, grey and brown noise from high up.
+pub const MOSS_FAR: MossTop = MossTop::Moss;
+/// The voxel width from which a far voxel of moss and lichen ground is [`MOSS_FAR`].
+pub const MOSS_FAR_FROM_STEP: i32 = 16;
+
 /// The salt of the moss column hash.
 const MOSS_SALT: u64 = 0x4055;
 

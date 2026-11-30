@@ -464,6 +464,18 @@ pub const FAR_VISIBILITY: f32 = 200_000.0;
 pub const FAR_SCALE_HEIGHT: f32 = 8_000.0;
 /// How much of the air's haze is mixed in (1 all of it).
 pub const FAR_ATMOSPHERE_STRENGTH: f32 = 1.0;
+/// The radius, in blocks, of the planet whose horizon the far view's air fades the ground into from high up
+/// (`limb_fade`): Earth's at 1 block = 1 m. terrain.wgsl's `LIMB_RADIUS`.
+pub const FAR_PLANET_RADIUS: f32 = 6_371_000.0;
+/// The limb haze comes in between these eye heights over sea level (blocks): none at or under the first (the
+/// air's own haze hides the distance from there), whole from the second. terrain.wgsl's `LIMB_FROM_HEIGHT`
+/// and `LIMB_FULL_HEIGHT`.
+pub const FAR_LIMB_FROM_HEIGHT: f32 = 20_000.0;
+pub const FAR_LIMB_FULL_HEIGHT: f32 = 100_000.0;
+/// The limb haze starts at this many times the horizon's distance along the ground and is whole at
+/// [`FAR_LIMB_END`] times it. terrain.wgsl's `LIMB_START` and `LIMB_END`.
+pub const FAR_LIMB_START: f32 = 0.8;
+pub const FAR_LIMB_END: f32 = 1.4;
 /// Heights below this many scale heights under sea level have its density (`atmosphere_fade`):
 /// the exponential stays finite in the deepest cave.
 const ATMOSPHERE_FLOOR: f32 = -4.0;
@@ -560,7 +572,32 @@ pub fn atmosphere_fade(air: [f32; 4], distance: f32, rel_height: f32) -> f32 {
         (-(eye + 0.5 * rise).max(ATMOSPHERE_FLOOR)).exp()
     };
     let depth = (k * distance * density).clamp(0.0, ATMOSPHERE_MAX_DEPTH);
-    ((1.0 - (-depth).exp()) * strength).clamp(0.0, 1.0)
+    let air = 1.0 - (-depth).exp();
+    ((1.0 - (1.0 - air) * (1.0 - limb_fade(height, distance, rel_height))) * strength)
+        .clamp(0.0, 1.0)
+}
+/// GLSL's and WGSL's `smoothstep`.
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+/// terrain.wgsl's `atmosphere_limb`: the planet's limb. From an eye `height` blocks over sea level, the share
+/// of the fog colour over a point `distance` away and `rel_height` above the eye for being past the horizon of
+/// a round planet: the air above a flat world is too thin, seen from high up, to hide where the ground ends
+/// (from 6e6 blocks up the edge of the world was a hard line against the sky). Ground farther along the
+/// ground than [`FAR_LIMB_START`] times the horizon's distance, `sqrt(h (2 R + h))`, starts to melt into the
+/// sky and is gone at [`FAR_LIMB_END`] times it. Nothing straight down at any height, and nothing from under
+/// [`FAR_LIMB_FROM_HEIGHT`].
+pub fn limb_fade(height: f32, distance: f32, rel_height: f32) -> f32 {
+    let high = smoothstep(FAR_LIMB_FROM_HEIGHT, FAR_LIMB_FULL_HEIGHT, height);
+    if high <= 0.0 {
+        return 0.0;
+    }
+    let horizon = (height * (2.0 * FAR_PLANET_RADIUS + height)).sqrt();
+    let ground = (distance * distance - rel_height * rel_height)
+        .max(0.0)
+        .sqrt();
+    high * smoothstep(FAR_LIMB_START * horizon, FAR_LIMB_END * horizon, ground)
 }
 
 /// What `AtmosphericFogEnvironment.updateRainFogState` eases the rain fog toward: the rain, where
@@ -902,7 +939,7 @@ mod tests {
         let space = air.uniform(1e7, true);
         let down = (1e7 - FAR_SEA_LEVEL) as f32;
         assert!(atmosphere_fade(space, down, -down) < 0.3);
-        assert!(atmosphere_fade(space, 2.0 * down, -down) < 0.3);
+        assert!(atmosphere_fade(space, 1.25 * down, -down) < 0.3);
         // Up from the ground, the air thins: less haze than along the ground.
         assert!(atmosphere_fade(ground, 1e5, 5e4) < level(1e5));
         for eye in [0.0, 63.0, 2000.0, 1e5, 1e7, -2000.0] {
@@ -923,6 +960,53 @@ mod tests {
         let near = atmosphere_fade(ground, 1e5, 79.0);
         let far = atmosphere_fade(ground, 1e5, 81.0);
         assert!((near - far).abs() < 1e-3, "{near} {far}");
+    }
+    /// From high up (Lyle's 6.2e6 blocks over Europe, and 1e5 and 1e6): the ground under the eye and out to
+    /// well over the eye's height away stays clearly visible, the haze grows toward the horizon, and ground
+    /// past the horizon a round planet would have is gone into the sky's colour. From the ground the limb
+    /// adds nothing.
+    #[test]
+    fn from_high_up_the_ground_is_clear_and_the_horizon_melts_into_the_sky() {
+        let air = Atmosphere::default();
+        for eye in [1e5_f64, 1e6, 6_185_189.0] {
+            let u = air.uniform(eye, true);
+            let h = (eye - FAR_SEA_LEVEL) as f32;
+            // A point on the ground `ground` blocks from the spot under the eye.
+            let at = |ground: f32| atmosphere_fade(u, (ground * ground + h * h).sqrt(), -h);
+            let nadir = at(0.0);
+            assert!(nadir > 0.02 && nadir < 0.15, "{eye}: nadir {nadir}");
+            let horizon = (h * (2.0 * FAR_PLANET_RADIUS + h)).sqrt();
+            // Half way to the horizon: still mostly ground.
+            assert!(at(0.5 * horizon) < 0.6, "{eye}: {}", at(0.5 * horizon));
+            // Past the limb's end: sky.
+            assert!(at(FAR_LIMB_END * horizon) > 0.99, "{eye}");
+            assert!(at(3.0 * horizon) > 0.99, "{eye}");
+            // It only grows with the distance along the ground.
+            let mut last = 0.0;
+            for i in 0..=60 {
+                let f = at(horizon * i as f32 / 20.0);
+                assert!(f >= last - 1e-6 && f.is_finite(), "{eye} {i}: {f} < {last}");
+                last = f;
+            }
+        }
+        // Lyle's view: 6.2e6 up, looking 33 degrees off straight down at Europe: thin haze, the ground
+        // reads clearly; the world's edge 1.5e7 blocks north is sky.
+        let h = 6_185_189.0_f32;
+        let u = air.uniform(f64::from(h) + FAR_SEA_LEVEL, true);
+        let europe = atmosphere_fade(u, h / 33f32.to_radians().cos(), -h);
+        assert!(europe > 0.05 && europe < 0.25, "{europe}");
+        let edge = atmosphere_fade(u, (1.5e7_f32 * 1.5e7 + h * h).sqrt(), -h);
+        assert!(edge > 0.95, "{edge}");
+        // The limb alone: nothing straight down from any height, nothing from low down.
+        for height in [1e5, 1e6, 6e6, 3e7] {
+            assert_eq!(limb_fade(height, height, -height), 0.0);
+        }
+        for height in [-64.0, 63.0, 2000.0, FAR_LIMB_FROM_HEIGHT] {
+            assert_eq!(limb_fade(height, 1e7, -height), 0.0, "{height}");
+        }
+        assert!(limb_fade(FAR_LIMB_FULL_HEIGHT, 1e7, 0.0) > 0.99);
+        // Without a far view: nothing.
+        assert_eq!(atmosphere_fade(air.uniform(6e6, false), 2e7, -6e6), 0.0);
     }
     #[test]
     fn the_far_air_knobs() {

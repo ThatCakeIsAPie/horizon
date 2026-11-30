@@ -50,9 +50,105 @@ pub struct MovementRequest<'a> {
     pub candidate_budget: usize,
 }
 
+/// The most cells one movement's sweep is scanned as a whole. Past it the movement resolves one
+/// axis at a time ([`resolve_by_axis`]): a diagonal at extreme speed (the World Map's high-altitude
+/// flight, 10^5 blocks a tick) sweeps billions of cells, which froze the game for seconds a tick
+/// ("couldn't move") and then passed Java's int cursor domain and ended the game
+/// (`CollisionScanError::TooLarge`, Lyle's crash at Y 6.2 million).
+pub const WHOLE_SWEEP_CELLS: usize = 1 << 22;
+
+/// The longest single-axis piece [`resolve_by_axis`] scans at once.
+const AXIS_PIECE: f64 = 65_536.0;
+
 pub fn resolve_world_movement<W, E>(
     world: &mut W,
     request: MovementRequest<'_>,
+) -> Result<Vec3, CollisionScanError<E>>
+where
+    W: BlockCollisionWorld<Error = E> + EntityMovementWorld<Error = E>,
+{
+    let sweep = request
+        .bounds
+        .expand_towards(request.movement)
+        .expand_towards(Vec3::new(0.0, f64::from(request.max_step.max(0.0)), 0.0));
+    if request.movement.is_finite()
+        && scan_cells(sweep).is_none_or(|cells| cells > WHOLE_SWEEP_CELLS)
+    {
+        return resolve_by_axis(world, request);
+    }
+    resolve_whole(world, request, None)
+}
+
+/// A movement too big to scan as one box, resolved in `Entity.collideWithShapes`'s own axis order
+/// (Y, then the larger horizontal axis, then the other), each axis against the blocks its own
+/// sweep crosses. Shapes.collide on an axis only meets shapes in that axis's sweep, all inside the
+/// whole box, so a plain collision ends where vanilla's would; the step-up is tried per axis. An
+/// axis longer than [`AXIS_PIECE`] goes piece by piece and stops at the first piece that hits.
+fn resolve_by_axis<W, E>(
+    world: &mut W,
+    request: MovementRequest<'_>,
+) -> Result<Vec3, CollisionScanError<E>>
+where
+    W: BlockCollisionWorld<Error = E> + EntityMovementWorld<Error = E>,
+{
+    let movement = request.movement;
+    // The border is asked once, for the whole movement's sweep, as vanilla asks it: a piece's own
+    // sweep is shorter than the move, so `isInsideCloseToBorder` (measured from where the entity
+    // stands) would miss a border the whole move reaches, and a tick's 10^5-block flight passed it.
+    let sweep = request
+        .bounds
+        .expand_towards(movement)
+        .expand_towards(Vec3::new(0.0, f64::from(request.max_step.max(0.0)), 0.0));
+    let border = world
+        .movement_border(request.entity, sweep)
+        .map_err(CollisionScanError::World)?;
+    let mut bounds = request.bounds;
+    let mut on_ground = request.on_ground;
+    let mut done = Vec3::ZERO;
+    for axis in Axis::step_order(movement) {
+        let wanted = movement.component(axis);
+        let mut left = wanted;
+        while left != 0.0 {
+            let piece = left.clamp(-AXIS_PIECE, AXIS_PIECE);
+            let step = match axis {
+                Axis::X => Vec3::new(piece, 0.0, 0.0),
+                Axis::Y => Vec3::new(0.0, piece, 0.0),
+                Axis::Z => Vec3::new(0.0, 0.0, piece),
+            };
+            let resolved = resolve_whole(
+                world,
+                MovementRequest {
+                    entity: request.entity,
+                    context: request.context,
+                    bounds,
+                    movement: step,
+                    max_step: request.max_step,
+                    on_ground,
+                    candidate_budget: request.candidate_budget,
+                },
+                Some(border.as_ref()),
+            )?;
+            bounds = bounds.move_by(resolved);
+            done = done.add_vector(resolved);
+            if axis == Axis::Y && resolved.y != step.y && step.y < 0.0 {
+                // Landed: the horizontal axes may step up, as vanilla's onGround || below.
+                on_ground = true;
+            }
+            if resolved != step {
+                break;
+            }
+            left -= piece;
+        }
+    }
+    Ok(done)
+}
+
+/// `border`: `None` asks the world for the border of each query's own box (vanilla); `Some` is the
+/// border decided for a whole movement split into pieces.
+fn resolve_whole<W, E>(
+    world: &mut W,
+    request: MovementRequest<'_>,
+    border: Option<Option<&VoxelShape>>,
 ) -> Result<Vec3, CollisionScanError<E>>
 where
     W: BlockCollisionWorld<Error = E> + EntityMovementWorld<Error = E>,
@@ -93,11 +189,16 @@ where
                 shapes.reserve(needed - shapes.len());
             }
             shapes.extend_from_slice(&entities);
-            if let Some(border) = world
-                .movement_border(request.entity, bounds)
-                .map_err(CollisionScanError::World)?
-            {
-                shapes.push(border);
+            match border {
+                Some(decided) => shapes.extend(decided.cloned()),
+                None => {
+                    if let Some(border) = world
+                        .movement_border(request.entity, bounds)
+                        .map_err(CollisionScanError::World)?
+                    {
+                        shapes.push(border);
+                    }
+                }
             }
             for hit in
                 BlockCollisionScan::new(world, request.context, bounds, false, candidate_budget)?

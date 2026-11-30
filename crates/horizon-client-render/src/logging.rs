@@ -101,6 +101,37 @@ pub fn game_home() -> PathBuf {
     }
 }
 
+/// Where the game's `logs/` and `crash-reports/` go ([`log_home_for`]), set once at start.
+static LOG_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes [`log_home`] return `dir` for the rest of the run.
+pub fn set_log_home(dir: PathBuf) {
+    let _ = LOG_HOME.set(dir);
+}
+
+/// The folder holding this run's `logs/` and `crash-reports/`: what [`set_log_home`] chose, else
+/// the game home.
+pub fn log_home() -> PathBuf {
+    LOG_HOME.get().cloned().unwrap_or_else(game_home)
+}
+
+/// Where a game's log and crash reports go: its game folder (vanilla's `gameDir/logs` and
+/// `gameDir/crash-reports`) when the command line names one with `--game-dir` and no home is named
+/// (`--home`, `HORIZON_HOME`), so two games started from their own folders (desktop shortcuts) each
+/// keep their own log; else the home, where the launcher (which sets `HORIZON_HOME`) finds them.
+pub fn log_home_for(
+    home: &Path,
+    game_dir: &Path,
+    game_dir_named: bool,
+    home_named: bool,
+) -> PathBuf {
+    if game_dir_named && !home_named {
+        game_dir.to_path_buf()
+    } else {
+        home.to_path_buf()
+    }
+}
+
 /// `logs/` and `crash-reports/` of a game folder.
 pub fn logs_dir(home: &Path) -> PathBuf {
     home.join("logs")
@@ -768,6 +799,75 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_reaches_the_log_file_with_its_thread_and_stack() {
+        use log::Log;
+        use std::sync::Arc;
+        let dir =
+            std::env::temp_dir().join(format!("horizon-panic-log-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (out, receive) = mpsc::channel();
+        let writer = Writer {
+            file: Some(open_latest(&dir).unwrap().unwrap()),
+            dir: dir.clone(),
+            date: Local::now().date_naive(),
+        };
+        let handle = std::thread::spawn(move || writer.run(receive));
+        let logger = Arc::new(Logger {
+            out,
+            recent: Mutex::new(VecDeque::new()),
+            main_thread: "Render thread",
+            floods: Mutex::new(Floods::default()),
+        });
+        // The hook is the process's: it records only this test's thread, the rest go on as before.
+        let previous = Arc::new(std::panic::take_hook());
+        let hook_logger = logger.clone();
+        let hook_previous = previous.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().name() != Some("panic-log-probe") {
+                return hook_previous(info);
+            }
+            let text = crate::crash::panic_log_text(info, "client");
+            hook_logger.log(
+                &log::Record::builder()
+                    .args(format_args!("{text}"))
+                    .level(log::Level::Error)
+                    .target("horizon_client_render::crash")
+                    .build(),
+            );
+            hook_logger.flush();
+        }));
+        let probe = std::thread::Builder::new()
+            .name("panic-log-probe".into())
+            .spawn(|| panic!("the far arena ran out of room"))
+            .unwrap()
+            .join();
+        let _ = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| previous(info)));
+        assert!(probe.is_err());
+        drop(Arc::try_unwrap(logger).ok());
+        handle.join().unwrap();
+        let text = fs::read_to_string(dir.join("latest.log")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            text.contains("[panic-log-probe/ERROR]: Thread 'panic-log-probe' panicked at"),
+            "{text}"
+        );
+        assert!(text.contains("the far arena ran out of room"), "{text}");
+        assert!(text.contains("logging.rs"), "the stack names the panicking file: {text}");
+        assert!(text.contains("\n\tat "), "{text}");
+    }
+
+    #[test]
+    fn a_game_started_with_only_a_game_dir_logs_in_that_folder() {
+        let (home, game) = (Path::new("/h"), Path::new("/g"));
+        // Desktop shortcut: `--game-dir` alone.
+        assert_eq!(log_home_for(home, game, true, false), game);
+        // The launcher names the home (HORIZON_HOME): its log stays where it reads it.
+        assert_eq!(log_home_for(home, game, true, true), home);
+        assert_eq!(log_home_for(home, game, false, false), home);
+    }
+
+    #[test]
     fn native_mod_records_reach_the_file_with_their_targets() {
         use log::Log;
         let dir =
@@ -1016,5 +1116,18 @@ mod tests {
             dir.join("crash-2026-10-14_08.00.01-client.txt")
         );
         let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The desktop shortcuts start a game with only `--game-dir`: its log and crash reports
+    /// stay in that folder, so another installed game cannot overwrite them. A named home
+    /// (the launcher's `HORIZON_HOME`, `--home`) keeps them in the home.
+    #[test]
+    fn a_game_started_with_only_a_game_dir_logs_in_that_folder() {
+        let home = Path::new("/home/u/.local/share/horizon");
+        let game = Path::new("/home/u/Games/horizon-worldmap");
+        assert_eq!(log_home_for(home, game, true, false), game);
+        assert_eq!(log_home_for(home, game, true, true), home);
+        assert_eq!(log_home_for(home, game, false, false), home);
+        assert_eq!(log_home_for(home, game, false, true), home);
     }
 }
