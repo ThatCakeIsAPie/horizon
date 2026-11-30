@@ -167,6 +167,15 @@ impl Index {
     }
 
     fn touching(&self, min: [i32; 3], max: [i32; 3]) -> Vec<Arc<Sketch>> {
+        // A box wider than the index (a coarse node high up: millions of blocks, billions of
+        // cells) looks at the sketches themselves.
+        let cells = |a: i32, b: i32| i64::from(b.div_euclid(CELL)) - i64::from(a.div_euclid(CELL)) + 1;
+        if cells(min[0], max[0]) * cells(min[2], max[2]) > self.cells.len() as i64 {
+            return (self.sketches.values())
+                .filter(|s| s.touches(min, max))
+                .cloned()
+                .collect();
+        }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for cell in Self::cells_of(min, max) {
@@ -1283,6 +1292,19 @@ mod tests {
         let (node, changed) = overlay(node, &[sketch_at([0; 3], &ruin)], 0, Some(water));
         assert!(!changed);
         assert_eq!(node.get(3, 0, 0).state, BlockStateId(water));
+    }
+
+    /// A box of billions of cells (a high far node) is answered from the sketches at once.
+    #[test]
+    fn the_index_answers_a_box_wider_than_itself_from_its_sketches() {
+        let mut index = Index::default();
+        let sketch = sketch_at([300, 0, 300], &[([300, 0, 300], 7)]);
+        index.insert(Arc::try_unwrap(sketch).ok().unwrap());
+        let t = std::time::Instant::now();
+        let wide = index.touching([-(1 << 30), 0, -(1 << 30)], [1 << 30, 15, 1 << 30]);
+        assert_eq!(wide.len(), 1);
+        assert!(index.touching([1 << 20, 0, 1 << 20], [1 << 30, 15, 1 << 30]).is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
