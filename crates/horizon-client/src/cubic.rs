@@ -3861,6 +3861,7 @@ mod tests {
             g.generator.clone(),
             None,
             air,
+            None,
         )
         .expect("structures");
         // The first cell around the origin with trees.
@@ -3967,6 +3968,7 @@ mod tests {
             level.generation().generator.clone(),
             None,
             air,
+            None,
         )
         .expect("structures");
         let t = std::time::Instant::now();
