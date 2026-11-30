@@ -8,7 +8,7 @@
 //! map's centre first. Until a tile arrives, the nearest coarser tile that has stands in for it, cut to its part.
 use crate::earth_consent::Approved;
 use crate::earth_net::{self, HttpTileFetcher};
-use crate::hud::{HudAtlas, HudBatch, pictures::Picture};
+use crate::hud::{HudAtlas, HudBatch, pictures::Picture, rgba};
 use horizon_earth::projection::{LatLon, MAX_LATITUDE};
 use horizon_earth::source::{FetchError, LoadError, TileStore};
 use horizon_earth::spawn_map::{self as maps, MapView};
@@ -41,12 +41,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(15);
 /// How many zoom levels above the drawn tiles the coarse stand-ins are asked for first.
 const COARSE_STEPS: u8 = 3;
 
-/// The marker: dark outline and red middle (ARGB).
-const MARKER_EDGE: u32 = 0xFF000000;
-const MARKER: u32 = 0xFFE53935;
-/// The frame round the map and its background where no tile has arrived yet (ARGB).
-const FRAME: u32 = 0xFF8B8B8B;
-const EMPTY: u32 = 0xFF1C2A3A;
+/// The marker: dark outline and red middle.
+const MARKER_EDGE: u32 = rgba(0, 0, 0, 255);
+const MARKER: u32 = rgba(0xE5, 0x39, 0x35, 255);
+/// The frame round the map and its background where no tile has arrived yet.
+const FRAME: u32 = rgba(0x8B, 0x8B, 0x8B, 255);
+const EMPTY: u32 = rgba(0x1C, 0x2A, 0x3A, 255);
 
 /// The map's size on the page, GUI pixels.
 pub(super) fn size() -> (f64, f64) {
@@ -92,6 +92,7 @@ impl SpawnMap {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn view(&self) -> MapView {
         self.view.get()
     }

@@ -9,11 +9,11 @@
 //! shading.
 //!
 //! Mercator units run from 0 to 1 across the world: `x` from the west edge (-180 degrees) to the east edge, `y`
-//! from the northern limit ([`MAX_LATITUDE`]) to the southern one.
+//! from the northern limit ([`MAX_LATITUDE`](crate::projection::MAX_LATITUDE)) to the southern one.
 
 use crate::coarse::SNOWLINE_M;
 use crate::projection::{
-    LatLon, MAX_LATITUDE, clamp_latitude, latlon_to_pixel, pixel_to_latlon, wrap_longitude,
+    LatLon, clamp_latitude, latlon_to_pixel, pixel_to_latlon, wrap_longitude,
 };
 use crate::tile::{MAX_ZOOM as DATA_MAX_ZOOM, TILE_SIZE, Tile, TileId};
 
@@ -30,7 +30,7 @@ const _: () = assert!(MAX_TILE_ZOOM <= DATA_MAX_ZOOM);
 const UNIT_PX: f64 = TILE_SIZE as f64;
 
 /// What the map shows: its centre in Web-Mercator units (`x` 0..1 west to east from -180 degrees, wraps; `y` 0..1
-/// north to south, 0 = [`MAX_LATITUDE`] north) and a fractional zoom.
+/// north to south, 0 = [`MAX_LATITUDE`](crate::projection::MAX_LATITUDE) north) and a fractional zoom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapView {
     pub x: f64,
@@ -106,7 +106,7 @@ impl MapView {
         unit_to_latlon(self.x, self.y)
     }
 
-    /// The place under map-local pixel `(px, py)`: latitude clamped to +-[`MAX_LATITUDE`], longitude wrapped to
+    /// The place under map-local pixel `(px, py)`: latitude clamped to +-[`MAX_LATITUDE`](crate::projection::MAX_LATITUDE), longitude wrapped to
     /// `[-180, 180)` (the map repeats sideways).
     pub fn to_latlon(&self, at: (f64, f64), size: (f64, f64)) -> LatLon {
         let scale = self.scale();
@@ -335,6 +335,7 @@ pub fn tile_rgba(tile: &Tile, zoom: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projection::MAX_LATITUDE;
     use crate::testing::{encode_height, encode_png};
     use std::collections::HashSet;
 
@@ -603,8 +604,9 @@ mod tests {
         assert_eq!(got, Some((id(0, 0, 0), [0.75, 0.25, 1.0, 0.5])));
         let got = fallback(id(1, 0, 1), |t| t == id(0, 0, 0));
         assert_eq!(got, Some((id(0, 0, 0), [0.0, 0.5, 0.5, 1.0])));
+        // 3/4/6 spans x 4/8..5/8, y 6/8..7/8 of the world; 1/1/1 is its south-east quarter (x, y 1/2..1).
         let got = fallback(id(3, 4, 6), |t| t == id(1, 1, 1));
-        assert_eq!(got, Some((id(1, 1, 1), [0.0, 0.5, 0.5, 1.0])));
+        assert_eq!(got, Some((id(1, 1, 1), [0.0, 0.5, 0.25, 0.75])));
         // The nearest ancestor wins over a farther one.
         let got = fallback(id(2, 0, 0), |t| t == id(1, 0, 0) || t == id(0, 0, 0));
         assert_eq!(got, Some((id(1, 0, 0), [0.0, 0.0, 0.5, 0.5])));
