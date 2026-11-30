@@ -3009,6 +3009,16 @@ mod tests {
         };
         let level = f.level();
         let window = level.window();
+        // Cubes under vanilla's band populate on load (ores rewrite them): flag the populations
+        // around the column as run, so the load reads back only the saved records.
+        let base = window.min_y() >> 4;
+        for x in 3..=4 {
+            for z in 4..=5 {
+                for y in base - 1..=base + 8 {
+                    level.pop.set_flags(SectionPos::new(x, y, z), POPULATED);
+                }
+            }
+        }
         let mut chunk = Chunk::with_layout(4, 5, window);
         for s in 0..8 {
             chunk.sections[s] = f.uniform("minecraft:deepslate");
@@ -3022,7 +3032,6 @@ mod tests {
             true,
         );
         assert!(written >= 8);
-        let base = window.min_y() >> 4;
         let store = &level.io.store;
         let uniform = SectionPos::new(4, base, 5);
         assert!(store.read(uniform).unwrap().is_some());
@@ -4093,6 +4102,7 @@ mod tests {
             g.generator.clone(),
             None,
             air,
+            None,
         )
         .expect("structures");
         // The first cell around the origin with trees.
@@ -4199,6 +4209,7 @@ mod tests {
             level.generation().generator.clone(),
             None,
             air,
+            None,
         )
         .expect("structures");
         let t = std::time::Instant::now();
@@ -5041,6 +5052,8 @@ mod tests {
         };
         let mut old = earth_settings();
         old.land_cover = true;
+        // Structures are on by default and populate on their own.
+        old.structures = false;
         let level = g.earth_level_with(
             &old,
             Arc::new(MemoryFetcher::new(hills)),

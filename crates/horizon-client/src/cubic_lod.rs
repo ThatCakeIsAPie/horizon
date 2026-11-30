@@ -330,6 +330,7 @@ impl CubicLodSampler {
                     level.generation().generator.clone(),
                     cache.clone(),
                     id("minecraft:air"),
+                    Some(id("minecraft:water")),
                 )
             })
             .flatten();

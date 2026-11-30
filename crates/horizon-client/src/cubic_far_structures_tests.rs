@@ -156,7 +156,7 @@ fn changes(before: &MapWorld, after: &MapWorld) -> HashMap<[i32; 3], u32> {
 /// there in both.
 fn meteor_matches_near(generator: &Arc<CustomCubicGenerator>, region: (i32, i32), what: &str) {
     let air = id("air");
-    let far = FarStructures::new(None, None, generator.clone(), None, air).expect("meteors");
+    let far = FarStructures::new(None, None, generator.clone(), None, air, None).expect("meteors");
     let (owner, spot) = generator
         .meteor_of_region(region.0, region.1)
         .expect("a meteor");
@@ -239,7 +239,7 @@ fn earth_meteors_in_the_far_sketch_are_the_near_worlds() {
 fn a_far_meteor_follows_the_one_in_64_rule_at_coarse_levels() {
     let generator = custom();
     let air = id("air");
-    let far = FarStructures::new(None, None, generator.clone(), None, air).unwrap();
+    let far = FarStructures::new(None, None, generator.clone(), None, air, None).unwrap();
     let region = (1, 1);
     assert!(far.sketch_meteor_now(region));
     let (owner, _) = generator.meteor_of_region(region.0, region.1).unwrap();
@@ -315,7 +315,7 @@ fn a_meteor_sketch_erases_the_kept_nodes_under_it() {
     let cache = CubeLodCache::open(dir.path(), "test").expect("cache");
     let generator = custom();
     let air = id("air");
-    let far = FarStructures::new(None, None, generator.clone(), Some(cache.clone()), air).unwrap();
+    let far = FarStructures::new(None, None, generator.clone(), Some(cache.clone()), air, None).unwrap();
     let region = (2, -3);
     let (owner, _) = generator.meteor_of_region(region.0, region.1).unwrap();
     let stone = Voxel {
@@ -372,7 +372,7 @@ fn earth_structure_sketch_finds_and_places_the_near_worlds_starts() {
         .expect("structures"),
     );
     let air = registry.default_state("minecraft:air").unwrap().0;
-    let far = FarStructures::new(Some(structures.clone()), None, generator.clone(), None, air)
+    let far = FarStructures::new(Some(structures.clone()), None, generator.clone(), None, air, None)
         .expect("far structures");
 
     // A square of 96 x 96 chunks (villages are 34 apart).
@@ -476,7 +476,7 @@ fn with_a_second_pass_sketch_boxes_go_out_as_node_extents() {
         }
     }
     let generator = custom();
-    let far = FarStructures::new(None, None, generator.clone(), None, id("air")).unwrap();
+    let far = FarStructures::new(None, None, generator.clone(), None, id("air"), None).unwrap();
     let pass = Arc::new(Pass::default());
     let own = key_box(CubeKey::new(3, 9, 9, 9));
     pass.boxes.lock().unwrap().push(own);

@@ -167,6 +167,15 @@ impl Index {
     }
 
     fn touching(&self, min: [i32; 3], max: [i32; 3]) -> Vec<Arc<Sketch>> {
+        // A box wider than the index (a coarse node high up: millions of blocks, billions of
+        // cells) looks at the sketches themselves.
+        let cells = |a: i32, b: i32| i64::from(b.div_euclid(CELL)) - i64::from(a.div_euclid(CELL)) + 1;
+        if cells(min[0], max[0]) * cells(min[2], max[2]) > self.cells.len() as i64 {
+            return (self.sketches.values())
+                .filter(|s| s.touches(min, max))
+                .cloned()
+                .collect();
+        }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for cell in Self::cells_of(min, max) {
@@ -235,6 +244,8 @@ struct Inner {
     meteors: bool,
     cache: Option<Arc<CubeLodCache>>,
     air: u32,
+    /// The sea's (and lakes') water state, when the level has one.
+    water: Option<u32>,
     view: Mutex<View>,
     wake: Condvar,
     stop: AtomicBool,
@@ -271,6 +282,7 @@ impl FarStructures {
         generator: Arc<CustomCubicGenerator>,
         cache: Option<Arc<CubeLodCache>>,
         air: u32,
+        water: Option<u32>,
     ) -> Option<Arc<Self>> {
         let meteors = generator.has_meteors();
         if structures.is_none() && !meteors {
@@ -284,6 +296,7 @@ impl FarStructures {
                 meteors,
                 cache,
                 air,
+                water,
                 view: Mutex::default(),
                 wake: Condvar::new(),
                 stop: AtomicBool::new(false),
@@ -324,7 +337,7 @@ impl FarStructures {
         if sketches.is_empty() {
             return (node, false);
         }
-        overlay(node, &sketches, self.inner.air)
+        overlay(node, &sketches, self.inner.air, self.inner.water)
     }
 
     /// Sketches `start` now (for tests and probes): its voxels go in the
@@ -1098,7 +1111,15 @@ impl CubeWorld for Scratch {
 
 /// `node` with `sketches`' voxels (the module docs' rules), and whether they
 /// changed it.
-fn overlay(node: CubeNode, sketches: &[Arc<Sketch>], air: u32) -> (CubeNode, bool) {
+/// A far voxel of `water` stays water: under the sea, a structure (an ocean ruin, a shipwreck,
+/// a meteor's crater) would fill a coarse voxel up through the surface, and the far view does
+/// not see under the water anyway.
+fn overlay(
+    node: CubeNode,
+    sketches: &[Arc<Sketch>],
+    air: u32,
+    water: Option<u32>,
+) -> (CubeNode, bool) {
     let key = node.key;
     let (min, max) = key_box(key);
     let shift = u32::from(key.level);
@@ -1135,6 +1156,9 @@ fn overlay(node: CubeNode, sketches: &[Arc<Sketch>], air: u32) -> (CubeNode, boo
     let mut dense: Box<[Voxel; VOLUME]> = Box::new(std::array::from_fn(|index| node.at(index)));
     let mut changed = false;
     for (index, states) in counts {
+        if water == Some(dense[index].state.0) {
+            continue;
+        }
         // Dug air (a meteor's crater) empties a voxel it fills half of, when
         // it is the most common; level 0 takes it exactly.
         let dug = states
@@ -1215,7 +1239,7 @@ mod tests {
             z: 0,
         };
         let sketch = sketch_at([0; 3], &[([3, 4, 5], 7)]);
-        let (node, _) = overlay(stone_node(key), &[sketch], 0);
+        let (node, _) = overlay(stone_node(key), &[sketch], 0, None);
         assert_eq!(node.get(3, 4, 5).state, BlockStateId(7));
         assert_eq!(node.get(3, 4, 6).state, BlockStateId(1));
         // Level 2: a voxel is 64 blocks, so one block fills enough of it;
@@ -1227,7 +1251,7 @@ mod tests {
             z: 0,
         };
         let few: Vec<([i32; 3], u32)> = (0..63).map(|i| ([i % 16, i / 16, 0], 9)).collect();
-        let (node, changed) = overlay(stone_node(coarse), &[sketch_at([0; 3], &few)], 0);
+        let (node, changed) = overlay(stone_node(coarse), &[sketch_at([0; 3], &few)], 0, None);
         assert!(!changed);
         assert_eq!(
             node.get(0, 0, 0).state,
@@ -1237,7 +1261,7 @@ mod tests {
         let mut enough = few.clone();
         enough.push(([15, 3, 0], 9));
         enough.push(([1, 1, 1], 8));
-        let (node, changed) = overlay(stone_node(coarse), &[sketch_at([0; 3], &enough)], 0);
+        let (node, changed) = overlay(stone_node(coarse), &[sketch_at([0; 3], &enough)], 0, None);
         assert!(changed);
         assert_eq!(
             node.get(0, 0, 0).state,
@@ -1245,6 +1269,42 @@ mod tests {
             "the most common block"
         );
         assert_eq!(node.get(1, 0, 0).state, BlockStateId(1));
+    }
+
+    #[test]
+    #[test]
+    fn a_far_voxel_of_water_stays_water_under_a_structure() {
+        let water = 9;
+        let key = CubeKey {
+            level: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+        };
+        let node = CubeNode::uniform(
+            key,
+            Voxel {
+                state: BlockStateId(water),
+                biome: 0,
+            },
+        );
+        let ruin: Vec<([i32; 3], u32)> = (0..16).map(|x| ([x, 0, 0], 5)).collect();
+        let (node, changed) = overlay(node, &[sketch_at([0; 3], &ruin)], 0, Some(water));
+        assert!(!changed);
+        assert_eq!(node.get(3, 0, 0).state, BlockStateId(water));
+    }
+
+    /// A box of billions of cells (a high far node) is answered from the sketches at once.
+    #[test]
+    fn the_index_answers_a_box_wider_than_itself_from_its_sketches() {
+        let mut index = Index::default();
+        let sketch = sketch_at([300, 0, 300], &[([300, 0, 300], 7)]);
+        index.insert(Arc::try_unwrap(sketch).ok().unwrap());
+        let t = std::time::Instant::now();
+        let wide = index.touching([-(1 << 30), 0, -(1 << 30)], [1 << 30, 15, 1 << 30]);
+        assert_eq!(wide.len(), 1);
+        assert!(index.touching([1 << 20, 0, 1 << 20], [1 << 30, 15, 1 << 30]).is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
