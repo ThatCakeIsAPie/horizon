@@ -38,6 +38,7 @@ mod landwarp_tests;
 pub mod ore_richness;
 pub mod projection;
 pub mod source;
+pub mod spawn_map;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tiff;

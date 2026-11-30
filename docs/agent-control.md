@@ -303,7 +303,8 @@ turn the switch off.
   change with the label; read `ui` to find them. Repeated slugs get `-2`, `-3`; unlabelled
   elements are `<kind>-<n>`. Slots are `slot-<ID>` with their stack.
 - **Kinds:** `button`, `slider` (`value` 0..1), `field`, `row` (a world, server, pack or
-  language), `tab` (`selected`), `slot`.
+  language), `tab` (`selected`), `slot`. Any control may also carry a live `value` string
+  (the Earth spawn map's centre, zoom and marker).
 - **Actions:**
   - `click ID [right|middle] [shift]` clicks where the mouse would.
   - `set ID VALUE` moves a slider.

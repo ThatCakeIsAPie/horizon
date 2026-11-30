@@ -58,6 +58,67 @@ fn pictures_are_lazy_shared_and_released_then_reloaded_from_the_pack() {
 }
 
 #[test]
+fn picture_part_draws_the_given_uv_once_registered_and_ids_differ() {
+    let a = Picture::from_rgba(2, 2, vec![255; 16], true);
+    let b = Picture::from_rgba(1, 1, vec![0; 4], false);
+    assert_ne!(a.id, b.id);
+    assert_eq!((a.width(), a.height()), (2, 2));
+    assert_eq!(
+        a.flags,
+        TextureFlags {
+            blur: true,
+            clamp: true
+        }
+    );
+    assert_eq!(
+        b.flags,
+        TextureFlags {
+            blur: false,
+            clamp: true
+        }
+    );
+    // A wrong length is padded, a zero size is a transparent pixel.
+    assert_eq!(
+        Picture::from_rgba(2, 1, vec![9; 3], false).pixels,
+        [9, 9, 9, 0, 0, 0, 0, 0]
+    );
+    let empty = Picture::from_rgba(0, 5, vec![1; 8], false);
+    assert_eq!(
+        (empty.width(), empty.height(), &empty.pixels[..]),
+        (1, 1, &[0u8; 4][..])
+    );
+
+    let mut batch = HudBatch::scratch([320, 240]);
+    batch.picture_part(
+        &a,
+        [10.0, 20.0, 30.0, 40.0],
+        [0.25, 0.5, 0.75, 1.0],
+        u32::MAX,
+    );
+    batch.picture_part(&a, [50.0, 20.0, 30.0, 40.0], [0.0, 0.0, 1.0, 1.0], u32::MAX);
+    assert_eq!(
+        batch.pictures.len(),
+        1,
+        "one registration however often it is drawn"
+    );
+    assert_eq!(batch.vertices.len(), 12);
+    let first: Vec<([f32; 2], [f32; 2])> =
+        batch.vertices[..6].iter().map(|v| (v.pos, v.uv)).collect();
+    assert_eq!(
+        first,
+        [
+            ([10.0, 20.0], [0.25, 0.5]),
+            ([40.0, 20.0], [0.75, 0.5]),
+            ([40.0, 60.0], [0.75, 1.0]),
+            ([10.0, 20.0], [0.25, 0.5]),
+            ([40.0, 60.0], [0.75, 1.0]),
+            ([10.0, 60.0], [0.25, 1.0]),
+        ]
+    );
+    assert_eq!(batch.blends, [(0..12, Blend::Picture(a.id))]);
+}
+
+#[test]
 #[ignore = "daily"]
 fn realms_pictures_do_not_enlarge_the_startup_atlas() {
     let root = temp_root("realms-atlas");
