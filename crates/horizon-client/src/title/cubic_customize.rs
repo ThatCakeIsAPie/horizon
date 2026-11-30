@@ -3589,18 +3589,29 @@ mod tests {
         // Manual entry still works after a place.
         type_into(&mut s, 0, "1.5");
         assert_eq!(earth_settings(&s).unwrap().origin_latitude, 1.5);
-        // The mouse reaches a place button.
-        let (top, _, left) = list_area(&s, SIZE);
-        let widgets = page(&s);
+        // The mouse reaches a place button (below the map: the list scrolls to it, beside the map).
+        let (top, bottom, left) = list_area(&s, SIZE);
         let everest = english(|| tr("horizon.cubic.earth.place.everest"));
-        let at = widgets
-            .widgets
-            .iter()
-            .find(|w| {
-                w.item.label == everest || w.item.label == "horizon.cubic.earth.place.everest"
-            })
-            .unwrap();
-        let (x, y, w, h) = absolute(at.rect, 0.0, (left, top));
+        let rect = |s: &State| {
+            page(s)
+                .widgets
+                .iter()
+                .find(|w| {
+                    w.item.label == everest || w.item.label == "horizon.cubic.earth.place.everest"
+                })
+                .unwrap()
+                .rect
+        };
+        let mut at = absolute(rect(&s), s.scroll.amount.trunc(), (left, top));
+        for _ in 0..200 {
+            if at.1 + at.3 <= bottom {
+                break;
+            }
+            wheel(&mut s, -1.0, (2.0, top + 1.0), SIZE);
+            at = absolute(rect(&s), s.scroll.amount.trunc(), (left, top));
+        }
+        let (x, y, w, h) = at;
+        assert!(y >= top && y + h <= bottom, "the place button is in view");
         assert!(click(&mut s, (x + w / 2.0, y + h / 2.0), SIZE));
         assert_eq!(earth_settings(&s).unwrap().origin_latitude, 27.9881);
     }
@@ -3699,13 +3710,15 @@ mod tests {
             .reload(r#"{"originLatitude":1,"originLongitude":2,"metresPerBlock":1}"#)
             .unwrap();
         let mut seen = Vec::new();
-        for _ in 0..5 {
+        for n in 0..5 {
+            if n > 0 {
+                press_button(&mut s, "horizon.cubic.earth.scale.heading");
+            }
             seen.push((
                 scale_row(&s),
                 scale_box_shown(&s),
                 earth_settings(&s).unwrap().metres_per_block,
             ));
-            press_button(&mut s, "horizon.cubic.earth.scale.heading");
         }
         assert_eq!(
             seen,
