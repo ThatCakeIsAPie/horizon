@@ -1093,7 +1093,7 @@ impl Game<'_> {
         };
         startup::time("server.lan_host", || self.lan_host(settings, net, config))?;
         let commands = self.allow_commands();
-        let pipe = {
+        {
             let host = self
                 .lan
                 .as_mut()
@@ -1106,8 +1106,7 @@ impl Game<'_> {
                 uuid: owner,
                 saved: Some(saved),
             });
-            host.hub.lan.connect_local()?
-        };
+        }
         self.serving = Some(Serving {
             flags: flags.clone(),
             tasks,
@@ -1130,6 +1129,16 @@ impl Game<'_> {
         {
             startup::time("server.pregen_spawn", || self.pregen_spawn(view));
         }
+        // The window's connection opens only now: its login read times out
+        // after 10 s (`lan::conn::LOGIN_TIMEOUT`), and Pregenerate Spawn can
+        // take minutes.
+        let pipe = self
+            .lan
+            .as_mut()
+            .ok_or("the integrated server did not start")?
+            .hub
+            .lan
+            .connect_local()?;
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
         startup::time("server.settle_spawn", || self.settle_spawn())
     }
