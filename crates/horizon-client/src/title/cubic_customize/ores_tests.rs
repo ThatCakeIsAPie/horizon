@@ -618,6 +618,37 @@ fn shape_is_a_drag_curve_and_intensity_shows_hundredths() {
 }
 
 #[test]
+fn dragging_a_shape_curve_on_an_old_preset_writes_ore_gen() {
+    let preset = old_preset();
+    let converted = OreGenSettings::from_legacy(
+        &preset.standard_ores,
+        &preset.periodic_gaussian_ores,
+        preset.expected_base_height,
+        preset.expected_height_variation,
+    );
+    let mut s = state(CubicKind::Custom, &preset.to_json_compact());
+    open(&mut s);
+    let i = (0..ore_count(&s))
+        .find(|&i| enabled_of(&s, ore(&s, i, "Shape")))
+        .expect("an old preset has an ore with tier 1 on");
+    let shape = ore(&s, i, "Shape");
+    let c = curve_at(&s, shape);
+    let (lo, hi) = (c.points[0].0, c.points[c.points.len() - 1].0);
+    set_curve(&mut s, shape, vec![(lo, 0.0), ((lo + hi) / 2.0, 1.0), (hi, 0.0)]);
+    let written = s.settings.ore_gen.clone().expect("oreGen is written");
+    assert!(s.settings.standard_ores.is_empty() && s.settings.periodic_gaussian_ores.is_empty());
+    assert_eq!(written.ores.len(), converted.ores.len());
+    assert_eq!(written.ores[i].rich.shape, Shape::Curve);
+    for (j, (w, c)) in written.ores.iter().zip(&converted.ores).enumerate() {
+        if j != i {
+            assert_eq!(w, c, "ore {j} is untouched");
+        }
+    }
+    let again = state(CubicKind::Custom, &s.json());
+    assert_eq!(ores_of(&again), written);
+}
+
+#[test]
 fn a_tier_that_is_off_is_greyed_not_hidden() {
     let mut s = with_ores(CubicKind::Custom, known());
     open(&mut s);
