@@ -512,6 +512,7 @@ impl Game<'_> {
                         horizontal: render + 2,
                         vertical: self.world.shape.section_count() as i32,
                     },
+                    gpu: self.settings.horizon.gpu_far,
                 }
             },
             background: false,

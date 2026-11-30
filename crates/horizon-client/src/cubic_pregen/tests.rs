@@ -267,3 +267,50 @@ fn a_custom_area_is_saved_and_its_far_view_stored_at_every_level() {
     drop(level);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_custom_spawn_with_gpu_far_terrain_stores_the_nodes_the_cpu_makes() {
+    // The far plan starts outside the near cubes; with the far terrain on
+    // the GPU, the CPU's nodes beside it (levels 0 and 1, structures) are
+    // the ones built and stored, not none.
+    let Some((level, registry, dir)) = custom_level("view") else {
+        return;
+    };
+    let ground = level.generation().generator.chunk_tops(0, 0)[0];
+    let fov = 70f64.to_radians();
+    let request = Request {
+        area: Area {
+            center: (8, 8),
+            radius: 16,
+            shape: Shape::Circle,
+        },
+        depth: 16,
+        far: Far::View {
+            camera: [8.5, f64::from(ground) + 2.0, 8.5],
+            distance: 256.0,
+            view: FarView {
+                forward: [0.0, 0.0, 1.0],
+                fov_y: fov,
+                base_fov_y: fov,
+                aspect: 16.0 / 9.0,
+                height_px: 1080.0,
+                target_px: 16.0,
+            },
+            loaded: LoadedBox {
+                horizontal: 3,
+                vertical: 24,
+            },
+            gpu: true,
+        },
+        background: false,
+    };
+    let sampler = level.lod_sampler(Box::new(NoVanilla), registry);
+    let mut job = Job::start(level.clone(), sampler, request);
+    let report = job.join();
+    assert!(report.far_nodes > 0, "{report:?}");
+    assert!(report.far_levels.iter().any(|&l| l <= 1), "{report:?}");
+    assert_eq!(job.progress.fraction(), 1.0);
+    drop(job);
+    drop(level);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -389,6 +389,10 @@ pub enum Far {
         distance: f64,
         view: FarView,
         loaded: LoadedBox,
+        /// The player's far terrain runs on the GPU (`gpuFarTerrain`): a
+        /// Custom world's GPU nodes are made in the frame and never stored,
+        /// so only the nodes the CPU makes beside them are built.
+        gpu: bool,
     },
 }
 
@@ -873,6 +877,7 @@ fn far(
             distance,
             view,
             loaded,
+            gpu,
         } => {
             let center = SectionPos::new(
                 (camera[0] / 16.0).floor() as i32,
@@ -893,12 +898,14 @@ fn far(
                 &[],
                 &class,
             );
-            // A Custom world's far nodes past the saved cubes are the GPU's
-            // (made in well under a millisecond, never stored): only those
-            // over the saved cubes are built. Earth's are all the CPU's.
+            // The plan's nodes all lie outside the near cubes. With the far
+            // terrain on the GPU, a Custom world's levels 2 and up are the
+            // GPU's (made in well under a millisecond, never stored): only
+            // the nodes the CPU makes beside them (levels 0 and 1, those a
+            // structure touches) are built. Earth's are all the CPU's.
             plan.leaves
                 .into_iter()
-                .filter(|&k| earth || meets(k, min, max))
+                .filter(|&k| earth || !gpu || sampler.cpu_makes_beside_gpu(k))
                 .collect()
         }
     };

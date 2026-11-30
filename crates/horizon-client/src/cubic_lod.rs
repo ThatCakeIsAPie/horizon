@@ -461,6 +461,14 @@ impl CubicLodSampler {
     fn far_makes(&self, key: CubeKey) -> bool {
         self.far.is_some() && key.level >= 2 && !self.in_band(key)
     }
+
+    /// Whether the far view makes node `key` on the CPU, and keeps it in the
+    /// far cache, while the far generator runs on the GPU (`resident`):
+    /// levels 0 and 1, the band, and nodes a structure touches. What
+    /// pregeneration builds ahead in a Custom world.
+    pub fn cpu_makes_beside_gpu(&self, key: CubeKey) -> bool {
+        key.level < 2 || self.in_band(key) || self.has_structures(key)
+    }
 }
 
 impl CubicLodSampler {
