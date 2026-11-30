@@ -1,5 +1,6 @@
-//! Custom Cubic's structures in the far view (docs/cubic-v2-plan.md, "Far
-//! view: the owner's decisions and later work", item 4).
+//! Custom Cubic's and Earth's structures and ore meteors in the far view
+//! (docs/cubic-v2-plan.md, "Far view: the owner's decisions and later work",
+//! item 4).
 //!
 //! The far view first draws its terrain without structures, as before. Once
 //! every planned node is drawn ([`LateContent::view`] says so), a background
@@ -22,6 +23,28 @@
 //! The nodes' kept copies on disk are erased under the structure, so they
 //! are rebuilt with it. Villages, temples and monuments thus fill in over
 //! time.
+//!
+//! # Earth
+//!
+//! An Earth world with structures on gets the same sketch: its starts come
+//! from the same planner on the real ground (`cubic::earth::structure_ground`),
+//! and the scratch cubes are the Earth generator's. Earth's far trees are its
+//! own (`cubic_lod::earth`), so nothing here grows them.
+//!
+//! # Meteors
+//!
+//! Ore meteors (`cubic::ores::meteors`) load by exactly the same rules: the
+//! same search (a 32-block region with a meteor is taken in its turn by
+//! distance, like a start), the same scratch copy of the owner cube's
+//! population window, placed by the near terrain's own code
+//! ([`CustomCubicGenerator::place_meteors`]), the same voxels (the blocks it
+//! changes: body, core and rim), the same 1/64 rule and the same erase of
+//! the kept nodes. Its crater's dug air is drawn too, so the near world takes
+//! over with no jump: level 0 exactly, a coarser voxel when the dug air fills
+//! half of it (craters fade out with distance). Structures hand over no dug
+//! air (their digs are mostly underground, where they would only add hidden
+//! far faces). Buried meteors stay underground and are left out, like
+//! mineshafts.
 //!
 //! # Trees
 //!
@@ -76,6 +99,8 @@ pub const TREE_RADIUS: f64 = 1024.0;
 /// Population cubes sketched for one area at most (a steep area's surface
 /// spans several).
 const TREE_CUBES: i32 = 4;
+/// Side of a meteor's region, in blocks (`cubic::ores::meteors`).
+const METEOR_REGION: i32 = 32;
 /// A start whose box spans more cubes than this is sketched without the
 /// terrain's heights around it (its box's own).
 const MAX_CUBES: usize = 16_384;
@@ -202,9 +227,12 @@ struct View {
 }
 
 struct Inner {
-    structures: Arc<CubicStructures>,
+    /// The level's structures (none: only its meteors are sketched).
+    structures: Option<Arc<CubicStructures>>,
     trees: Option<FarTrees>,
     generator: Arc<CustomCubicGenerator>,
+    /// Whether the generator places ore meteors.
+    meteors: bool,
     cache: Option<Arc<CubeLodCache>>,
     air: u32,
     view: Mutex<View>,
@@ -215,6 +243,8 @@ struct Inner {
     count: AtomicUsize,
     refreshes: Mutex<Vec<([i32; 3], [i32; 3])>>,
     started: AtomicBool,
+    /// Meteors and structures logged so far (the first few, to find one).
+    said: [AtomicUsize; 2],
 }
 
 /// A cubic level's structures for its far view: the background search, the
@@ -232,18 +262,26 @@ impl Drop for FarStructures {
 }
 
 impl FarStructures {
+    /// The far content of a level with `structures` and/or ore meteors (the
+    /// generator's), or `None` when it has neither. `trees` needs the
+    /// structures (their ground).
     pub fn new(
-        structures: Arc<CubicStructures>,
+        structures: Option<Arc<CubicStructures>>,
         trees: Option<FarTrees>,
         generator: Arc<CustomCubicGenerator>,
         cache: Option<Arc<CubeLodCache>>,
         air: u32,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Option<Arc<Self>> {
+        let meteors = generator.has_meteors();
+        if structures.is_none() && !meteors {
+            return None;
+        }
+        Some(Arc::new(Self {
             inner: Arc::new(Inner {
+                trees: trees.filter(|_| structures.is_some()),
                 structures,
-                trees,
                 generator,
+                meteors,
                 cache,
                 air,
                 view: Mutex::default(),
@@ -253,8 +291,9 @@ impl FarStructures {
                 count: AtomicUsize::new(0),
                 refreshes: Mutex::default(),
                 started: AtomicBool::new(false),
+                said: Default::default(),
             }),
-        })
+        }))
     }
 
     /// Whether a sketch has blocks in the node `key` (cheap when there is
@@ -295,6 +334,18 @@ impl FarStructures {
             Some(s) => {
                 self.inner.index.write().unwrap().insert(s);
                 self.inner.count.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sketches the meteor of the 32-block region `region` now (for tests and
+    /// probes), as the search would.
+    pub fn sketch_meteor_now(&self, region: (i32, i32)) -> bool {
+        match sketch_meteor(&self.inner, region) {
+            Some(s) => {
+                add(&self.inner, s);
                 true
             }
             None => false,
@@ -383,6 +434,132 @@ fn key_box(key: CubeKey) -> ([i32; 3], [i32; 3]) {
     (o, o.map(|v| v.saturating_add(size - 1)))
 }
 
+/// A refresh box: blocks `min..=max`, inclusive.
+type Box3 = ([i32; 3], [i32; 3]);
+
+/// The extents of every node, at every level, that crosses `b`.
+fn node_boxes(b: Box3) -> Vec<Box3> {
+    let mut out = Vec::new();
+    for level in 0..=crate::lod::cube::MAX_CUBE_LEVEL {
+        let size = 16i64 << level;
+        let span = |i: usize| {
+            let lo = i64::from(b.0[i]).div_euclid(size) as i32;
+            let hi = i64::from(b.1[i]).div_euclid(size) as i32;
+            lo..=hi
+        };
+        for x in span(0) {
+            for y in span(1) {
+                for z in span(2) {
+                    out.push(key_box(CubeKey::new(level, x, y, z)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A sketch's node given back by the producer (about to split) is handed
+/// out again after this long, if still drawn (as the second pass does).
+const SKETCH_DEFER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// One late content for a far view that has a second pass of its own (an
+/// Earth world's, `cubic_lod::refine`) and these sketches. The second pass
+/// hands out exact node extents; a sketch's box is handed out as the extents
+/// of the nodes crossing it at every level, so the producer remakes the drawn
+/// ones (the others are no drawn node's and are dropped). Everything else is
+/// the second pass's.
+pub struct WithSecondPass {
+    pass: Arc<dyn LateContent>,
+    far: Arc<FarStructures>,
+    state: Mutex<PassState>,
+}
+
+#[derive(Default)]
+struct PassState {
+    /// The second pass's boxes in the last take (its own to hear about).
+    pass_boxes: HashSet<Box3>,
+    /// The sketches' node boxes in the last take.
+    ours: HashSet<Box3>,
+    /// Sketch node boxes given back, and when.
+    later: Vec<(std::time::Instant, Box3)>,
+}
+
+impl WithSecondPass {
+    pub fn new(pass: Arc<dyn LateContent>, far: Arc<FarStructures>) -> Arc<Self> {
+        Arc::new(Self {
+            pass,
+            far,
+            state: Mutex::default(),
+        })
+    }
+
+    /// Of `boxes`, the second pass's (to tell it) and the sketches'.
+    fn split(&self, boxes: &[Box3]) -> (Vec<Box3>, Vec<Box3>) {
+        let s = self.state.lock().unwrap();
+        boxes
+            .iter()
+            .copied()
+            .partition(|b| s.pass_boxes.contains(b) || !s.ours.contains(b))
+    }
+}
+
+impl LateContent for WithSecondPass {
+    fn view(&self, camera: [f64; 3], forward: [f64; 3], max_distance: f64, complete: bool) {
+        self.pass.view(camera, forward, max_distance, complete);
+        self.far.view(camera, forward, max_distance, complete);
+    }
+
+    fn take_refreshes(&self) -> Vec<Box3> {
+        let mut out = self.pass.take_refreshes();
+        let mut s = self.state.lock().unwrap();
+        s.pass_boxes = out.iter().copied().collect();
+        s.ours.clear();
+        let now = std::time::Instant::now();
+        let (due, wait): (Vec<_>, Vec<_>) = (std::mem::take(&mut s.later).into_iter())
+            .partition(|(at, _)| now.duration_since(*at) >= SKETCH_DEFER);
+        s.later = wait;
+        let mut ours: Vec<Box3> = due.into_iter().map(|(_, b)| b).collect();
+        for b in self.far.take_refreshes() {
+            ours.extend(node_boxes(b));
+        }
+        for b in ours {
+            if s.ours.insert(b) && !s.pass_boxes.contains(&b) {
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    fn not_drawn(&self, boxes: &[Box3]) {
+        let (pass, _) = self.split(boxes);
+        if !pass.is_empty() {
+            self.pass.not_drawn(&pass);
+        }
+    }
+
+    fn exact(&self) -> bool {
+        true
+    }
+
+    fn coarse_first(&self, keys: &[CubeKey], all: bool) {
+        self.pass.coarse_first(keys, all);
+    }
+
+    fn wants_coarse_first(&self) -> bool {
+        self.pass.wants_coarse_first()
+    }
+
+    fn not_now(&self, boxes: &[Box3]) {
+        let (pass, ours) = self.split(boxes);
+        if !pass.is_empty() {
+            self.pass.not_now(&pass);
+        }
+        let now = std::time::Instant::now();
+        let mut s = self.state.lock().unwrap();
+        s.later.extend(ours.into_iter().map(|b| (now, b)));
+    }
+}
+
 /// The search (see the module docs), until the samplers are gone.
 fn search(inner: &Inner) {
     let mut visited: HashSet<(i32, i32)> = HashSet::new();
@@ -390,6 +567,9 @@ fn search(inner: &Inner) {
     let mut todo: Vec<(f64, ChunkPos)> = Vec::new();
     let mut grown: HashSet<(i32, i32)> = HashSet::new();
     let mut cells: Vec<(f64, (i32, i32))> = Vec::new();
+    // Meteor regions sketched, and those to look at (the next one last).
+    let mut struck: HashSet<(i32, i32)> = HashSet::new();
+    let mut rocks: Vec<(f64, (i32, i32))> = Vec::new();
     // The cells grown since the queue was last empty, and since when.
     let mut growing: Option<(std::time::Instant, usize)> = None;
     let mut around: Option<[f64; 3]> = None;
@@ -416,8 +596,35 @@ fn search(inner: &Inner) {
         if moved {
             around = Some(view.camera);
             todo = candidates(inner, &view, &visited);
-            forget_far(inner, &view, &mut visited, &mut seen, &mut grown);
+            forget_far(
+                inner,
+                &view,
+                &mut visited,
+                &mut seen,
+                &mut grown,
+                &mut struck,
+            );
             cells = tree_cells(inner, &view, &grown);
+            rocks = meteor_regions(inner, &view, &struck);
+        }
+        // A meteor in its turn by distance, as a start is.
+        let rock_first = rocks.last().is_some_and(|rock| {
+            todo.last().is_none_or(|start| rock.0 <= start.0)
+                && cells.last().is_none_or(|cell| rock.0 <= cell.0)
+        });
+        if rock_first {
+            if let Some((_, region)) = rocks.pop()
+                && struck.insert(region)
+                && let Some(sketch) = sketch_meteor(inner, region)
+            {
+                // The first few, to find one in game.
+                if inner.said[0].fetch_add(1, Ordering::Relaxed) < 8 {
+                    let mid = [0, 1, 2].map(|i| (sketch.min[i] + sketch.max[i]) / 2);
+                    log::info!("Horizon: far meteor sketched near {mid:?}");
+                }
+                add(inner, sketch);
+            }
+            continue;
         }
         // The nearer of the next start's chunk and the next cell of trees.
         let trees_first = match (todo.last(), cells.last()) {
@@ -456,11 +663,22 @@ fn search(inner: &Inner) {
         if !visited.insert((chunk.x, chunk.z)) {
             continue;
         }
-        for start in inner.structures.starts_at(chunk).iter() {
+        let Some(structures) = &inner.structures else {
+            continue;
+        };
+        for start in structures.starts_at(chunk).iter() {
             if !seen.insert((start.structure, start.chunk.x, start.chunk.z)) {
                 continue;
             }
             if let Some(sketch) = sketch(inner, start) {
+                if inner.said[1].fetch_add(1, Ordering::Relaxed) < 12 {
+                    let b = start.bounding_box;
+                    log::info!(
+                        "Horizon: far {} sketched at {:?}",
+                        structures.structure_name(start.structure),
+                        [0, 1, 2].map(|i| (b.min[i] + b.max[i]) / 2)
+                    );
+                }
                 add(inner, sketch);
             }
         }
@@ -469,6 +687,11 @@ fn search(inner: &Inner) {
 
 /// A sketch the search made: into the index, and its nodes made again.
 fn add(inner: &Inner, sketch: Sketch) {
+    // An Earth generator shut down reads air for its tiles: what it sketched
+    // then is not the world's.
+    if (inner.generator.earth_generator()).is_some_and(|e| e.is_cancelled()) {
+        return;
+    }
     // The kept nodes under it are made again, with it.
     if let Some(cache) = &inner.cache {
         for (pos, _) in &sketch.cubes {
@@ -497,6 +720,38 @@ fn weight(view: &View, dx: f64, dz: f64) -> f64 {
 
 /// The cells of trees around the camera not grown yet, the next one last
 /// (as [`candidates`]); none without vegetation.
+/// The meteor regions around the camera not sketched yet, the next one last
+/// (as [`candidates`], within the same radius); none without meteors.
+fn meteor_regions(
+    inner: &Inner,
+    view: &View,
+    struck: &HashSet<(i32, i32)>,
+) -> Vec<(f64, (i32, i32))> {
+    if !inner.meteors {
+        return Vec::new();
+    }
+    let r = view.radius.max(0.0);
+    let (cx, cz) = (view.camera[0], view.camera[2]);
+    let block = |v: f64| (v.floor() as i64).clamp(-(1 << 30), 1 << 30) as i32;
+    let mut found: Vec<(f64, (i32, i32))> = (inner.generator)
+        .meteor_regions(block(cx - r), block(cz - r), block(cx + r), block(cz + r))
+        .into_iter()
+        .filter(|region| !struck.contains(region))
+        .filter_map(|(rx, rz)| {
+            let (dx, dz) = (
+                f64::from(rx * METEOR_REGION + METEOR_REGION / 2) - cx,
+                f64::from(rz * METEOR_REGION + METEOR_REGION / 2) - cz,
+            );
+            if (dx * dx + dz * dz).sqrt() > r {
+                return None;
+            }
+            Some((weight(view, dx, dz), (rx, rz)))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found
+}
+
 fn tree_cells(inner: &Inner, view: &View, grown: &HashSet<(i32, i32)>) -> Vec<(f64, (i32, i32))> {
     if inner.trees.is_none() {
         return Vec::new();
@@ -538,7 +793,10 @@ fn candidates(inner: &Inner, view: &View, visited: &HashSet<(i32, i32)>) -> Vec<
     let chunk = |v: f64| (v.floor() as i64).clamp(-(1 << 30), 1 << 30) as i32 >> 4;
     let min = ChunkPos::new(chunk(cx - r), chunk(cz - r));
     let max = ChunkPos::new(chunk(cx + r), chunk(cz + r));
-    let mut found: Vec<(f64, ChunkPos)> = (inner.structures.candidates(min, max, MIN_SPACING))
+    let Some(structures) = &inner.structures else {
+        return Vec::new();
+    };
+    let mut found: Vec<(f64, ChunkPos)> = (structures.candidates(min, max, MIN_SPACING))
         .into_iter()
         .filter(|c| !visited.contains(&(c.x, c.z)))
         .filter_map(|c| {
@@ -561,6 +819,7 @@ fn forget_far(
     visited: &mut HashSet<(i32, i32)>,
     seen: &mut HashSet<(usize, i32, i32)>,
     grown: &mut HashSet<(i32, i32)>,
+    struck: &mut HashSet<(i32, i32)>,
 ) {
     let mut index = inner.index.write().unwrap();
     if index.blocks <= MAX_BLOCKS {
@@ -591,11 +850,13 @@ fn forget_far(
     // Let the search find what it dropped when the camera comes back.
     visited.clear();
     seen.clear();
+    struck.clear();
 }
 
 /// The blocks a start's placement changes (see the module docs), or `None`
 /// when it places none.
 fn sketch(inner: &Inner, start: &StructureStart) -> Option<Sketch> {
+    let structures = inner.structures.as_ref()?;
     let b = start.bounding_box;
     // Pieces that settle on the ground leave their box's heights: the
     // terrain's around the box count too.
@@ -610,7 +871,7 @@ fn sketch(inner: &Inner, start: &StructureStart) -> Option<Sketch> {
         (b.max[0], b.max[2]),
         (mid[0], mid[1]),
     ] {
-        let top = inner.structures.column_top(x, z);
+        let top = structures.column_top(x, z);
         if top > horizon_world::cubic::custom::NO_TOP
             && columns * span(y0.min(top - 16), y1.max(top + 32)) <= MAX_CUBES as i64
         {
@@ -625,7 +886,7 @@ fn sketch(inner: &Inner, start: &StructureStart) -> Option<Sketch> {
             for cx in (b.min[0] - 8) >> 4..=(b.max[0] - 8) >> 4 {
                 let cube = SectionPos::new(cx, cy, cz);
                 let mut world = Scratch::new(inner, cube, &mut terrain);
-                inner.structures.place(cube, &mut world);
+                structures.place(cube, &mut world);
                 for (p, state) in world.writes {
                     let inside = (b.min[0]..=b.max[0]).contains(&p[0])
                         && (b.min[2]..=b.max[2]).contains(&p[2]);
@@ -677,10 +938,40 @@ fn to_sketch(changed: HashMap<SectionPos, Vec<u32>>, trees: Option<(i32, i32)>) 
     })
 }
 
+/// The meteor of the 32-block region `region` (the module docs' "Meteors"):
+/// the blocks its owner cube's placement changes over the generator's
+/// terrain, the crater's dug air too. `None` for none, a buried one, or one that changes
+/// nothing.
+fn sketch_meteor(inner: &Inner, region: (i32, i32)) -> Option<Sketch> {
+    let (owner, spot) = inner.generator.meteor_of_region(region.0, region.1)?;
+    if spot.placement == "buried" {
+        return None;
+    }
+    let mut terrain: HashMap<SectionPos, Arc<[u32; 4096]>> = HashMap::new();
+    let mut world = Scratch::new(inner, owner, &mut terrain);
+    inner.generator.place_meteors(owner, &mut world);
+    let mut changed: HashMap<SectionPos, Vec<u32>> = HashMap::new();
+    let mut once = HashSet::new();
+    for &(p, _) in &world.writes {
+        if !once.insert(p) {
+            continue;
+        }
+        // The block it ends as (the crater dug, then the body set).
+        let state = world.block(p);
+        let pos = SectionPos::new(p[0] >> 4, p[1] >> 4, p[2] >> 4);
+        let i = ((p[1] & 15) << 8 | (p[2] & 15) << 4 | (p[0] & 15)) as u32;
+        if terrain[&pos][i as usize] != state {
+            changed.entry(pos).or_default().push(i << 20 | state);
+        }
+    }
+    to_sketch(changed, None)
+}
+
 /// The trees of the 256-block cell `cell` (the module docs' "Trees"), or
 /// `None` when none grows there or the level has no vegetation.
 fn sketch_trees(inner: &Inner, cell: (i32, i32)) -> Option<Sketch> {
     let trees = inner.trees.as_ref()?;
+    let structures = inner.structures.as_ref()?;
     let per_side = CELL / 16;
     let mut terrain: HashMap<SectionPos, Arc<[u32; 4096]>> = HashMap::new();
     let mut changed: HashMap<SectionPos, Vec<u32>> = HashMap::new();
@@ -693,7 +984,7 @@ fn sketch_trees(inner: &Inner, cell: (i32, i32)) -> Option<Sketch> {
             // corners and middle.
             let tops: Vec<i32> = [(0, 0), (15, 0), (0, 15), (15, 15), (8, 8)]
                 .iter()
-                .map(|&(dx, dz)| inner.structures.column_top(x0 + dx, z0 + dz))
+                .map(|&(dx, dz)| structures.column_top(x0 + dx, z0 + dz))
                 .filter(|&top| top > horizon_world::cubic::custom::NO_TOP)
                 .map(|top| (top + 1 - 8) >> 4)
                 .collect();
@@ -844,14 +1135,23 @@ fn overlay(node: CubeNode, sketches: &[Arc<Sketch>], air: u32) -> (CubeNode, boo
     let mut dense: Box<[Voxel; VOLUME]> = Box::new(std::array::from_fn(|index| node.at(index)));
     let mut changed = false;
     for (index, states) in counts {
-        let total: u64 = states.iter().map(|s| u64::from(s.1)).sum();
+        // Dug air (a meteor's crater) empties a voxel it fills half of, when
+        // it is the most common; level 0 takes it exactly.
+        let dug = states
+            .iter()
+            .find(|s| s.0 == air)
+            .map_or(0, |s| u64::from(s.1));
+        if dug * 2 >= volume && states.iter().all(|s| u64::from(s.1) <= dug) {
+            dense[index].state = BlockStateId(air);
+            changed = true;
+            continue;
+        }
+        let built = states.iter().filter(|s| s.0 != air);
+        let total: u64 = built.clone().map(|s| u64::from(s.1)).sum();
         if total < need {
             continue;
         }
-        let Some(&(state, _)) = states.iter().max_by_key(|s| s.1) else {
-            continue;
-        };
-        if state != air {
+        if let Some(&(state, _)) = built.max_by_key(|s| s.1) {
             dense[index].state = BlockStateId(state);
             changed = true;
         }
@@ -868,6 +1168,10 @@ fn overlay(node: CubeNode, sketches: &[Arc<Sketch>], air: u32) -> (CubeNode, boo
         true,
     )
 }
+
+#[cfg(test)]
+#[path = "cubic_far_structures_tests.rs"]
+mod far_tests;
 
 #[cfg(test)]
 mod tests {

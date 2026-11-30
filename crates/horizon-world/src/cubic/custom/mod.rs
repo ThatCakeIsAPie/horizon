@@ -456,6 +456,62 @@ impl CustomCubicGenerator {
         }
     }
 
+    /// Calls `f` with the ore meteors [`Self::populate`] places (when they
+    /// are on) and the ground estimate it gives them, or returns `None`.
+    fn with_meteors<T>(
+        &self,
+        f: impl FnOnce(&crate::cubic::ores::meteors::Meteors, &dyn Fn(i32, i32) -> i32) -> T,
+    ) -> Option<T> {
+        match &self.kind {
+            Kind::Terrain(t) => {
+                let m = t.populator.meteors()?;
+                Some(f(m, &|x, z| t.ground(x, z)))
+            }
+            Kind::Heightmap(e) => {
+                let m = self.earth_ores.as_ref()?.meteors()?;
+                let ground = earth::ores::EarthGround::new(e);
+                Some(f(m, &|x, z| ground.at(x, z)))
+            }
+            Kind::Flat(_) => None,
+        }
+    }
+
+    /// Whether population places ore meteors (the settings' `oreGen` with
+    /// meteors on).
+    pub fn has_meteors(&self) -> bool {
+        self.with_meteors(|_, _| ()).is_some()
+    }
+
+    /// The 32 x 32 regions overlapping the block box `x0..=x1`, `z0..=z1`
+    /// that hold an ore meteor (pure hashing: no terrain is read).
+    pub fn meteor_regions(&self, x0: i32, z0: i32, x1: i32, z1: i32) -> Vec<(i32, i32)> {
+        self.with_meteors(|m, _| m.regions(x0, z0, x1, z1))
+            .unwrap_or_default()
+    }
+
+    /// The ore meteor of region `(rx, rz)` (see [`Self::meteor_regions`]) and
+    /// the cube whose population writes it whole, or `None`. A meteor whose
+    /// cube lies in a `cubeAreas` entry is left out (the area's own settings
+    /// populate it).
+    pub fn meteor_of_region(
+        &self,
+        rx: i32,
+        rz: i32,
+    ) -> Option<(SectionPos, crate::cubic::ores::meteors::MeteorSpot)> {
+        let found = self.with_meteors(|m, ground| m.owner(rx, rz, ground))??;
+        self.area(found.0).is_none().then_some(found)
+    }
+
+    /// Places the ore meteors `cube` owns exactly as [`Self::populate`] does,
+    /// and nothing else (the far view's sketch of them). The 2 x 2 x 2 cubes
+    /// from `cube` up must be readable and writable in `world`.
+    pub fn place_meteors(&self, cube: SectionPos, world: &mut dyn CubeWorld) {
+        if let Some(g) = self.area(cube) {
+            return g.place_meteors(cube, world);
+        }
+        self.with_meteors(|m, ground| m.place(cube, world, ground));
+    }
+
     /// The block at a world position from density and replacers only (no
     /// caves, ravines or population). `resolution_blocks <= 1` gives exactly
     /// the blocks `generate` starts from; larger values skip noise octaves

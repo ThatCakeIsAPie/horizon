@@ -126,9 +126,13 @@ pub struct CubicLodSampler {
     far_setup: Option<FarSetup>,
     /// The biome of air with no column to say (plains).
     plains: u16,
-    /// Custom Cubic's structures, found in the background and drawn into the
-    /// nodes they reach (`cubic_far_structures`); shared by every fork.
+    /// Custom Cubic's and Earth's structures and ore meteors, found in the
+    /// background and drawn into the nodes they reach
+    /// (`cubic_far_structures`); shared by every fork.
     structures: Option<Arc<crate::cubic_far_structures::FarStructures>>,
+    /// What [`CubeSampler::late`] hands out: `refine` and/or `structures`
+    /// (both: `cubic_far_structures::WithSecondPass`); shared by every fork.
+    late: Option<Arc<dyn crate::lod::cube::LateContent>>,
     /// An Earth world with far trees: its nodes are drawn coarse (without trees) first and made whole
     /// behind the rest (`refine`, docs/earth.md "Far view"); shared by every fork.
     refine: Option<Arc<refine::Refine>>,
@@ -305,26 +309,37 @@ impl CubicLodSampler {
             Box::new(GpuCubeSampler::cpu(f.params.clone(), f.columns.clone()))
                 as Box<dyn CubeSampler>
         });
-        // Earth's far view sketches no structures (docs/earth.md, "Structures"); its far trees are its own.
-        let structures = (level.generation().structures.clone())
-            .filter(|_| level.generation().kind == CubicKind::Custom)
-            .map(|s| {
-                let trees = (level.generation().vegetation.clone()).map(|vegetation| {
-                    crate::cubic_far_structures::FarTrees {
+        // Custom's and Earth's structures and meteors are sketched in the far view by the same rules; Earth's far
+        // trees are its own.
+        let kind = level.generation().kind;
+        let structures = (matches!(kind, CubicKind::Custom | CubicKind::Earth))
+            .then(|| {
+                let trees = (level.generation().vegetation.clone())
+                    .filter(|_| kind == CubicKind::Custom)
+                    .map(|vegetation| crate::cubic_far_structures::FarTrees {
                         vegetation,
                         columns: level.generation().columns.clone(),
                         states: crate::cubic_far_structures::FarTrees::tree_states(registry),
-                    }
-                });
+                    });
                 crate::cubic_far_structures::FarStructures::new(
-                    s,
+                    level.generation().structures.clone(),
                     trees,
                     level.generation().generator.clone(),
                     cache.clone(),
                     id("minecraft:air"),
                 )
-            });
+            })
+            .flatten();
         let refine = earth::two_pass(&level).then(|| Arc::new(refine::Refine::default()));
+        let late: Option<Arc<dyn crate::lod::cube::LateContent>> = match (&refine, &structures) {
+            (Some(r), Some(s)) => Some(crate::cubic_far_structures::WithSecondPass::new(
+                r.clone(),
+                s.clone(),
+            )),
+            (Some(r), None) => Some(r.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => None,
+        };
         Self {
             wg: level.generation().clone(),
             level,
@@ -347,6 +362,7 @@ impl CubicLodSampler {
             far_setup,
             plains: level_plains,
             structures,
+            late,
             refine,
             pool: None,
         }
@@ -1251,16 +1267,14 @@ impl CubeSampler for CubicLodSampler {
             far_setup: self.far_setup.clone(),
             plains: self.plains,
             structures: self.structures.clone(),
+            late: self.late.clone(),
             refine: self.refine.clone(),
             pool: self.pool.clone(),
         }))
     }
 
     fn late(&self) -> Option<Arc<dyn crate::lod::cube::LateContent>> {
-        if let Some(refine) = &self.refine {
-            return Some(refine.clone() as Arc<dyn crate::lod::cube::LateContent>);
-        }
-        (self.structures.clone()).map(|s| s as Arc<dyn crate::lod::cube::LateContent>)
+        self.late.clone()
     }
 }
 
