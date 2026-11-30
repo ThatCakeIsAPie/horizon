@@ -26,14 +26,14 @@ use crate::{
     mesher::SectionMesh,
     streaming::WorkerContext,
 };
-use horizon_core::position::SectionPos;
+pub use horizon_core::position::SectionPos;
 use horizon_world::registry::BlockStateId;
 use std::{
     cell::RefCell,
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -521,6 +521,12 @@ pub trait CubeSampler: Send {
     fn sea_surface(&self) -> Option<i32> {
         None
     }
+    /// The sea's surface (the top of its top water block + 1) the far view's light under
+    /// water is measured from (`lod::water_depth`): where a column's water goes on over a
+    /// node, it is taken to reach up to here. The sea surface by default.
+    fn water_surface(&self) -> Option<i32> {
+        self.sea_surface()
+    }
     /// Cubes that changed since this was last asked (the producer drops the
     /// nodes it kept in memory over them). Nothing by default.
     fn changes(&mut self) -> Changes {
@@ -719,12 +725,13 @@ impl FarView {
         Rule {
             in_view,
             out_of_view,
-            cone: Some(Cone::new(
-                self.forward,
-                self.half_diagonal() + self.turn_margin(),
-            )),
+            cone: Some(self.cone()),
             budget,
         }
+    }
+    /// The screen's cone of directions, widened by the turn margin.
+    pub fn cone(&self) -> Cone {
+        Cone::new(self.forward, self.half_diagonal() + self.turn_margin())
     }
 }
 
@@ -1106,6 +1113,21 @@ pub struct Plan {
     /// drawn, so making it whole meanwhile is wasted work
     /// (`HORIZON_FAR_LATE_SKIP_HELD`).
     pub held_keys: Vec<CubeKey>,
+    /// The wave ([`PlanInput::waves`]): the level the visible far view is
+    /// still bringing every over-target node to, the coarsest level an
+    /// over-target in-view node outside the near ring has reached (a node not
+    /// drawn yet has reached its parent's level). No node outside the near
+    /// ring starts a level finer than it. `None`: no node waits for one.
+    pub wave: Option<u8>,
+    /// Nodes the wave kept from starting a finer level (among `held`).
+    pub wave_held: usize,
+    /// The coarsest level a new split outside the near ring started from.
+    pub wave_min_split: Option<u8>,
+    /// The leaves the wave waits for (built at its level, not drawn yet).
+    pub wave_pending: usize,
+    /// The view on screen is at its target: the wave is the one behind the
+    /// player ([`Waves::view`]).
+    pub wave_behind: bool,
 }
 
 /// What the plan needs to draw the coarse far terrain as surface tiles
@@ -1147,6 +1169,22 @@ pub struct PlanInput<'a> {
     /// The east-west centre of the world's extent ([`in_world_around`]): 0 (vanilla's border),
     /// or on a level that wraps east-west [`wrap_centre`] of the camera.
     pub x_centre: i64,
+    /// With [`PlanInput::refined`]: refine in waves ([`plan_far`]).
+    /// `None`: each node steps on its own.
+    pub waves: Option<Waves>,
+}
+
+/// How a stepping plan refines in waves ([`PlanInput::waves`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waves {
+    /// Nodes within this many blocks of the camera (the near ring) are
+    /// outside the wave rule.
+    pub near: f64,
+    /// The screen (widened by the turn margin): the wave is the level the
+    /// nodes in it are at. Once they are all at their target, the rest of
+    /// the view (behind the player) refines in waves of its own. `None`:
+    /// every direction counts.
+    pub view: Option<Cone>,
 }
 
 /// The nodes `drawn` lists and every node holding one: what
@@ -1506,6 +1544,7 @@ pub fn plan_classified(
         surface: None,
         refined: None,
         x_centre: 0,
+        waves: None,
     })
 }
 
@@ -1518,7 +1557,77 @@ pub fn plan_classified(
 /// ([`plan_tiles`]) and the cube nodes fill the footprints it leaves them:
 /// a node under a tile is left out, a node that is partly under one splits
 /// (or, all rock, is left out: the tiles' skirts close the ground).
+///
+/// With [`PlanInput::waves`] the far view refines in waves, breadth
+/// first by level ([`Plan::wave`]): a node outside the near ring starts a
+/// finer level only once every over-target node in view has reached its
+/// level. A node that has a drawn finer node keeps it (built pieces stay;
+/// they wait for the wave instead), and forced splits (over or beside near
+/// ground, under a tile) ignore it. Planned twice when the first plan
+/// started a level the wave has not reached.
 pub fn plan_far(input: &PlanInput) -> Plan {
+    let first = plan_pass(input, None);
+    match (input.waves, first.wave, first.wave_min_split) {
+        (Some(_), Some(wave), Some(split)) if split < wave => {
+            let mut capped = plan_pass(input, Some(wave));
+            (capped.wave, capped.wave_pending, capped.wave_behind) =
+                (first.wave, first.wave_pending, first.wave_behind);
+            capped
+        }
+        _ => first,
+    }
+}
+
+/// The near ring of a wave plan ([`Waves::near`]) for the loaded
+/// box `loaded`: twice the loaded box's reach and the cube beyond it
+/// (`HORIZON_FAR_WAVE_NEAR` blocks; `HORIZON_FAR_WAVE=0`: no waves).
+pub fn wave_near(loaded: LoadedBox) -> Option<f64> {
+    if far_knob("HORIZON_FAR_WAVE", 1) == 0 {
+        return None;
+    }
+    let reach = f64::from(loaded.horizontal.max(0).saturating_add(2)) * 16.0;
+    match far_knob("HORIZON_FAR_WAVE_NEAR", 0) {
+        0 => Some(2.0 * reach),
+        blocks => Some(blocks as f64),
+    }
+}
+
+/// The wave of a stepping plan's `leaves` ([`Plan::wave`]), the leaves
+/// holding it there, and whether it is the wave behind the player
+/// ([`Plan::wave_behind`]): a leaf outside the near ring not drawn yet (nor
+/// holding a drawn node, `refined`) has reached its parent's level. The
+/// leaves on screen ([`Waves::view`]) count first; once none of them is
+/// building, the rest.
+pub fn wave_of(
+    leaves: &[CubeKey],
+    camera: [f64; 3],
+    waves: &Waves,
+    refined: &FxHashSet<CubeKey>,
+) -> (Option<u8>, usize, bool) {
+    let building = |on_screen: bool| {
+        leaves.iter().filter(move |&&k| {
+            !refined.contains(&k)
+                && k.distance(camera) > waves.near
+                && (!on_screen || waves.view.is_none_or(|c| c.meets(camera, k)))
+        })
+    };
+    let of = |on_screen: bool| {
+        let wave = building(on_screen).map(|k| k.level + 1).max();
+        let pending = wave.map_or(0, |w| building(on_screen).filter(|k| k.level + 1 == w).count());
+        (wave, pending)
+    };
+    match of(true) {
+        (None, _) if waves.view.is_some() => {
+            let (wave, pending) = of(false);
+            (wave, pending, wave.is_some())
+        }
+        (wave, pending) => (wave, pending, false),
+    }
+}
+
+/// One pass of [`plan_far`]: with `cap`, no node outside the near ring that
+/// has no drawn child starts a level finer than `cap` (it waits, held).
+fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
     let PlanInput {
         camera,
         max_distance,
@@ -1530,6 +1639,7 @@ pub fn plan_far(input: &PlanInput) -> Plan {
         surface,
         refined,
         x_centre,
+        waves,
     } = *input;
     let roots = root_nodes_around(camera, max_distance, x_centre);
     let max_distance = reach(max_distance);
@@ -1538,6 +1648,11 @@ pub fn plan_far(input: &PlanInput) -> Plan {
     let may_split = |node: CubeKey| refined.is_none_or(|r| r.contains(&node));
     let held = std::cell::Cell::new(0usize);
     let held_keys = std::cell::RefCell::new(Vec::<CubeKey>::new());
+    // Waves only where the plan steps (`refined`).
+    let waves = refined.and(waves);
+    let wave_near = waves.map(|w| w.near);
+    let wave_min_split = std::cell::Cell::new(None::<u8>);
+    let wave_held = std::cell::Cell::new(0usize);
     // The nodes holding a leaf of the last plan: the ones it split.
     let mut was_split = FxHashSet::<CubeKey>::default();
     for &leaf in previous {
@@ -1580,7 +1695,7 @@ pub fn plan_far(input: &PlanInput) -> Plan {
             Loaded::All => true,
             Loaded::Some => false,
             Loaded::None => match class(node) {
-                NodeClass::Air => true,
+                NodeClass::Air => !over_loaded_ground(node, center, loaded, is_loaded, class),
                 NodeClass::Rock => region == Region::Split,
                 NodeClass::Mixed => false,
             },
@@ -1618,6 +1733,16 @@ pub fn plan_far(input: &PlanInput) -> Plan {
             // far land only).
             Loaded::Some => split(true),
             Loaded::None => match class(node) {
+                // Over loaded ground: the cube right over the window's top holds the crowns of the trees whose
+                // trunks the near renderer draws (the terrain's bounds know no trees). Single cubes, made of
+                // the saved cubes, so the real crowns show.
+                NodeClass::Air if over_loaded_ground(node, center, loaded, is_loaded, class) => {
+                    if node.level == 0 {
+                        Fate::Leaf(distance, node)
+                    } else {
+                        split(true)
+                    }
+                }
                 NodeClass::Air => Fate::Pruned,
                 // Rock reaching under a tile: the tile's skirts close it.
                 NodeClass::Rock if region == Region::Split => Fate::Out,
@@ -1644,6 +1769,21 @@ pub fn plan_far(input: &PlanInput) -> Plan {
                     } else if ratio > 1.0 && !may_split(node) {
                         held.set(held.get() + 1);
                         held_keys.borrow_mut().push(node);
+                        Fate::Leaf(distance, node)
+                    } else if ratio > 1.0
+                        && wave_near.is_some_and(|near| distance > near)
+                        && !refined.is_some_and(|r| node.children().iter().any(|c| r.contains(c)))
+                        && {
+                            // A new split: the node starts a finer level.
+                            let min = wave_min_split.get().map_or(node.level, |m: u8| m.min(node.level));
+                            wave_min_split.set(Some(min));
+                            cap.is_some_and(|w| node.level < w)
+                        }
+                    {
+                        // The wave is coarser: it waits for the rest of the view.
+                        held.set(held.get() + 1);
+                        held_keys.borrow_mut().push(node);
+                        wave_held.set(wave_held.get() + 1);
                         Fate::Leaf(distance, node)
                     } else if ratio > 1.0 {
                         Fate::Split(Candidate {
@@ -1708,6 +1848,11 @@ pub fn plan_far(input: &PlanInput) -> Plan {
     out.leaves = leaves.into_iter().map(|(_, node)| node).collect();
     out.held = held.get();
     out.held_keys = held_keys.into_inner();
+    if let (Some(waves), Some(refined)) = (waves, refined) {
+        (out.wave, out.wave_pending, out.wave_behind) = wave_of(&out.leaves, camera, &waves, refined);
+    }
+    out.wave_min_split = wave_min_split.get();
+    out.wave_held = wave_held.get();
     out
 }
 
@@ -1763,9 +1908,12 @@ fn loaded_state(
 }
 
 /// Whether a node of level 1 up to [`PROBE_LEVEL`] that holds no loaded cube has one right beside it: a cube
-/// one step away in X or Z, in the node's own height range. Such a node splits down to single cubes, which are
-/// exact: a far voxel with the surface in it is solid whole, so its top stands up to a voxel above the
-/// ground, and where it met the near terrain that showed as a wall as tall as the voxel.
+/// one step away in X or Z, in the node's own height range, or right over or under its footprint. Such a node
+/// splits down to single cubes, which are exact: a far voxel with the surface in it is solid whole, so its top
+/// stands up to a voxel above the ground, and where it met the near terrain that showed as a wall as tall as
+/// the voxel. Over and under the window's top and bottom the single cubes are the saved ones
+/// (`of_saved_cubes`): a tree cut by the window's plane is whole, its crown (or trunk) drawn far from the
+/// world's own blocks, not a bare trunk under a generated cube.
 fn beside_loaded(
     node: CubeKey,
     center: SectionPos,
@@ -1797,6 +1945,54 @@ fn beside_loaded(
                 }
                 let cube = SectionPos::new(x0 + dx, y0 + dy, z0 + dz);
                 if inside(cube) && is_loaded(cube) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Right over and under the footprint.
+    for dy in [-1, side] {
+        for dz in 0..side {
+            for dx in 0..side {
+                let cube = SectionPos::new(x0 + dx, y0 + dy, z0 + dz);
+                if inside(cube) && is_loaded(cube) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a node up to [`PROBE_LEVEL`] that the terrain's bounds call air stands over loaded ground: a loaded
+/// cube right under it, or the one under that (a tall tree's trunk crosses a whole cube of air), that is not
+/// air. Trees on that ground reach into the node, so it is not pruned: it splits down to single cubes, drawn
+/// from the saved cubes (crowns and all), or empty.
+fn over_loaded_ground(
+    node: CubeKey,
+    center: SectionPos,
+    loaded: LoadedBox,
+    is_loaded: &dyn Fn(SectionPos) -> bool,
+    class: &dyn Fn(CubeKey) -> NodeClass,
+) -> bool {
+    if node.level > PROBE_LEVEL {
+        return false;
+    }
+    let side = 1_i32 << node.level;
+    let (x0, z0) = (node.x << node.level, node.z << node.level);
+    let bottom = node.y << node.level;
+    for y in [bottom - 1, bottom - 2] {
+        if (y - center.y).abs() > loaded.vertical {
+            continue;
+        }
+        for dz in 0..side {
+            for dx in 0..side {
+                let cube = SectionPos::new(x0 + dx, y, z0 + dz);
+                if (cube.x - center.x).abs() <= loaded.horizontal
+                    && (cube.z - center.z).abs() <= loaded.horizontal
+                    && is_loaded(cube)
+                    && class(CubeKey::containing(0, cube)) != NodeClass::Air
+                {
                     return true;
                 }
             }
@@ -1861,6 +2057,22 @@ const CACHE_NODES: usize = 1024;
 /// How often the plan is recomputed when the camera stays in one cube, for
 /// cubes that loaded or unloaded meanwhile.
 const REPLAN: Duration = Duration::from_millis(250);
+/// The longest a near section is held over an unloaded column for the far
+/// node over it ([`CubeLod::handover_ready`]): `HORIZON_FAR_HANDOVER_MS`,
+/// 8 seconds. A far node that never shows (the arena full) does not keep
+/// it forever.
+pub fn handover_limit() -> Duration {
+    far_ms("HORIZON_FAR_HANDOVER_MS", Duration::from_secs(8))
+}
+
+/// How long a wave waits on leaves that do not come in before the plan
+/// refines past it ([`CubeLod::wave_stuck`]).
+const WAVE_STUCK: Duration = Duration::from_secs(6);
+
+/// How soon the plan is redone after near sections were meshed or let go
+/// ([`CubeLod::set_near_revision`]): far ground leaves where near ground is
+/// drawn, and comes where it left, this soon.
+const NEAR_REPLAN: Duration = Duration::from_millis(50);
 /// How soon after a node comes in the plan is redone while nodes wait to
 /// refine a level ([`Plan::held`]): the pace the far view subdivides at.
 const REFINE_REPLAN: Duration = Duration::from_millis(100);
@@ -2210,6 +2422,19 @@ pub struct CubeLodStats {
     /// Planned nodes that would split but wait to be drawn first: the
     /// refining still to come, one level a plan.
     pub held: usize,
+    /// The wave's level ([`Plan::wave`]), and the nodes it holds back.
+    pub wave: Option<u8>,
+    pub wave_held: usize,
+    /// Each level the wave started, with the seconds since the far view
+    /// started (or last jumped) when it did; the last entry with `None`
+    /// once every node in view is at its target.
+    pub wave_times: [Option<f32>; MAX_CUBE_LEVEL as usize + 1],
+    /// Seconds from the same start until no node in view was over its target.
+    pub sharp_s: Option<f32>,
+    /// Walking away: near sections let go once the far node over them was
+    /// drawn whole, and those let go by the time limit ([`handover_limit`]).
+    pub handover_ready: u64,
+    pub handover_timeout: u64,
     /// Far nodes drawn over loaded near cubes now, and the longest any of
     /// them has been (milliseconds): the far view lingering over near ground.
     pub linger_nodes: usize,
@@ -2372,6 +2597,9 @@ pub struct GpuNode {
     pub states: Vec<u32>,
     /// [`CubeNode::content_hash`] of the CPU node it was made from.
     pub hash: Option<u64>,
+    /// The sea's surface the light under water is measured from
+    /// ([`CubeSampler::water_surface`], `lod::water_depth`).
+    pub water: Option<i32>,
 }
 
 /// What `CubeLod::take_gpu_nodes` hands the renderer.
@@ -3084,6 +3312,7 @@ fn bump(counter: &std::sync::atomic::AtomicU64, n: usize) {
 impl Shared {
     fn new() -> Self {
         Self {
+            _live: Live::new(&LIVE_SHARED),
             classes: Mutex::default(),
             classes_wake: Condvar::new(),
             queue: Mutex::default(),
@@ -3151,6 +3380,33 @@ struct Shared {
     near_epoch: Instant,
     /// What the far view did and wasted ([`Waste`]).
     waste: Waste,
+    /// Counts this state in [`live_far_views`] (held for its drop).
+    _live: Live,
+}
+
+static LIVE_VIEWS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_SHARED: AtomicUsize = AtomicUsize::new(0);
+
+/// Far-view octrees alive in the process, and their shared states (the node pool, the classes and
+/// the queues, which a thread still holding one keeps): both 0 once every world was left.
+pub fn live_far_views() -> (usize, usize) {
+    (LIVE_VIEWS.load(Ordering::Relaxed), LIVE_SHARED.load(Ordering::Relaxed))
+}
+
+/// One of [`live_far_views`]' counts while it lives.
+struct Live(&'static AtomicUsize);
+
+impl Live {
+    fn new(count: &'static AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------- planner
@@ -3291,6 +3547,11 @@ struct PlanJob {
     /// view sharpens step by step in front of the player (Lyle's design). On
     /// by default; `HORIZON_FAR_STEP=0` goes straight to the target instead.
     step: bool,
+    /// Refine in waves ([`PlanInput::waves`]); off while a wave is stuck
+    /// ([`CubeLod::wave_stuck`]).
+    waves: bool,
+    /// The screen the wave is for ([`Waves::view`], [`FarView::cone`]).
+    wave_view: Option<Cone>,
     /// Plan surface tiles at the coarse levels.
     surface: Option<SurfaceJob>,
     /// [`PlanInput::x_centre`].
@@ -3364,6 +3625,11 @@ struct PlanDone {
     held: usize,
     /// Those nodes ([`Plan::held_keys`]), also when the plan did not change.
     held_keys: Vec<CubeKey>,
+    /// [`Plan::wave`] and [`Plan::wave_held`].
+    wave: Option<u8>,
+    wave_held: usize,
+    wave_pending: usize,
+    wave_behind: bool,
     elapsed: Duration,
 }
 
@@ -3429,6 +3695,10 @@ fn plan_job(
         }),
         refined,
         x_centre: job.x_centre,
+        waves: refined.and(job.waves.then(|| wave_near(job.loaded)).flatten()).map(|near| Waves {
+            near,
+            view: job.wave_view,
+        }),
     })
 }
 
@@ -3508,6 +3778,10 @@ fn make_plan(
         tiles_limited: plan.tiles_limited,
         held: plan.held,
         held_keys: plan.held_keys,
+        wave: plan.wave,
+        wave_held: plan.wave_held,
+        wave_pending: plan.wave_pending,
+        wave_behind: plan.wave_behind,
         elapsed: Duration::ZERO,
     };
     if changed {
@@ -3731,6 +4005,8 @@ struct TileState {
 ///
 /// [`removed`]: CubeLod::removed
 pub struct CubeLod {
+    /// Counts this octree in [`live_far_views`] (held for its drop).
+    _live: Live,
     shared: Arc<Shared>,
     /// The level repeats east-west (the world map): the world's extent follows the camera
     /// ([`CubeLod::set_wraps`]).
@@ -3844,6 +4120,21 @@ pub struct CubeLod {
     refreshed_at: FxHashMap<CubeKey, Instant>,
     /// The leaves the last plan held back a level ([`Plan::held_keys`]).
     held_keys: FxHashSet<CubeKey>,
+    /// When the far view started (its first update, or the last jump), and
+    /// the wave's level last logged: `Horizon far wave` lines time each level.
+    wave_since: Option<Instant>,
+    wave_logged: (Option<u8>, bool),
+    /// The wave's level and the leaves it waits for, and when either last
+    /// moved ([`CubeLod::wave_stuck`]).
+    wave_progress: (Option<u8>, usize, Instant),
+    /// The renderer's near-mesh revision last seen ([`CubeLod::set_near_revision`])
+    /// and whether it moved since the last plan was asked for.
+    near_revision: u64,
+    near_dirty: bool,
+    /// When the plan in place was asked for (its loaded snapshot's time):
+    /// the near sections held over an unloaded column wait for a plan newer
+    /// than their unload ([`CubeLod::handover_ready`]).
+    plan_asked: Option<Instant>,
     /// Counts up when the holes, the coverage layer or the phase change, and
     /// the count the late content was last told at
     /// (`HORIZON_FAR_WHOLE_WHEN_COVERED`).
@@ -3958,6 +4249,7 @@ impl CubeLod {
     ) -> Self {
         let now = Instant::now();
         Self {
+            _live: Live::new(&LIVE_VIEWS),
             shared,
             wraps: false,
             results,
@@ -4024,6 +4316,12 @@ impl CubeLod {
             delivered_at: FxHashMap::default(),
             refreshed_at: FxHashMap::default(),
             held_keys: FxHashSet::default(),
+            wave_since: None,
+            wave_logged: (None, false),
+            wave_progress: (None, 0, now),
+            near_revision: 0,
+            near_dirty: false,
+            plan_asked: None,
             holes_version: 0,
             holes_told: u64::MAX,
             backend,
@@ -4032,6 +4330,16 @@ impl CubeLod {
 
     /// Whether the near terrain is loading: the far workers step behind it
     /// meanwhile and come back to normal priority once it is in.
+    /// The near renderer's mesh revision (`Renderer::section_meshed_revision`):
+    /// when it moves, near sections were meshed or let go, and the plan
+    /// (whose loaded cubes are the meshed ones) is redone soon.
+    pub fn set_near_revision(&mut self, revision: u64) {
+        if revision != self.near_revision {
+            self.near_revision = revision;
+            self.near_dirty = true;
+        }
+    }
+
     pub fn set_near_loading(&self, loading: bool) {
         self.shared.near_loading.store(loading, Ordering::Relaxed);
         if loading {
@@ -4501,6 +4809,10 @@ impl CubeLod {
                 .is_some_and(|a| distance(a.camera, camera) > JUMP)
         {
             self.jumped = Some(now);
+            self.wave_since = Some(now);
+            self.wave_logged = (None, false);
+            self.stats.wave_times = Default::default();
+            self.stats.sharp_s = None;
         }
         // With the descent on, the first plan waits for its first answer, and
         // a plan after a jump for a moment: a plan of nothing but unclassified
@@ -4518,6 +4830,9 @@ impl CubeLod {
                         || a.loaded != loaded
                         || now.saturating_duration_since(a.at) >= self.replan_every()
                         || refocused(&a.rule, &rule, view)
+                        || (self.near_dirty
+                            && now.saturating_duration_since(a.at)
+                                >= far_ms("HORIZON_FAR_NEAR_REPLAN_MS", NEAR_REPLAN))
                         || (self.held > 0
                             && self.delivered_since
                             && now.saturating_duration_since(a.at)
@@ -4539,6 +4854,7 @@ impl CubeLod {
                     now,
                 );
                 self.delivered_since = false;
+                self.near_dirty = false;
                 slot.job = Some(PlanJob {
                     epoch: self.epoch,
                     camera,
@@ -4549,6 +4865,8 @@ impl CubeLod {
                     previous: self.plan.clone(),
                     drawn: self.drawn_input(),
                     step: far_knob("HORIZON_FAR_STEP", 1) != 0,
+                    waves: !self.wave_stuck(now),
+                    wave_view: Some(view.cone()),
                     surface: self.tiles.on.then(|| SurfaceJob {
                         info: self.tiles.info.clone(),
                         sea_level: self.tiles.sea_level,
@@ -4938,6 +5256,76 @@ impl CubeLod {
         }
     }
 
+    /// Whether the wave has waited on the same leaves too long (one that
+    /// never comes in: failed, or starved): the next plan refines without
+    /// waves, and they come back once it moves (`HORIZON_FAR_WAVE_STUCK_MS`).
+    fn wave_stuck(&self, now: Instant) -> bool {
+        let (level, pending, since) = self.wave_progress;
+        level.is_some()
+            && pending > 0
+            && now.saturating_duration_since(since) >= far_ms("HORIZON_FAR_WAVE_STUCK_MS", WAVE_STUCK)
+    }
+
+    /// Logs each level the wave reaches (`Horizon far wave`), timed from the
+    /// far view's start: a level is reached when the wave moves past it.
+    /// `behind`: the view on screen is at its target and the wave is the one
+    /// behind the player ([`Plan::wave_behind`]); the times are the screen's.
+    fn log_wave(&mut self, wave: Option<u8>, behind: bool, held: usize, now: Instant) {
+        let since = *self.wave_since.get_or_insert(now);
+        if (wave, behind) == self.wave_logged {
+            return;
+        }
+        let at = now.saturating_duration_since(since).as_secs_f32();
+        match wave {
+            Some(level) if !behind => {
+                self.stats.wave_times[usize::from(level.min(MAX_CUBE_LEVEL))].get_or_insert(at);
+            }
+            _ => {
+                self.stats.sharp_s.get_or_insert(at);
+            }
+        }
+        match wave {
+            Some(level) => log::info!(
+                "Horizon far wave: level {level} {} at {at:.1} s ({held} nodes waiting for it, {} planned)",
+                if behind { "behind the player (the screen is sharp)" } else { "in progress" },
+                self.wanted.len()
+            ),
+            None => log::info!("Horizon far wave: done (every node at its target) at {at:.1} s"),
+        }
+        self.wave_logged = (wave, behind);
+    }
+
+    /// Counts the near sections let go over far nodes ([`CubeLod::handover_ready`]):
+    /// `ready` once the far node was whole, `timed_out` by the time limit.
+    pub fn note_handover(&mut self, ready: usize, timed_out: usize) {
+        self.stats.handover_ready += ready as u64;
+        self.stats.handover_timeout += timed_out as u64;
+    }
+
+    /// Whether the near section at `pos`, its column unloaded at `since` and
+    /// held drawn ([`crate::gfx::Renderer::cube_held`]), may go: a plan made
+    /// after the unload is in, and the far leaf it plans over the section is
+    /// handed out empty or drawn whole (`whole`), or it plans none there (air,
+    /// out of range). Walking away, the near ground stays until the far
+    /// ground replacing it shows: never a frame with neither.
+    pub fn handover_ready(
+        &self,
+        pos: SectionPos,
+        since: Instant,
+        whole: impl Fn(CubeKey) -> bool,
+    ) -> bool {
+        if !self.plan_asked.is_some_and(|at| at > since) {
+            return false;
+        }
+        let leaf = (0..=MAX_CUBE_LEVEL)
+            .map(|l| CubeKey::containing(l, pos))
+            .find(|k| self.wanted.contains(k));
+        match leaf {
+            None => true,
+            Some(key) => self.empty.contains(&key) || whole(key),
+        }
+    }
+
     /// Puts in a plan the planner made: the plan, its holes, and the queue.
     fn install(&mut self, done: PlanDone, now: Instant) {
         if done.epoch != self.epoch {
@@ -4953,6 +5341,16 @@ impl CubeLod {
         self.stats.held = done.held;
         // Before the early return: the held leaves change with an unchanged plan.
         self.held_keys = done.held_keys.iter().copied().collect();
+        self.plan_asked = self.asked.as_ref().map(|a| a.at);
+        self.stats.wave = done.wave;
+        self.stats.wave_held = done.wave_held;
+        let (level, pending, _) = self.wave_progress;
+        if done.wave != level || done.wave_pending < pending {
+            self.wave_progress = (done.wave, done.wave_pending, now);
+        } else {
+            self.wave_progress.1 = done.wave_pending;
+        }
+        self.log_wave(done.wave, done.wave_behind, done.wave_held, now);
         if !done.changed {
             return;
         }
@@ -6184,7 +6582,12 @@ fn work(
                     backend,
                     fetched.remove(&key),
                 )
-                .map(Product::Gpu),
+                .map(|node| {
+                    Product::Gpu(GpuNode {
+                        water: sampler.water_surface(),
+                        ..node
+                    })
+                }),
                 None => node(&shared, sampler.as_mut(), key, air, &kind).map(|node| {
                     mesh_hash = Some(node.content_hash());
                     if let Some(voxel) = node.as_uniform() {
@@ -6195,8 +6598,9 @@ fn work(
                     }
                     let mut mesh = SectionMesh::default();
                     let sea = sampler.sea_surface();
+                    let water = sampler.water_surface();
                     let timed = crate::geometry_stats::on().then(std::time::Instant::now);
-                    mesh::mesh_cube(&mut mesher, &node, air, sea, &context, &mut mesh);
+                    mesh::mesh_cube(&mut mesher, &node, air, sea, water, &context, &mut mesh);
                     mesh.sort_solid();
                     if let Some(t) = timed {
                         crate::geometry_stats::FAR_MESH_NS.add(t.elapsed().as_nanos() as u64);
@@ -6325,6 +6729,7 @@ fn gpu_from_node(node: &CubeNode, air: BlockStateId, backend: &GpuBackend) -> Op
         fluid_tops: node.fluid_tops().map(|tops| Box::new(*tops)),
         states,
         hash: Some(node.content_hash()),
+        water: None,
     })
 }
 
@@ -6367,6 +6772,7 @@ fn gpu_node(
             fluid_tops: None,
             states: Vec::new(),
             hash: None,
+            water: None,
         }),
         Some(Resident::Node(node)) => {
             debug_assert_eq!(node.key, key);
@@ -6415,6 +6821,9 @@ fn node(
     cache_put(shared, node.clone());
     Some(node)
 }
+
+#[cfg(test)]
+mod wave_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7442,6 +7851,10 @@ mod tests {
             tiles_limited: false,
             held: 0,
             held_keys: Vec::new(),
+            wave: None,
+            wave_held: 0,
+            wave_pending: 0,
+            wave_behind: false,
             elapsed: Duration::ZERO,
         };
         lod.install(done, Instant::now());
@@ -7466,6 +7879,7 @@ mod tests {
             surface: None,
             refined: refined.as_ref(),
             x_centre: 0,
+            waves: None,
         })
         .leaves
     }
@@ -7551,6 +7965,7 @@ mod tests {
                 surface: None,
                 refined: Some(&refined),
                 x_centre: 0,
+                waves: None,
             })
             .leaves
         };
@@ -8131,6 +8546,7 @@ mod tests {
             }),
             refined: None,
             x_centre: 0,
+            waves: None,
         })
     }
 
@@ -8300,6 +8716,8 @@ mod tests {
             previous: Arc::default(),
             drawn: Drawn::default(),
             step: false,
+            waves: false,
+            wave_view: None,
             surface: None,
             x_centre: 0,
         };
@@ -9059,6 +9477,57 @@ mod whole_world_tests {
         }
     }
 
+    /// Trees at the window's top and bottom planes: the far cubes right over and under the loaded ones are
+    /// single cubes (made of the saved cubes, crowns and trunks and all), also where the terrain's bounds call
+    /// the cube over the ground air (a crown is no terrain); air over air is still left out.
+    #[test]
+    fn far_cubes_over_and_under_the_window_are_single_cubes_crowns_and_all() {
+        let rule = Rule::distance(0.25);
+        let loaded = LoadedBox {
+            horizontal: 8,
+            vertical: 3,
+        };
+        // The window: cubes -2..=2 high. The ground (the surface) in cube 2 for x < 0, under the window
+        // (cube -3) for x >= 0: a slope cut by both planes.
+        let is_loaded = |p: SectionPos| p.x.abs() <= 6 && p.z.abs() <= 6 && p.y.abs() <= 2;
+        let ground = |x: i32| if x < 0 { 2 } else { -3 };
+        let class = |k: CubeKey| {
+            if k.level > 0 {
+                return NodeClass::Mixed;
+            }
+            match k.y.cmp(&ground(k.x)) {
+                std::cmp::Ordering::Greater => NodeClass::Air,
+                std::cmp::Ordering::Equal => NodeClass::Mixed,
+                std::cmp::Ordering::Less => NodeClass::Rock,
+            }
+        };
+        let plan = plan_classified([8.0, 8.0, 8.0], 4096.0, &rule, loaded, &is_loaded, &[], &class).leaves;
+        let set: FxHashSet<CubeKey> = plan.iter().copied().collect();
+        let (mut over, mut under) = (0, 0);
+        for z in -6..=6 {
+            for x in -6..=6 {
+                let above = SectionPos::new(x, 3, z);
+                let below = SectionPos::new(x, -3, z);
+                if x < 0 {
+                    // Over the top cube's ground: the crowns' cube, terrain air, drawn as one cube.
+                    assert!(set.contains(&CubeKey::containing(0, above)), "{above:?} over the ground");
+                    over += 1;
+                } else {
+                    // Over loaded air: nothing grows there, left out.
+                    assert!(
+                        !plan.iter().any(|k| k.contains_cube(above)),
+                        "{above:?} over air is drawn"
+                    );
+                    // Under the bottom: the ground with the trunks, one cube.
+                    assert!(set.contains(&CubeKey::containing(0, below)), "{below:?} under the window");
+                    under += 1;
+                }
+            }
+        }
+        assert_eq!((over, under), (6 * 13, 7 * 13));
+        disjoint(&plan);
+    }
+
     #[test]
     fn far_nodes_beside_loaded_cubes_are_single_cubes() {
         // A coarse rule: left to it, the nodes beside the loaded cubes would be whole voxels.
@@ -9101,6 +9570,83 @@ mod whole_world_tests {
         // Past that ring the rule decides again: coarser nodes stand.
         assert!(plan.iter().any(|k| k.level >= 2));
         disjoint(&plan);
+    }
+}
+
+/// A far view dropped (a world left) ends its threads and lets go of its state.
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    struct Nothing;
+    impl CubeSampler for Nothing {
+        fn node(&mut self, _key: CubeKey) -> Option<CubeNode> {
+            None
+        }
+        fn fork(&self) -> Option<Box<dyn CubeSampler>> {
+            None
+        }
+    }
+
+    /// The far view with its classifier and planner threads running the real loops, as
+    /// `CubeLod::new` starts them; `done` counts the threads that returned.
+    fn running(done: &Arc<AtomicUsize>) -> CubeLod {
+        let shared = Arc::new(Shared::new());
+        let (_tx, results) = mpsc::channel();
+        let classifier = {
+            let (shared, done) = (shared.clone(), done.clone());
+            thread::spawn(move || {
+                classify_loop(&shared, &mut Nothing);
+                done.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let planner = {
+            let (shared, done) = (shared.clone(), done.clone());
+            thread::spawn(move || {
+                plan_loop(&shared);
+                done.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        // Something for the classifier: it keeps a key queued until it looks.
+        classify_cached(&shared, CubeKey::new(4, 0, 0, 0));
+        CubeLod::assemble(
+            shared,
+            results,
+            vec![classifier, planner],
+            None,
+            None,
+            BlockStateId(0),
+        )
+    }
+
+    /// Leaving a world drops its far view: the threads have returned when the drop does, and
+    /// nothing holds the shared state (node pool, classes, queues) after; twice over, as a
+    /// join, leave, join, leave would.
+    #[test]
+    fn a_dropped_far_view_leaves_no_thread_and_no_state() {
+        for _ in 0..2 {
+            let done = Arc::new(AtomicUsize::new(0));
+            let lod = running(&done);
+            let state = Arc::downgrade(&lod.shared);
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(done.load(Ordering::SeqCst), 0, "the threads run while it lives");
+            drop(lod);
+            assert_eq!(done.load(Ordering::SeqCst), 2, "every thread returned");
+            assert!(state.upgrade().is_none(), "nothing keeps the shared state");
+        }
+    }
+
+    /// A count goes up while what it counts lives, and back to 0 after (the process-wide
+    /// [`live_far_views`] are these; other tests make far views at the same time, so this one
+    /// counts its own).
+    #[test]
+    fn a_live_count_comes_back_to_zero() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let a = Live::new(&COUNT);
+        let b = Live::new(&COUNT);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 2);
+        drop((a, b));
+        assert_eq!(COUNT.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -9167,6 +9713,10 @@ mod waste_tests {
             tiles_limited: false,
             held: held.len(),
             held_keys: held.to_vec(),
+            wave: None,
+            wave_held: 0,
+            wave_pending: 0,
+            wave_behind: false,
             elapsed: Duration::ZERO,
         };
         lod.install(done, Instant::now());
@@ -9333,6 +9883,10 @@ mod waste_tests {
             tiles_limited: false,
             held: 0,
             held_keys: Vec::new(),
+            wave: None,
+            wave_held: 0,
+            wave_pending: 0,
+            wave_behind: false,
             elapsed: Duration::ZERO,
         };
         lod.install(done, Instant::now());
@@ -9482,6 +10036,7 @@ mod waste_tests {
                 surface: None,
                 refined: Some(&refined),
                 x_centre: 0,
+                waves: None,
             })
         };
         // Nothing drawn: the roots wait.
@@ -9700,6 +10255,7 @@ mod world_plan_tests {
             surface: None,
             refined: Some(&drawn),
             x_centre: 0,
+            waves: None,
         });
         // The top nodes over the surface wait to be drawn, the ones under it
         // are rock: the whole world in the 8 roots, but for the nodes round
@@ -9731,6 +10287,7 @@ mod world_plan_tests {
             surface: None,
             refined: Some(&drawn),
             x_centre: 0,
+            waves: None,
         });
         assert_disjoint(&second.leaves);
         assert_eq!(

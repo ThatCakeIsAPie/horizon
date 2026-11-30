@@ -9,7 +9,7 @@ use horizon_client::fast_hash::FxHashSet;
 use horizon_client::lan::hub::Hub;
 use horizon_client::world::World;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -559,6 +559,61 @@ impl Game<'_> {
         }
     }
 
+    /// `horizon-ctl status`'s `memory`: the process (resident, the allocator's commit and live
+    /// heap), the GPU allocator, the far view (octrees and shared states alive, the node pool
+    /// and arenas, surface tiles), the Earth stores (alive, decoded tiles kept), what the title
+    /// keeps across worlds, and the threads by name. Cheap enough for every status; `memory` has
+    /// the full census.
+    pub(super) fn memory_status(&self) -> Value {
+        let (commit, peak) = horizon_threads::allocator_commit();
+        let live = horizon_threads::allocator_stats::live_bytes();
+        let resident = horizon_threads::process_memory::resident_bytes();
+        let gpu = self.renderer.as_ref().and_then(|r| r.gpu_memory_totals());
+        let (views, shared) = horizon_client_render::lod::cube::live_far_views();
+        let cube = self.cube_lod.as_ref().map(|lod| {
+            let s = lod.stats();
+            json!({
+                "pool_mb": mb(s.pool_bytes as usize),
+                "arena_mb": mb(s.arena_bytes as usize),
+                "tile_mb": mb(s.tile_bytes as usize),
+                "ready": s.ready,
+            })
+        });
+        let earth: serde_json::Map<String, Value> = horizon_earth::live::gauges()
+            .iter()
+            .map(|g| {
+                let v = json!({ "stores": g.stores(), "tiles": g.tiles(), "mb": mb(g.bytes()) });
+                (g.name.to_string(), v)
+            })
+            .collect();
+        json!({
+            "resident_mb": resident.map(mb),
+            "commit_mb": mb(commit),
+            "peak_commit_mb": mb(peak),
+            "live_heap_mb": live.map(mb),
+            "gpu_allocated_mb": gpu.map(|g| mb(g.0 as usize)),
+            "gpu_reserved_mb": gpu.map(|g| mb(g.1 as usize)),
+            // Each holds its generator, far cache, ring and writer threads.
+            "cubic_levels": horizon_client::cubic::live_levels(),
+            "far": {
+                "octrees": views,
+                "shared_states": shared,
+                "octree": cube,
+                "tiles_kept_mb": self.lod.as_ref().map_or(0.0, |lod| mb(lod.kept().1)),
+            },
+            "earth": {
+                "generators": horizon_world::cubic::earth::live_generators(),
+                "stores": earth,
+            },
+            "kept": {
+                "worldgen_bundles": horizon_client::vanillagen::shared_data_count(),
+                "loot_tables": horizon_client::structure_blocks::loot_data_kept(),
+                "live_features": super::growth::live_features_kept(),
+            },
+            "threads": thread_names(),
+        })
+    }
+
     pub(super) fn memory_report(&self) -> MemoryReport {
         let (commit, peak_commit) = horizon_threads::allocator_commit();
         let live = horizon_threads::allocator_stats::live_bytes();
@@ -686,6 +741,85 @@ impl Game<'_> {
     pub(super) fn memory_value(&self) -> Value {
         serde_json::to_value(self.memory_report()).unwrap_or(Value::Null)
     }
+}
+
+/// `heap-live start [KIB]`, `heap-live report [TOP] [DEPTH]`, `heap-live stop`: a sampled heap
+/// session whose report lists the call stacks of what is still allocated of what was allocated
+/// since `start` (one sample per KIB KiB on average, 256 by default).
+/// The process's threads by name, digits taken out (`Jobs 3` and `Jobs 7` count as `Jobs `):
+/// a thread a left world leaves running shows here. Linux only (empty elsewhere).
+fn thread_names() -> std::collections::BTreeMap<String, usize> {
+    let mut names = std::collections::BTreeMap::new();
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return names;
+    };
+    for task in tasks.flatten() {
+        if let Ok(name) = std::fs::read_to_string(task.path().join("comm")) {
+            let name: String = name.trim().chars().filter(|c| !c.is_ascii_digit()).collect();
+            *names.entry(name).or_insert(0) += 1;
+        }
+    }
+    names
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn heap_live_command(words: &[&str]) -> horizon_client::Result<Value> {
+    use horizon_threads::heap_live;
+    let num = |i: usize, default: usize| -> horizon_client::Result<usize> {
+        Ok(words.get(i).map(|s| s.parse()).transpose()?.unwrap_or(default))
+    };
+    match words.get(1).copied() {
+        Some("start") => {
+            let kib = num(2, 256)?.max(1);
+            if !heap_live::start(kib * 1024) {
+                return Err("a heap session already runs (a capture, or heap-live start)".into());
+            }
+            Ok(serde_json::json!({ "ok": true, "interval_kib": kib }))
+        }
+        Some("stop") => Ok(serde_json::json!({ "ok": heap_live::stop() })),
+        Some("report") => {
+            let (top, depth) = (num(2, 40)?, num(3, 14)?);
+            // Collected first: what was freed since shows as freed, not live.
+            horizon_threads::release_everywhere();
+            let profile = heap_live::snapshot().ok_or("no heap-live session; use heap-live start")?;
+            let stacks = heap_live::live_stacks(&profile, 4000, depth);
+            let live = profile.bytes(horizon_threads::profile::State::Live);
+            let by_function: Vec<Value> = heap_live::live_by_function(&stacks, top)
+                .into_iter()
+                .map(|(f, b)| serde_json::json!({ "mb": mb(b), "function": f }))
+                .collect();
+            let by_thread = {
+                let mut t: BTreeMap<&str, u64> = BTreeMap::new();
+                for s in &stacks {
+                    *t.entry(s.thread.as_str()).or_default() += s.bytes;
+                }
+                t.into_iter()
+                    .map(|(k, v)| (k.to_owned(), Value::from(mb(v))))
+                    .collect::<serde_json::Map<_, _>>()
+            };
+            let top_stacks: Vec<Value> = stacks
+                .iter()
+                .take(top)
+                .map(|s| serde_json::json!({ "mb": mb(s.bytes), "thread": s.thread, "frames": s.frames }))
+                .collect();
+            Ok(serde_json::json!({
+                "interval_kib": profile.interval / 1024,
+                "elapsed_s": profile.elapsed.as_secs_f64(),
+                "live_samples": profile.live_samples,
+                "live_mb": mb(live),
+                "allocated_mb": mb(profile.bytes(horizon_threads::profile::State::Alloc)),
+                "by_thread": by_thread,
+                "by_function": by_function,
+                "stacks": top_stacks,
+            }))
+        }
+        _ => Err("use: heap-live start [KIB] | report [TOP] [DEPTH] | stop".into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn heap_live_command(_: &[&str]) -> horizon_client::Result<Value> {
+    Err("heap-live samples the heap on Linux only".into())
 }
 
 #[cfg(test)]

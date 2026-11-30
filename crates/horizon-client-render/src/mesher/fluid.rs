@@ -17,7 +17,7 @@ use horizon_world::{
 use std::{convert::Infallible, sync::OnceLock};
 
 /// `FluidRenderer.MAX_FLUID_HEIGHT`.
-const MAX_HEIGHT: f32 = 0.888_888_9;
+pub(crate) const MAX_HEIGHT: f32 = 0.888_888_9;
 const EPSILON: f32 = 0.001;
 /// `super::step_index` of the unit steps of the padded index: one block east
 /// (+x), one south (+z), one up (+y).

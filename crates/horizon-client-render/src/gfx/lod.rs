@@ -1,7 +1,7 @@
 //! Far meshes share the terrain arenas and passes, with their actual bounds
 //! rather than the 16³ boxes used by the near-section residency walk.
 use super::{
-    Frustum, Renderer, SectionGpu, cube_far,
+    Frustum, Renderer, SectionGpu, SectionKey, cube_far,
     cube_gen::GpuBackend,
     surface_tile::{self, TileInfo as SurfaceInfo, TileKey as SurfaceKey},
 };
@@ -983,6 +983,83 @@ impl Renderer {
         }
     }
 
+    /// Lets go of the GPU far terrain itself, not only its tiles: the node pool, the quad arena,
+    /// the draws and the surface tile pool (hundreds of MB of device memory), and the generator's
+    /// pool they hold. For a world left: the next one makes its own (`use_gpu_cube_lods`).
+    pub fn drop_cube_lods(&mut self) {
+        self.clear_cube_lods();
+        self.cube_far = None;
+        self.surface_tiles = None;
+        self.surface_tiles_failed = false;
+        let held: Vec<SectionKey> = self.cube_held.keys().copied().collect();
+        self.release_cube_held(&held);
+    }
+
+    /// Whether cube far node `key` is drawn whole now (shown, faded in, not
+    /// going), on the GPU or the CPU path.
+    pub fn cube_node_whole(&self, key: CubeKey) -> bool {
+        if self.cube_far.as_ref().is_some_and(|far| far.whole(key)) {
+            return true;
+        }
+        let now = Instant::now();
+        self.lod_cubes.get(&key).is_some_and(|tile| {
+            tile.dying.is_none()
+                && tile
+                    .shown
+                    .is_some_and(|since| now.saturating_duration_since(since) >= FADE)
+        })
+    }
+
+    /// Cubic far terrain takes the near ground over where columns unload
+    /// (`cube_held`): on, a column that unloads keeps its sections drawn
+    /// whole, in front, until `release_cube_held` lets them go. Off, the
+    /// held ones go at once.
+    pub fn set_cube_handover(&mut self, on: bool) {
+        if self.cube_handover == on {
+            return;
+        }
+        self.cube_handover = on;
+        if !on {
+            let keys: Vec<SectionKey> = self.cube_held.keys().copied().collect();
+            self.release_cube_held(&keys);
+        }
+    }
+
+    /// The near sections held over unloaded columns (`set_cube_handover`),
+    /// with when each column unloaded.
+    pub fn cube_held(&self) -> impl Iterator<Item = (SectionKey, Instant)> + '_ {
+        self.cube_held.iter().map(|(&k, &t)| (k, t))
+    }
+
+    /// How many near sections are held (`cube_held`).
+    pub fn cube_held_len(&self) -> usize {
+        self.cube_held.len()
+    }
+
+    /// Lets held near sections go (`cube_held`): the far nodes over them are
+    /// drawn whole, so they go in this frame and nothing is left uncovered.
+    pub fn release_cube_held(&mut self, keys: &[SectionKey]) {
+        for &key in keys {
+            if self.cube_held.remove(&key).is_some() && self.lod_retiring.remove(&key) {
+                self.release_section(key);
+            }
+        }
+    }
+
+    /// Whether near section `key` has its mesh in: drawn, or empty.
+    pub fn section_meshed(&self, key: SectionKey) -> bool {
+        usize::try_from(key.1).is_ok_and(|sy| {
+            self.detail_columns
+                .get(&(key.0, key.2))
+                .is_some_and(|mask| mask.contains(sy))
+        })
+    }
+
+    /// Changes whenever `section_meshed` may answer otherwise.
+    pub fn section_meshed_revision(&self) -> u64 {
+        self.meshed_revision
+    }
+
     /// Queues what `CubeLod::update` and `CubeLod::removed` returned for
     /// `upload_cube_lods`, joining a job still uploading.
     pub fn queue_cube_lods(&mut self, meshes: Vec<(CubeKey, SectionMesh)>, removed: Vec<CubeKey>) {
@@ -1234,6 +1311,8 @@ impl Renderer {
             .iter()
             .copied()
             .filter(|key| !self.lod_cutout.contains(&(key.0, key.2)))
+            // Held for cubic far terrain: `release_cube_held` lets those go.
+            .filter(|key| !self.cube_held.contains_key(key))
             .collect();
         for key in released {
             self.lod_retiring.remove(&key);

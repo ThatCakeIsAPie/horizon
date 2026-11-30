@@ -52,7 +52,14 @@ pub fn translate_geometry(
     // The vertex's place isn't the fragment's through a geometry stage.
     gbuffers.water_patches = false;
     gbuffers.attributes = Vec::new();
-    let program = super::translate(&combined, fragment, Target::Buffers, Some(&gbuffers), true)?;
+    let program = super::translate(
+        &combined,
+        fragment,
+        Target::Buffers,
+        Some(&gbuffers),
+        true,
+        false,
+    )?;
     Ok((program, triangles))
 }
 

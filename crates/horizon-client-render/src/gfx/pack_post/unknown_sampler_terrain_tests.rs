@@ -94,6 +94,7 @@ fn unknown_samplers_and_colortex0_to_3_in_gbuffers_terrain_read_the_atlas() {
             }),
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

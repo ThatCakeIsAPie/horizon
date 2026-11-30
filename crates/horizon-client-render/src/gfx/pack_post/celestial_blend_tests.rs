@@ -69,6 +69,7 @@ fn the_sun_leaves_its_own_alpha_over_the_sky() {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: Some(sun),
             gui_size: SIZE,
             clouds: None,

@@ -102,6 +102,7 @@ void main() {
     assert!(post.terrain.is_some(), "{:?}", post.notes);
     let world = World {
         sprite_rects: &[],
+        sprite_colours: &[],
         atlas: None,
         material_maps: None,
         lightmap: map.clone(),

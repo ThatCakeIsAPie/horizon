@@ -444,8 +444,66 @@ enum Preload {
         thread: std::thread::JoinHandle<()>,
         left: Option<std::time::Instant>,
     },
-    /// A world opened: the data is the world's now, and stays.
+    /// A world opened: the data is the world's now, and stays while it is open.
     Used,
+    /// A world was left at `at` ([`world_left`]): its data goes and the memory goes back, at each
+    /// of [`RELEASE_AFTER_LEAVE`]; `released` of them are done.
+    Left {
+        at: std::time::Instant,
+        released: usize,
+    },
+}
+
+/// When, after a world was left, the memory it held is given back: at once (the drops the leave
+/// made), then twice more for what the world's threads drop as they finish (the server's writers,
+/// the far terrain's builders) and for the pool threads, which give back what they hold within
+/// `horizon_threads::RELEASE_POLL` of being asked.
+const RELEASE_AFTER_LEAVE: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_secs(6),
+    std::time::Duration::from_secs(20),
+];
+
+/// Gives back what a left world held, off the main thread (dropping the worldgen bundle and the
+/// allocator's trim take a while): with `forget`, the data every world shares and the title keeps
+/// otherwise (the worldgen bundle, loot tables, the registries and frames a server sends) first.
+/// The main thread collects its own heap here; mimalloc returns a page another thread freed only
+/// when its owner collects.
+fn give_memory_back(forget: bool) {
+    horizon_threads::collect_this_thread();
+    let spawned = std::thread::Builder::new()
+        .name("Memory release".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            if forget {
+                horizon_client::vanillagen::forget_shared_data();
+                horizon_client::structure_blocks::forget_loot_data();
+                super::growth::forget_live_features();
+                super::lan::sync::forget_sync_data();
+                super::lan::sync::forget_server_sources();
+                horizon_client::lan::conn::forget_shared_frames();
+            }
+            horizon_client::parallel::release_helpers();
+            horizon_threads::release_everywhere();
+            let (commit, _) = horizon_threads::allocator_commit();
+            log::info!(
+                "Horizon: memory given back after leaving a world in {:.0} ms ({:.0} MB committed)",
+                started.elapsed().as_secs_f64() * 1e3,
+                commit as f64 / 1048576.0
+            );
+        });
+    if let Err(e) = spawned {
+        log::warn!("Horizon: memory release thread: {e}");
+    }
+}
+
+/// A world was left for the title: what it read and held goes back over the next seconds
+/// (`RELEASE_AFTER_LEAVE`), as the title frames call [`preload_world_data`].
+pub(super) fn world_left() {
+    *PRELOAD.lock().unwrap_or_else(|e| e.into_inner()) = Preload::Left {
+        at: std::time::Instant::now(),
+        released: 0,
+    };
 }
 
 static PRELOAD: std::sync::Mutex<Preload> = std::sync::Mutex::new(Preload::Idle);
@@ -469,6 +527,19 @@ pub(super) fn preload_world_data(
     let mut preload = PRELOAD.lock().unwrap_or_else(|e| e.into_inner());
     match &mut *preload {
         Preload::Used => {}
+        Preload::Left { at, released } => {
+            if RELEASE_AFTER_LEAVE
+                .get(*released)
+                .is_some_and(|due| at.elapsed() >= *due)
+            {
+                give_memory_back(*released == 0);
+                *released += 1;
+            }
+            // The world screens preload again once the left world's data went.
+            if *released >= RELEASE_AFTER_LEAVE.len() || (on_world_screens && *released > 0) {
+                *preload = Preload::Idle;
+            }
+        }
         Preload::Idle if on_world_screens => {
             let resources = resources.to_owned();
             let data_source = data_source.clone();
@@ -1451,18 +1522,10 @@ pub(super) fn make_streaming(
             // Another vertical shard (docs/cubic-v2-plan.md, "Residency") is
             // the same terrain around a window of its own.
             {
-                let (weak, context) = (Arc::downgrade(&level), context.clone());
-                level.set_shard_maker(Box::new(move |window| {
-                    let level = weak
-                        .upgrade()
-                        .expect("a level makes its shards while it is alive");
-                    let terrain = Arc::new(horizon_client::cubic::CubicTerrain {
-                        inner: persistent.clone(),
-                        level,
-                        window,
-                    });
+                let context = context.clone();
+                level.set_shard_terrain(&persistent, move |terrain| {
                     Streaming::new(terrain, context.clone(), threads)
-                }));
+                });
             }
             Streaming::new(terrain, context, threads)
         } else {

@@ -328,6 +328,7 @@ fn early_shadow_image_writes_survive_clear_order_and_cache_hits() {
                 terrain: None,
                 block_ids: &[],
                 sprite_rects: &[],
+                sprite_colours: &[],
                 celestial: None,
                 gui_size: SIZE,
                 clouds: None,

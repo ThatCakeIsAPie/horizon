@@ -548,6 +548,16 @@ impl Game<'_> {
                 });
             }
         }
+        // A cubic world's /pregen running behind the game: its label and value.
+        if let Some(p) = horizon_client::cubic_pregen::running() {
+            let label = Text::translate("horizon.pregen.pause_row", &[]);
+            let value = Text::literal(format!("{:.0}%  {}", 100.0 * p.fraction(), p.line()));
+            let (lw, vw) = (atlas.font.width_text(&label), atlas.font.width_text(&value));
+            let x = ((w - lw - 8.0 - vw) / 2.0).floor();
+            let y = h - 16.0;
+            batch.text_styled(atlas, &label, x, y, 0xFFA0A0A0, true);
+            batch.text_styled(atlas, &value, x + lw + 8.0, y, u32::MAX, true);
+        }
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         // SpriteIconButton.withTootip: the label as a tooltip.
         if let Some(tip) = tooltip {

@@ -7,7 +7,7 @@ mod block_layers;
 pub use crate::render_geometry::Vertex;
 pub use block_layers::BlockLayerTable;
 pub use mod_api::client::mesher::TintSource;
-mod fluid;
+pub(crate) mod fluid;
 mod greedy;
 mod leaf_culling;
 mod lighting;

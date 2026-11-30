@@ -261,6 +261,7 @@ pub struct LandCoverStore {
     dir: PathBuf,
     capacity: usize,
     memory: Mutex<Memory>,
+    live: crate::live::Counted,
 }
 
 impl LandCoverStore {
@@ -277,6 +278,7 @@ impl LandCoverStore {
                 blank: Default::default(),
                 clock: 0,
             }),
+            live: crate::live::Counted::new(&crate::live::LAND_COVER),
         }
     }
 
@@ -831,6 +833,7 @@ impl LandCoverStore {
                 None => break,
             };
         }
+        self.live.set_tiles(memory.tiles.len());
     }
 
     /// Drops the least recently used files' index bytes from memory beyond [`MAX_FILES_IN_MEMORY`]; they come

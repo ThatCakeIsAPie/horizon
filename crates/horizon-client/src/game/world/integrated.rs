@@ -678,7 +678,10 @@ impl Game<'_> {
             new_world,
         });
         // Harnesses, control scripts and runs without a window go on with the world open.
-        if self.window.is_none() || super::synchronous_startup(&self.options) {
+        // `HORIZON_PREGEN_SPAWN=1` (hidden test games of Pregenerate Spawn)
+        // keeps the window drawing, so its loading screen can be shot.
+        let pregen_test = std::env::var_os("HORIZON_PREGEN_SPAWN").is_some_and(|v| v == "1");
+        if self.window.is_none() || (super::synchronous_startup(&self.options) && !pregen_test) {
             while self.integrated_starting.is_some() {
                 self.poll_integrated_start()?;
                 if self.integrated_starting.is_some() {
@@ -1093,7 +1096,7 @@ impl Game<'_> {
         };
         startup::time("server.lan_host", || self.lan_host(settings, net, config))?;
         let commands = self.allow_commands();
-        let pipe = {
+        {
             let host = self
                 .lan
                 .as_mut()
@@ -1106,8 +1109,7 @@ impl Game<'_> {
                 uuid: owner,
                 saved: Some(saved),
             });
-            host.hub.lan.connect_local()?
-        };
+        }
         self.serving = Some(Serving {
             flags: flags.clone(),
             tasks,
@@ -1121,6 +1123,25 @@ impl Game<'_> {
         view.start(Stage::LoadInitialChunks, 0);
         startup::time("server.prepare_levels", || self.prepare_levels())?;
         view.finish(Stage::LoadInitialChunks);
+        // Pregenerate Spawn (a new cubic world): terrain and far view saved
+        // before the player drops in.
+        // `HORIZON_PREGEN_SPAWN=1` runs it on any cubic world opened (hidden
+        // test games, which open a prepared folder rather than Create World).
+        if launch.create.as_ref().is_some_and(|c| c.pregen_spawn())
+            || std::env::var_os("HORIZON_PREGEN_SPAWN").is_some_and(|v| v == "1")
+        {
+            startup::time("server.pregen_spawn", || self.pregen_spawn(view));
+        }
+        // The window's connection opens only now: its login read times out
+        // after 10 s (`lan::conn::LOGIN_TIMEOUT`), and Pregenerate Spawn can
+        // take minutes.
+        let pipe = self
+            .lan
+            .as_mut()
+            .ok_or("the integrated server did not start")?
+            .hub
+            .lan
+            .connect_local()?;
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
         startup::time("server.settle_spawn", || self.settle_spawn())
     }

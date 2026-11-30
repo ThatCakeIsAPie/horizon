@@ -45,6 +45,7 @@ fn a_float_output_into_an_integer_buffer_writes_its_bits() {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

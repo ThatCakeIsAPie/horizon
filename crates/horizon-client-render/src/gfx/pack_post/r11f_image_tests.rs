@@ -42,6 +42,7 @@ fn an_r11f_image_is_stored_into_and_read_back() {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

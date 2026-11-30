@@ -301,8 +301,33 @@ pub struct ServerLoadView {
     has_progress: std::sync::atomic::AtomicBool,
     /// `statusView.get(x, z)` for x and z in `0..=2 * STATUS_RADIUS`.
     cells: std::sync::Mutex<Vec<Option<Status>>>,
+    /// Pregenerate Spawn (`cubic_pregen`): its 0 to 1 and its live line while
+    /// it runs before the player drops in.
+    pregen: std::sync::Mutex<Option<(f32, String)>>,
+    /// The loading screen's Skip: the player drops in with what is done.
+    pregen_skip: std::sync::atomic::AtomicBool,
 }
 impl ServerLoadView {
+    /// Pregeneration runs: `fraction` done, `line` under the bar.
+    pub fn set_pregen(&self, fraction: f32, line: String) {
+        *Self::lock(&self.pregen) = Some((fraction.clamp(0.0, 1.0), line));
+    }
+    /// Pregeneration is over (done or skipped).
+    pub fn end_pregen(&self) {
+        *Self::lock(&self.pregen) = None;
+    }
+    /// What a running pregeneration shows.
+    pub fn pregen(&self) -> Option<(f32, String)> {
+        Self::lock(&self.pregen).clone()
+    }
+    /// Skip pressed.
+    pub fn skip_pregen(&self) {
+        self.pregen_skip
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn pregen_skipped(&self) -> bool {
+        self.pregen_skip.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// `LevelLoadListener.start`.
     pub fn start(&self, stage: Stage, total_chunks: usize) {
         Self::lock(&self.tracker).start(stage, total_chunks);
@@ -617,6 +642,39 @@ pub fn draw_connecting(
         let label = Text::translate("gui.cancel", &[]);
         crate::ui::button(batch, atlas, x, y, 200.0, 20.0, &label, true, hover);
     }
+}
+
+/// Pregenerate Spawn's loading screen: the world-loading title and its bar
+/// over the whole job, `line` under it, and Skip (at [`pregen_skip`]).
+pub fn draw_pregen(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    fraction: f32,
+    line: &str,
+    cursor: (f32, f32),
+) {
+    draw(batch, atlas, None, Some(fraction));
+    let (w, h) = (batch.width, batch.height);
+    let (x_center, y_center) = ((w as i32) / 2, (h as i32) / 2);
+    let percent = format!("{}%  {line}", (fraction * 100.0).floor() as i32);
+    centered_line(
+        batch,
+        atlas,
+        &Text::literal(percent),
+        x_center,
+        y_center - 50 + 9 + 3 + 2 + 6,
+        opaque(0xA0A0A0),
+    );
+    let (x, y) = pregen_skip(w, h);
+    let hover = crate::ui::hovered(cursor, x, y, 200.0, 20.0);
+    let label = Text::translate("horizon.pregen.skip", &[]);
+    crate::ui::button(batch, atlas, x, y, 200.0, 20.0, &label, true, hover);
+}
+
+/// Pregenerate Spawn's Skip button corner, 200 x 20 (where
+/// `FileFixerProgressScreen` puts its Cancel).
+pub fn pregen_skip(w: f32, h: f32) -> (f32, f32) {
+    file_fixer_cancel(w, h)
 }
 
 /// `FileFixerProgressScreen`'s Cancel button corner on a GUI `w` x `h`:

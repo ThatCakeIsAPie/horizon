@@ -666,6 +666,13 @@ impl Game<'_> {
             "hello" => Ok(Some(hello())),
             "status" => Ok(Some(self.control_status())),
             "memory" => Ok(Some(self.memory_value())),
+            "heap-live" => Ok(Some(super::memory::heap_live_command(&words)?)),
+            "leave" => {
+                // The pause menu's "Save and Quit to Title" (or "Disconnect").
+                self.require_world()?;
+                self.close_world()?;
+                ok()
+            }
             "stall" => {
                 let millis: u64 = arg(1)?.parse()?;
                 if millis > 5000 {
@@ -673,6 +680,30 @@ impl Game<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(millis));
                 ok()
+            }
+            // `cubegen`: the owner level's cube generation counters (cubes the
+            // generator made and populations run, mean times), to tell terrain
+            // read from disk from terrain made (bl/pregen's probes).
+            "cubegen" => {
+                self.require_world()?;
+                fn stats(g: &Game<'_>) -> serde_json::Value {
+                    g.save.cubic.get().map_or(serde_json::Value::Null, |l| {
+                        let s = l.population_stats();
+                        json!({
+                            "generated": s.generated,
+                            "generate_us": s.generate_micros,
+                            "populations": s.populations,
+                            "populate_us": s.populate_micros,
+                        })
+                    })
+                }
+                Ok(Some(if let Some(server) = &self.integrated {
+                    server
+                        .call(move |g| g.in_owner_level(|g| stats(g)))
+                        .ok_or(super::integrated::NO_ANSWER)?
+                } else {
+                    stats(self)
+                }))
             }
             "simulation" => {
                 self.require_world()?;
@@ -1762,6 +1793,8 @@ impl Game<'_> {
                 .map(|e| self.shown_name_tags(glam::DVec3::from_array(e))),
         });
         status["lod"] = lod;
+        // Memory by part: the process, the far view, the Earth stores, what the title keeps.
+        status["memory"] = self.memory_status();
         // Fast flight's counters (flight_stats): the near pipeline's per-cube work, the
         // server's corrections, the client's holds at the loaded edge, and the near cubes
         // still on their way (window placeholders).
@@ -1857,6 +1890,18 @@ impl Game<'_> {
                         _ => None,
                     },
                 });
+                // Waves: the level the view is at now, the nodes waiting for it, when each
+                // level started and when the screen was sharp (seconds from the far view's
+                // start); walking away, near sections let go over drawn far nodes, and by the
+                // time limit. Set apart: one `json!` more is past the macro's recursion limit.
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("wave".into(), json!(s.wave));
+                    map.insert("wave_held".into(), json!(s.wave_held));
+                    map.insert("wave_times".into(), json!(s.wave_times));
+                    map.insert("sharp_s".into(), json!(s.sharp_s));
+                    map.insert("handover_ready".into(), json!(s.handover_ready));
+                    map.insert("handover_timeout".into(), json!(s.handover_timeout));
+                }
                 // The waste counters in a second `json!` (one is past the macro's recursion limit).
                 let waste = json!({
                     "jobs": s.jobs,

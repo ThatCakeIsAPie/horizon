@@ -6,8 +6,9 @@
 //!
 //! # What runs
 //!
-//! For the population of cube `c` (area `c * 16 + 8 .. c * 16 + 24` on each
-//! axis; the region is the 32 blocks from `c * 16`):
+//! For the population of cube `c` (area `c * 16 + 8 .. c * 16 + 24` across,
+//! the surfaces of cube `c` itself up, [`BAND`]; the region is the 32 blocks
+//! from `c * 16`):
 //!
 //! 1. A quick look at 16 columns of the area: no surface (all air or all
 //!    solid) means nothing to decorate.
@@ -19,6 +20,17 @@
 //!    heightmaps look at the 32 blocks of the region and answer only for a
 //!    surface block inside the area, so every surface belongs to exactly one
 //!    population (no tree is placed twice).
+//!
+//! # Whole trees
+//!
+//! A tree is placed whole or not at all: the tree feature refuses a tree
+//! taller than the room up to the region's top (vanilla's world-top check), and
+//! a leaf outside the region is never written. The area's surfaces are the
+//! region's lower cube ([`BAND`]), so every surface has 16 to 32 blocks over it:
+//! every tree but the giant ones (2 x 2 spruce, pine and jungle, up to 31) fits
+//! on every surface, the giants where they fit. With the surfaces in the middle
+//! cube (8 to 24 blocks over them, as before) a tall birch or fancy oak grew on
+//! the lower half of each cube's surfaces only.
 //!
 //! # Mask
 //!
@@ -33,7 +45,9 @@
 //! `freeze_top_layer` (snow on cold tops and leaves, ice on still water), run on the same region
 //! with a random of its own. The mask does not gate it; only the biome list does. The tops it finds are
 //! those of the whole region, so the population that sees a canopy's top snows it (the same layer from
-//! two populations is one layer), as long as the trees grew before that population's pass. Vanilla drops the
+//! two populations is one layer), as long as the trees grew before that population's pass. A later
+//! population's tree whose room holds that snow (on a neighbour's crown) is shorter or not placed, as
+//! vanilla's trees are beside a chunk decorated before them. Vanilla drops the
 //! temperature above sea level + 17; this pass hides that drop (the region's sea level is far above
 //! any block), so only a biome's own temperature decides. Earth's biomes already come from the real
 //! temperature at the real height. Without `with_snow` (the default) nothing changes.
@@ -42,8 +56,8 @@
 //!
 //! * The other decoration steps (ores and lakes are CubicWorldGen's own, caves are carved at
 //!   generation).
-//! * A feature that grows past the region (the tallest trees on a surface
-//!   high in the area) is cut at the region's top.
+//! * A giant tree (over 15 blocks) on a surface high in its cube is not
+//!   placed (it would grow past the region's top).
 //! * Order within the vanilla biome feature graph is approximated by the
 //!   first biome's order.
 
@@ -65,8 +79,11 @@ use crate::worldgen::live::LiveFeatures;
 const VEGETAL_STEP: usize = 9;
 /// The decoration step of the top layer (`GenerationStep.Decoration.TOP_LAYER_MODIFICATION`).
 const TOP_LAYER_STEP: usize = 10;
-/// The region is 2 cubes wide; the area a population decorates its middle.
+/// The region is 2 cubes wide; the area a population decorates its middle across.
 const REGION: i32 = 32;
+/// The surface blocks a population decorates, from the region's bottom: its lower cube, so a tree on any
+/// of them has 16 to 32 blocks of the region over it (see Whole trees).
+pub const BAND: (i32, i32) = (0, 16);
 /// The sea level the snow pass shows the features: so high that vanilla's height drop of the
 /// temperature (above sea level + 17) never applies.
 const SNOW_SEA_LEVEL: i32 = i32::MAX / 4;
@@ -209,8 +226,8 @@ impl Vegetation {
             seed: self.seed,
             sea_level: None,
         };
-        let origin = [min[0] + 8, min[1] + 8, min[2] + 8];
-        let surface = (min[1] + 8, min[1] + 24);
+        let origin = [min[0] + 8, min[1] + BAND.0 + 8, min[2] + 8];
+        let surface = (min[1] + BAND.0, min[1] + BAND.1);
         let mask = self.mask.as_deref();
         for (i, name) in order.iter().enumerate() {
             let bare = name.strip_prefix("minecraft:").unwrap_or(name);
@@ -299,13 +316,14 @@ impl Vegetation {
     }
 }
 
-/// Whether some sampled column of the area has air over solid in it.
+/// Whether some sampled column of the area has air over a solid block of the band in it.
 fn has_surface(world: &dyn CubeWorld, min: [i32; 3], air: u32) -> bool {
+    let (low, high) = (min[1] + BAND.0, min[1] + BAND.1);
     for dz in 0..4 {
         for dx in 0..4 {
             let (x, z) = (min[0] + 8 + dx * 4 + 1, min[2] + 8 + dz * 4 + 1);
-            let mut above_air = world.block([x, min[1] + 24, z]) == air;
-            for y in (min[1] + 7..min[1] + 24).rev() {
+            let mut above_air = world.block([x, high, z]) == air;
+            for y in (low..high).rev() {
                 let is_air = world.block([x, y, z]) == air;
                 if above_air && !is_air {
                     return true;

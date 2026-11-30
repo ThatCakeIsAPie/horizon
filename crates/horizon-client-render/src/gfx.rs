@@ -607,6 +607,7 @@ mod oit_features;
 pub(crate) mod output;
 mod output_apply;
 mod pack_atlas;
+mod sprite_colours;
 mod pack_center_depth;
 pub mod pack_draw;
 mod pack_entities;
@@ -1934,6 +1935,9 @@ pub struct Renderer {
     sprite_minimum_size: u32,
     /// Each sprite layer's own side, before the arrays scaled it up (`mipmap::Settings::native_size`).
     sprite_native: Vec<u32>,
+    /// Each sprite layer's average colour (`sprite_colours`), which far terrain carries under a
+    /// shader pack's far programs.
+    sprite_colours: Vec<u32>,
     /// The Mipmap Levels option (`set_mipmap_levels`), which sets a shader pack atlas's padding.
     mipmap_option: u32,
     indices: wgpu::Buffer,
@@ -1979,6 +1983,14 @@ pub struct Renderer {
     lod_cutout: crate::fast_hash::FxHashSet<(i32, i32)>,
     /// Removed sections of `lod_cutout` columns, released once tiles cover them.
     lod_retiring: crate::fast_hash::FxHashSet<SectionKey>,
+    /// Cubic far terrain hands the near ground over (`set_cube_handover`): a
+    /// column that unloads keeps its sections drawn (in `lod_retiring`) until
+    /// the far node over each is drawn whole (`release_cube_held`). When each
+    /// was held.
+    cube_handover: bool,
+    cube_held: FxHashMap<SectionKey, std::time::Instant>,
+    /// Changes whenever a section's mesh comes in or goes (`section_meshed`).
+    meshed_revision: u64,
     /// Removed sections fading out over far terrain (`leave_section`).
     lod_leaving: Vec<(SectionKey, std::time::Instant)>,
     /// Finished tile meshes `upload_lods` has yet to upload.
@@ -2155,6 +2167,17 @@ pub struct Renderer {
     shadow_translucent_scratch: Vec<(u64, [u32; 5], (u32, Option<u32>))>,
     /// Lava's sprite layers, which a pack's solid terrain draws (`pack_atlas::game_terrain`).
     pack_lava_layers: Vec<u16>,
+    /// Water's sprite layers (still and flowing): far tiles with one are `DH_BLOCK_WATER`
+    /// (`pack_atlas::far_inputs`).
+    pack_water_layers: Vec<u16>,
+    /// The game's far view distance in chunks (LOD Distance; 0: none, `lod::MAX_CHUNKS`: the
+    /// whole world), as the game last said (`set_far_view_chunks`).
+    far_view_chunks: u32,
+    /// Whether the loaded shader pack draws far terrain with its `dh_*` programs: its terrain
+    /// inputs then leave far tiles to them (`begin_pack_far`).
+    pack_far: bool,
+    /// Whether the pack being loaded has a `dh_terrain` program, whichever way `pack_far` fell.
+    pack_has_dh: bool,
     pub hud: HudRenderer,
     /// Vanilla's menu background blur, made on first use.
     menu_blur: Option<crate::menu_blur::MenuBlur>,
@@ -3434,6 +3457,7 @@ impl Renderer {
                 split,
             ),
         };
+        let sprite_colours = sprite_colours::layer_colours(&prepared.sprites, sprite_size, layers);
         let mut mip_levels = 1;
         let gl = adapter.get_info().backend == wgpu::Backend::Gl;
         // Keep every colour layer's companion, split by the same device limit. Native
@@ -5079,6 +5103,7 @@ impl Renderer {
             border_stale: false,
             sprite_minimum_size,
             sprite_native: sprite_mips.iter().map(|s| s.native_size).collect(),
+            sprite_colours,
             mipmap_option: 4,
             indices,
             index_quads,
@@ -5100,6 +5125,9 @@ impl Renderer {
             lod_cull_next: 0,
             lod_cutout: Default::default(),
             lod_retiring: Default::default(),
+            cube_handover: false,
+            cube_held: Default::default(),
+            meshed_revision: 0,
             lod_leaving: Vec::new(),
             lod_pending: None,
             lod_tracker: lod::LodTracker::default(),
@@ -5183,6 +5211,10 @@ impl Renderer {
             shadow_seen_scratch: crate::fast_hash::FxHashSet::default(),
             shadow_translucent_scratch: Vec::new(),
             pack_lava_layers: Vec::new(),
+            pack_water_layers: Vec::new(),
+            far_view_chunks: 0,
+            pack_far: false,
+            pack_has_dh: false,
             hud,
             menu_blur: None,
             post_effects: None,
@@ -6606,6 +6638,7 @@ impl Renderer {
         self.cube_overlap.clear();
         self.lod_cutout.clear();
         self.lod_retiring.clear();
+        self.cube_held.clear();
         self.lod_leaving.clear();
         self.lod_pending = None;
         self.lod_tracker.clear();
@@ -6773,6 +6806,10 @@ impl Renderer {
             .into_iter()
             .filter_map(map)
             .collect();
+        self.cube_held = std::mem::take(&mut self.cube_held)
+            .into_iter()
+            .filter_map(|(key, since)| Some((map(key)?, since)))
+            .collect();
         self.lod_leaving = std::mem::take(&mut self.lod_leaving)
             .into_iter()
             .filter_map(|(key, since)| Some((map(key)?, since)))
@@ -6914,6 +6951,9 @@ impl Renderer {
         } else {
             next.remove(key.1 as usize);
         }
+        if next != mask {
+            self.meshed_revision += 1;
+        }
         let complete = self.complete_column();
         if (mask == complete) != (next == complete) {
             self.detail_revision += 1;
@@ -6966,6 +7006,9 @@ impl Renderer {
     }
     pub fn remove_columns(&mut self, columns: impl IntoIterator<Item = (i32, i32)>) {
         let columns: Vec<(i32, i32)> = columns.into_iter().collect();
+        if !columns.is_empty() {
+            self.meshed_revision += 1;
+        }
         if let Some(copies) = &mut self.capture_copies {
             copies.remove_columns(&columns);
         }
@@ -6997,6 +7040,12 @@ impl Renderer {
             let retiring = !self.lod_cutout.is_empty() && self.lod_cutout.contains(&(x, z));
             for sy in 0..self.layout.sections() as i32 {
                 let key = (x, sy, z);
+                // Cubic far terrain comes in under it: drawn until that is whole.
+                let cube_hold = self.cube_handover && self.sections.contains(key);
+                if cube_hold {
+                    self.cube_held.insert(key, std::time::Instant::now());
+                }
+                let retiring = retiring || cube_hold;
                 block_entities |= self.block_entities.remove(&key).is_some();
                 self.block_entity_section_revisions.remove(&key);
                 self.block_entity_membership_revisions.remove(&key);
@@ -7282,6 +7331,8 @@ impl Renderer {
         if pack.is_none() {
             self.pack_atlas = None;
             self.pack_material_atlases = None;
+            self.pack_far = false;
+            self.pack_has_dh = false;
         }
         let instance = wgpu::vertex_attr_array![5=>Float32x4];
         let vertex = wgpu::VertexBufferLayout {
@@ -7304,6 +7355,7 @@ impl Renderer {
             let world = pack_post::World {
                 atlas: self.pack_atlas.as_ref().map(|a| (a.view.clone(), a.size())),
                 sprite_rects: &sprite_rects,
+                sprite_colours: &self.sprite_colours,
                 material_maps: self
                     .pack_material_atlases
                     .as_ref()
@@ -7535,6 +7587,7 @@ impl Renderer {
             .as_ref()
             .map(|a| [a[0].view.clone(), a[1].view.clone()]);
         let lightmap = self.lightmap_view.clone();
+        let sprite_colours = self.sprite_colours.clone();
         let gui_size = self
             .hud
             .atlas_texture
@@ -7569,6 +7622,7 @@ impl Renderer {
             let world = pack_post::World {
                 atlas,
                 sprite_rects: &sprite_rects,
+                sprite_colours: &sprite_colours,
                 material_maps,
                 lightmap,
                 gui_size,
@@ -7671,6 +7725,8 @@ impl Renderer {
         self.pack_atlas = None;
         self.pack_material_atlases = None;
         self.separate_ao = false;
+        self.pack_far = false;
+        self.pack_has_dh = false;
     }
     /// Sets whether shader pack terrain inputs pass vertex alpha to `hz_Color.a` (`separateAo=true`).
     pub fn set_separate_ao(&mut self, separate_ao: bool) {
@@ -7684,6 +7740,41 @@ impl Renderer {
     /// Lava's sprite layers (still and flowing), whose faces a pack's solid terrain draws.
     pub fn set_pack_lava_layers(&mut self, layers: Vec<u16>) {
         self.pack_lava_layers = layers;
+    }
+    /// Water's sprite layers (still and flowing), which a pack's far terrain gives `DH_BLOCK_WATER`.
+    pub fn set_pack_water_layers(&mut self, layers: Vec<u16>) {
+        self.pack_water_layers = layers;
+    }
+    /// The game's far view distance, in chunks: LOD Distance (0 off, `lod::MAX_CHUNKS` the whole
+    /// world), as the game draws far tiles out to it. Said every frame; shader pack decisions
+    /// and `dh*` uniforms follow it.
+    pub fn set_far_view_chunks(&mut self, chunks: u32) {
+        self.far_view_chunks = chunks.min(crate::lod::MAX_CHUNKS);
+    }
+    /// Whether the game has a far view (far tiles can exist).
+    pub fn far_view_on(&self) -> bool {
+        self.far_view_chunks > 0
+    }
+    /// The far view's distance in blocks, 0 without one (`pack_uniforms::far_view_blocks`).
+    pub fn far_view_blocks(&self) -> f32 {
+        pack_uniforms::far_view_blocks(self.far_view_chunks)
+    }
+    /// A pack starts loading, and `has_dh` says whether it has a `dh_terrain` program: its far
+    /// terrain is drawn by the `dh_*` programs when the game has a far view (`pack_far`, which
+    /// `pack_inputs` follows and the caller defines `DISTANT_HORIZONS` by). Returns `pack_far`.
+    pub fn begin_pack_far(&mut self, has_dh: bool) -> bool {
+        self.pack_has_dh = has_dh;
+        self.pack_far = has_dh && self.far_view_on();
+        self.pack_far
+    }
+    /// Whether the loaded pack's far terrain goes through `dh_*` programs (`begin_pack_far`).
+    pub fn pack_far(&self) -> bool {
+        self.pack_far
+    }
+    /// The far view turned on or off since a pack with `dh_terrain` loaded: the pack loads again,
+    /// as the game's far view is part of what it loads with. A pack without one never needs it.
+    pub fn pack_far_stale(&self) -> bool {
+        self.pack_has_dh && self.pack_far != self.far_view_on()
     }
     /// Runs the sky, material and post stages of one of Horizon's own shader packs from now
     /// on (`None`: no pack), with its options' values; replaces a `shaders/` pack. Returns the
@@ -7771,7 +7862,7 @@ impl Renderer {
                     index: "hz_indices[@]".to_owned(),
                 }
             });
-        horizon_shaders::GameInputs {
+        let inputs = horizon_shaders::GameInputs {
             terrain_geometry,
             entity_geometry: Some(pack_entities::geometry_inputs()),
             sky: Some(pack_sky::inputs()),
@@ -7782,7 +7873,13 @@ impl Renderer {
             lines: Some(pack_lines::inputs()),
             hand: Some(pack_hand::inputs()),
             ..pack_atlas::game_terrain(terrain, &self.pack_lava_layers, true)
-        }
+        };
+        pack_atlas::with_far(
+            inputs,
+            self.pack_far,
+            &self.pack_water_layers,
+            &self.pack_lava_layers,
+        )
     }
 
     fn pack_terrain_inputs(&mut self) -> Option<horizon_shaders::GbuffersInputs> {
@@ -8022,10 +8119,11 @@ impl Renderer {
     }
     /// The far plane the world is drawn with (`world_projection`): `depth_far` while a shader
     /// pack runs, which reads the world's depth and matrices with the finite lens it always
-    /// had; else none (`WORLD_FAR`), for terrain out to the planet's far side.
+    /// had (at most `pack_uniforms::PACK_LENS_FAR`, as its `gbufferProjection`); else none
+    /// (`WORLD_FAR`), for terrain out to the planet's far side.
     fn lens_far(&self, depth_far: f32) -> f32 {
         if self.shader_pack_kind().is_some() {
-            depth_far
+            pack_uniforms::pack_lens_far(depth_far)
         } else {
             WORLD_FAR
         }
@@ -12943,6 +13041,9 @@ impl Renderer {
                     }) {
                         return;
                     }
+                    // The far programs draw the camera's calls; the vertices' own drop lines
+                    // (`pack_atlas::with_far`) say which program keeps which.
+                    let list = list.camera_list();
                     match flat {
                         Some(flat) => {
                             let [shadow, shadow_translucent] = flat.shadow_calls;
@@ -12951,6 +13052,7 @@ impl Renderer {
                                 L::Translucent => flat.translucent_calls(),
                                 L::ShadowSolid => &flat.calls[shadow..shadow_translucent],
                                 L::ShadowTranslucent => flat.shadow_translucent_calls(),
+                                L::FarSolid | L::FarTranslucent => unreachable!("camera_list"),
                             };
                             match geometry {
                                 Some((instances, layout)) => {
@@ -12988,6 +13090,7 @@ impl Renderer {
                                 L::ShadowTranslucent => {
                                     (shadow_first + shadow_solid, shadow_translucent)
                                 }
+                                L::FarSolid | L::FarTranslucent => unreachable!("camera_list"),
                             };
                             self.draw_sections(rp, &self.indirect, 0, first, count);
                         }

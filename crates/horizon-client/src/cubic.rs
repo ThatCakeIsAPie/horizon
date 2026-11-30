@@ -626,6 +626,7 @@ impl CubicLevel {
         if let Some(cache) = &level.lod_cache {
             cache.set_wrap_period(level.wrap_period());
         }
+        LIVE_LEVELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         level.ring.start(Arc::downgrade(&level));
         Ok(level)
     }
@@ -818,6 +819,33 @@ impl CubicLevel {
     /// Lets the level make the streaming of other shards (`new_shard_streaming`).
     pub fn set_shard_maker(&self, maker: ShardMaker) {
         let _ = self.shard_maker.set(maker);
+    }
+
+    /// Lets the level make the streaming of other shards over `persistent` (the vanilla
+    /// generator with the level's save): `stream` makes a shard's streaming of its terrain. The
+    /// maker holds the level and `persistent` weakly. The save holds the level
+    /// (`SaveDir::cubic`), so a strong hold was a cycle that kept the whole level (its
+    /// generator, Earth stores, far cache, ring and writer threads) for the rest of the process
+    /// once its world was left. The primary shard's terrain holds both while the world is open.
+    pub fn set_shard_terrain<G: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        persistent: &Arc<crate::save::Persistent<G>>,
+        stream: impl Fn(Arc<CubicTerrain<G>>) -> crate::streaming::Streaming + Send + Sync + 'static,
+    ) {
+        let (level, persistent) = (Arc::downgrade(self), Arc::downgrade(persistent));
+        self.set_shard_maker(Box::new(move |window| {
+            let level = level
+                .upgrade()
+                .expect("a level makes its shards while it is alive");
+            let inner = persistent
+                .upgrade()
+                .expect("a level makes its shards while its world is open");
+            stream(Arc::new(CubicTerrain {
+                inner,
+                level,
+                window,
+            }))
+        }));
     }
 
     /// The streaming of a new shard around `window`: the same terrain, saves,
@@ -1919,7 +1947,16 @@ impl Drop for CubicLevel {
     fn drop(&mut self) {
         self.cancel_generation();
         self.send.lock().unwrap().take();
+        LIVE_LEVELS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+static LIVE_LEVELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Cubic levels alive in the process (`horizon-ctl status`): 0 at the title once every world was
+/// left. Each holds its generator (an Earth one's stores), far cache, ring and writer threads.
+pub fn live_levels() -> usize {
+    LIVE_LEVELS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The block Y to stand at over an Earth column whose ground is at `surface`
@@ -2843,6 +2880,53 @@ mod tests {
             pos: horizon_core::position::BlockPos::new(x, y, z),
             delay,
             priority: horizon_core::ticks::TickPriority::Normal,
+        }
+    }
+
+    /// A world's level with its save and the other shards' terrain set as a world opens
+    /// (`game/world/world_loading.rs`): once the world lets go of its terrain and save, the level
+    /// is gone, and its ring and writer threads end; twice, as a join, leave, join, leave would.
+    #[test]
+    fn a_left_worlds_level_is_dropped_with_its_threads() {
+        let Some(f) = Fixture::new("left-level") else {
+            eprintln!("no HORIZON_TEST_RESOURCES: skipped");
+            return;
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let assets = Arc::new(crate::assets::Assets::load(&root).expect("assets"));
+        for round in 0..2 {
+            let level = f.level();
+            let save = Arc::new(crate::save::SaveDir::new(
+                f.dir.join(format!("save-{round}")),
+                LevelShape::OVERWORLD,
+            ));
+            let _ = save.cubic.set(level.clone());
+            let persistent = Arc::new(crate::save::Persistent {
+                inner: Arc::new(()),
+                save,
+                registry: assets.clone(),
+                biomes: f.biomes.clone(),
+            });
+            level.set_shard_terrain(&persistent, |_terrain| unreachable!("no shard is made"));
+            let primary = CubicTerrain {
+                inner: persistent,
+                level,
+                window: shard_window(LevelShape::OVERWORLD),
+            };
+            let gone = Arc::downgrade(&primary.level);
+            let ring = Arc::downgrade(&primary.level.ring.shared);
+            let writer = Arc::downgrade(&primary.level.io);
+            drop(primary);
+            assert!(gone.upgrade().is_none(), "the level outlived its world");
+            // Each thread holds its state until it sees the level go.
+            let t = std::time::Instant::now();
+            while (ring.upgrade().is_some() || writer.upgrade().is_some())
+                && t.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(ring.upgrade().is_none(), "the ring's thread still runs");
+            assert!(writer.upgrade().is_none(), "the writer thread still runs");
         }
     }
 
@@ -3829,6 +3913,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
+    /// Trees at the window's top plane: with the cube holding a forest's ground the top of the window (read,
+    /// so its populations ran), the cube over it is saved with the crowns of the trunks that cross the plane.
+    /// The far view draws that cube from the save (`of_saved_cubes`, a single cube over the window by the plan),
+    /// so no trunk at the plane stands bare.
+    #[test]
+    fn the_cube_over_the_windows_top_is_saved_with_the_crowns_of_the_trunks_crossing_it() {
+        let Some(f) = Fixture::new("crowns-over-window") else {
+            eprintln!("no HORIZON_TEST_RESOURCES: skipped");
+            return;
+        };
+        let level = f.level_with_data(CubicKind::Custom, String::new());
+        let registry = f.assets.registry;
+        let generator = level.generation().generator.clone();
+        let name = |id: u32| registry.state(horizon_world::registry::BlockStateId(id)).map_or("", |s| s.name.as_str());
+        let upright_log = |id: u32| {
+            registry.state(horizon_world::registry::BlockStateId(id)).is_some_and(|s| {
+                s.name.ends_with("_log") && s.properties.get("axis").is_none_or(|a| a == "y")
+            })
+        };
+        let unpack_cube = |section: &Section| {
+            let mut out = Box::new([0u32; 4096]);
+            section.unpack(&mut *out);
+            out
+        };
+        let (mut crossing, mut crowned, mut chunks) = (0, 0, 0);
+        'search: for r in 0..24i32 {
+            for cz in -r..=r {
+                for cx in -r..=r {
+                    if cx.abs().max(cz.abs()) != r {
+                        continue;
+                    }
+                    chunks += 1;
+                    let Some(s) = generator.surface_y(cx * 16 + 8, cz * 16 + 8, 320) else {
+                        continue;
+                    };
+                    // The window's top: the cube holding the ground, read as a window's cubes are.
+                    let top = SectionPos::new(cx, s >> 4, cz);
+                    let cube = level.make_cube(top);
+                    let here = unpack_cube(&*cube.section);
+                    let mut over: Option<Box<[u32; 4096]>> = None;
+                    for z in 0..16usize {
+                        for x in 0..16usize {
+                            // A trunk crossing the plane: logs at the cube's top layer and the one under it.
+                            if !(upright_log(here[15 << 8 | z << 4 | x])
+                                && upright_log(here[14 << 8 | z << 4 | x]))
+                            {
+                                continue;
+                            }
+                            crossing += 1;
+                            let over = over.get_or_insert_with(|| {
+                                let up = SectionPos::new(top.x, top.y + 1, top.z);
+                                let section = level.saved_section(up).expect("the cube over the window is saved");
+                                unpack_cube(&*section)
+                            });
+                            let leaves = (0..16usize).any(|y| {
+                                (x.saturating_sub(3)..(x + 4).min(16)).any(|lx| {
+                                    (z.saturating_sub(3)..(z + 4).min(16))
+                                        .any(|lz| name(over[y << 8 | lz << 4 | lx]).ends_with("_leaves"))
+                                })
+                            });
+                            if leaves {
+                                crowned += 1;
+                            } else {
+                                eprintln!("bare trunk at {:?} {x} {z}", top);
+                            }
+                        }
+                    }
+                    if crossing >= 12 {
+                        break 'search;
+                    }
+                }
+            }
+        }
+        eprintln!("{chunks} chunks: {crossing} trunks cross the window's top, {crowned} crowned in the saved cube");
+        assert!(crossing >= 12, "trunks crossing the plane found ({crossing} in {chunks} chunks)");
+        assert_eq!(crowned, crossing, "every trunk crossing the window's top has its crown saved over it");
+        drop(level);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
     /// `/locate`, maps and structure spawns in Custom Cubic: the planner
     /// finds a village around the origin, the chunks under it reference
     /// its start (what `structures_at` and the spawner read), and in a world
@@ -3924,12 +4088,13 @@ mod tests {
             states: states.clone(),
         };
         let far = FarStructures::new(
-            structures.clone(),
+            Some(structures.clone()),
             Some(trees),
             g.generator.clone(),
             None,
             air,
-        );
+        )
+        .expect("structures");
         // The first cell around the origin with trees.
         let cells = [
             (0, 0),
@@ -4029,12 +4194,13 @@ mod tests {
             .min_by_key(|s| i64::from(s.chunk.x).pow(2) + i64::from(s.chunk.z).pow(2))
             .expect("a village within 1,024 blocks of the origin");
         let far = FarStructures::new(
-            structures.clone(),
+            Some(structures.clone()),
             None,
             level.generation().generator.clone(),
             None,
             air,
-        );
+        )
+        .expect("structures");
         let t = std::time::Instant::now();
         assert!(far.sketch_now(village), "{} sketched", village.name);
         eprintln!(

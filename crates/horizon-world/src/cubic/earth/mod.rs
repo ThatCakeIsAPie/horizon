@@ -51,6 +51,8 @@ mod polar_tests;
 #[cfg(test)]
 mod rules_tests;
 pub mod scale;
+#[cfg(test)]
+mod seam_tests;
 pub mod settings;
 pub mod structure_ground;
 #[cfg(test)]
@@ -72,7 +74,7 @@ mod worldmap_tests;
 
 pub use biome::{Biome, EarthBiomes};
 pub use far_trees::{FAR_TREE_RULES, FarBlocks, FarDecor, MAX_TREE_UP};
-pub use generator::{BIOME, EarthBlocks, EarthGenerator, Fill, NotReady};
+pub use generator::{BIOME, EarthBlocks, EarthGenerator, Fill, NotReady, live_generators};
 pub use gpu_window::{
     WINDOW_GPU_DEFAULT_ON, WINDOW_GPU_ENV, WindowGpu, WindowJob, WindowResult, WindowTicket,
     window_gpu_env_override, window_gpu_possible, window_gpu_wanted,

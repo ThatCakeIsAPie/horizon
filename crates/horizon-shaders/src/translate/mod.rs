@@ -252,7 +252,7 @@ pub fn translate_composite(
     fragment: &Preprocessed,
     target: Target,
 ) -> Result<Program, Vec<Error>> {
-    translate(vertex, fragment, target, None, false)
+    translate(vertex, fragment, target, None, false, false)
 }
 
 /// Translates a gbuffers-style program (`gbuffers_terrain`...) drawing the game's geometry
@@ -263,7 +263,32 @@ pub fn translate_gbuffers(
     target: Target,
     inputs: &GbuffersInputs,
 ) -> Result<Program, Vec<Error>> {
-    translate(vertex, fragment, target, Some(inputs), false)
+    translate(vertex, fragment, target, Some(inputs), false, false)
+}
+
+/// Translates `dh_shadow`: a shadow program (`translate_shadow`'s matrices, the shadow
+/// camera's: "the shadow pass retains the normal projection") drawing the far terrain, whose
+/// vertex stage may read `dhMaterialId` as [`translate_dh`]'s may. Spec 2.7.
+pub fn translate_dh_shadow(
+    vertex: &Preprocessed,
+    fragment: &Preprocessed,
+    inputs: &GbuffersInputs,
+) -> Result<Program, Vec<Error>> {
+    translate(vertex, fragment, Target::Buffers, Some(inputs), true, true)
+}
+
+/// Translates a Distant Horizons program (`dh_terrain`, `dh_water`) drawing the far terrain
+/// described by `inputs` into `target`: as [`translate_gbuffers`], but the projection of its
+/// compatibility matrices is the far view's (`dhProjection`, `dhProjectionInverse`), and a
+/// vertex stage may read `dhMaterialId` without declaring it (the attribute of that name in
+/// `inputs`, else 0). Spec 2.7.
+pub fn translate_dh(
+    vertex: &Preprocessed,
+    fragment: &Preprocessed,
+    target: Target,
+    inputs: &GbuffersInputs,
+) -> Result<Program, Vec<Error>> {
+    translate(vertex, fragment, target, Some(inputs), false, true)
 }
 
 /// Translates a shadow program (`shadow`, `shadow_water`...) drawing the game's geometry
@@ -274,7 +299,7 @@ pub fn translate_shadow(
     fragment: &Preprocessed,
     inputs: &GbuffersInputs,
 ) -> Result<Program, Vec<Error>> {
-    translate(vertex, fragment, Target::Buffers, Some(inputs), true)
+    translate(vertex, fragment, Target::Buffers, Some(inputs), true, false)
 }
 
 /// The matrices of the compatibility profile in a gbuffers-style program, from the frame's.
@@ -314,9 +339,14 @@ fn translate(
     target: Target,
     gbuffers: Option<&GbuffersInputs>,
     shadow: bool,
+    dh: bool,
 ) -> Result<Program, Vec<Error>> {
     let matrices = if shadow {
         GBUFFERS_MATRICES.replace("gbuffer", "shadow")
+    } else if dh {
+        // The far view's projection: `gbufferProjection` and its inverse become `dhProjection`
+        // and `dhProjectionInverse`; the view stays the frame's.
+        GBUFFERS_MATRICES.replace("gbufferProjection", "dhProjection")
     } else {
         GBUFFERS_MATRICES.to_owned()
     };
@@ -384,6 +414,10 @@ fn translate(
             "gbufferProjection",
             "gbufferProjectionInverse",
         ] {
+            if dh && !shadow && name.contains("Projection") {
+                uniforms.insert(name.replace("gbuffer", "dh"), "mat4".to_owned());
+                continue;
+            }
             uniforms.insert(name.to_owned(), "mat4".to_owned());
             if shadow {
                 uniforms.insert(name.replace("gbuffer", "shadow"), "mat4".to_owned());
@@ -511,6 +545,18 @@ fn translate(
     let chunk_fade = gbuffers
         .and_then(|g| g.attributes.iter().find(|(n, _)| n == "mc_chunkFade"))
         .filter(|_| uses_name(&vertex.code, "mc_chunkFade") && !v.globals.contains("mc_chunkFade"));
+    // A Distant Horizons program's `dhMaterialId` is implicit too: a vertex stage that reads it
+    // without declaring it gets the game's value (0 when the inputs give none). A pack's own
+    // `in int dhMaterialId;` is a declared attribute, which `inputs.attributes` supplies below.
+    let material_id = (dh
+        && uses_name(&vertex.code, "dhMaterialId")
+        && !v.globals.contains("dhMaterialId")
+        && !v.attributes.iter().any(|(n, ..)| n == "dhMaterialId"))
+    .then(|| {
+        gbuffers
+            .and_then(|g| g.attributes.iter().find(|(n, _)| n == "dhMaterialId"))
+            .map_or("0", |(_, value)| value.as_str())
+    });
     let header = |stage: &Stage| {
         let mut h = resources(&uniforms, &samplers, &images);
         match (alpha_test_ref, &part_ref) {
@@ -565,6 +611,9 @@ fn translate(
             if chunk_fade.is_some() {
                 h.push_str("float mc_chunkFade;\n");
             }
+            if material_id.is_some() {
+                h.push_str("int dhMaterialId;\n");
+            }
         }
         h.push_str(&stage.prelude());
         h
@@ -585,6 +634,9 @@ fn translate(
     }
     if let Some((_, value)) = chunk_fade {
         writeln!(vertex_main, "    mc_chunkFade = {value};").unwrap();
+    }
+    if let Some(value) = material_id {
+        writeln!(vertex_main, "    dhMaterialId = int({value});").unwrap();
     }
     if let Some((solid, _)) = parts {
         writeln!(vertex_main, "    hz_cutout = ({solid}) ? 0u : 1u;").unwrap();

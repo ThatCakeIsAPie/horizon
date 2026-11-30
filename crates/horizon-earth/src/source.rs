@@ -105,6 +105,7 @@ pub struct TileStore {
     /// Tiles the fetcher said can never be had, which [`TileStore::load_or_sea`] stands a flat tile in for.
     unavailable: Mutex<HashSet<TileId>>,
     sea: OnceLock<Arc<Tile>>,
+    live: crate::live::Counted,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,6 +131,7 @@ impl TileStore {
             inflight: Mutex::default(),
             unavailable: Mutex::default(),
             sea: OnceLock::new(),
+            live: crate::live::Counted::new(&crate::live::ELEVATION),
         }
     }
 
@@ -244,6 +246,7 @@ impl TileStore {
                 None => break,
             };
         }
+        self.live.set_tiles(memory.tiles.len());
     }
 }
 
@@ -294,6 +297,21 @@ mod tests {
     }
 
     const A: TileId = TileId { z: 4, x: 5, y: 6 };
+
+    /// The store's count of decoded tiles follows what it keeps, eviction included (the
+    /// process-wide `crate::live::ELEVATION` adds every store's).
+    #[test]
+    fn the_live_count_follows_the_tiles_kept() {
+        let dir = TempDir::new();
+        let (_, store) = make(&dir, 2);
+        let kept = |s: &TileStore| s.live.tiles();
+        assert_eq!(kept(&store), 0);
+        store.load(A).unwrap();
+        assert_eq!(kept(&store), 1);
+        store.load(TileId { z: 4, x: 6, y: 6 }).unwrap();
+        store.load(TileId { z: 4, x: 7, y: 6 }).unwrap();
+        assert_eq!(kept(&store), 2);
+    }
 
     #[test]
     fn a_second_load_does_no_fetch() {

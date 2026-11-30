@@ -238,6 +238,7 @@ impl Fixture {
                 terrain,
                 block_ids: &[],
                 sprite_rects: &[],
+                sprite_colours: &[],
                 celestial: None,
                 gui_size: [16, 16],
                 clouds: None,

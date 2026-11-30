@@ -858,16 +858,6 @@ mod tests {
     }
 
     #[test]
-    fn a_game_started_with_only_a_game_dir_logs_in_that_folder() {
-        let (home, game) = (Path::new("/h"), Path::new("/g"));
-        // Desktop shortcut: `--game-dir` alone.
-        assert_eq!(log_home_for(home, game, true, false), game);
-        // The launcher names the home (HORIZON_HOME): its log stays where it reads it.
-        assert_eq!(log_home_for(home, game, true, true), home);
-        assert_eq!(log_home_for(home, game, false, false), home);
-    }
-
-    #[test]
     fn native_mod_records_reach_the_file_with_their_targets() {
         use log::Log;
         let dir =

@@ -305,6 +305,19 @@ thread_local! {
 
 const CACHE_LIMIT: usize = 1 << 16;
 
+/// Empties this thread's caches: run where a thread gives memory back (`horizon_threads::on_release`),
+/// so a left world's columns and lattice corners do not stay on every pool thread.
+pub fn clear_thread_caches() {
+    CACHES.with(|c| *c.borrow_mut() = IntMap::default());
+}
+
+/// This thread's cached generators (each one's maps), for tests.
+pub fn thread_cache_count() -> usize {
+    CACHES.with(|c| c.borrow().len())
+}
+
+static REGISTER: std::sync::Once = std::sync::Once::new();
+
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The biome side of a generator: the lookup, the resolver and the blend.
@@ -349,6 +362,7 @@ impl BiomeBlend {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Caches) -> R) -> R {
+        REGISTER.call_once(|| horizon_threads::on_release(clear_thread_caches));
         CACHES.with(|c| {
             let mut all = c.borrow_mut();
             if all.len() > 8 && !all.contains_key(&self.id) {
@@ -509,6 +523,23 @@ mod tests {
             .map(|(i, n)| (*n, i as u32))
             .collect();
         BiomeBlend::new(columns, BiomeResolver::new(blocks, Vec::new()))
+    }
+
+    /// A thread's caches of a world's generator go when the thread gives memory back (after a
+    /// world was left), on a fresh thread so the test owns its caches.
+    #[test]
+    fn giving_memory_back_empties_the_threads_caches() {
+        std::thread::spawn(|| {
+            let b = blend(Arc::new(Split));
+            b.terrain_at(10, 10);
+            b.keep_corner((0, 0, 0), 1.0);
+            assert_eq!(thread_cache_count(), 1);
+            horizon_threads::release_free_memory();
+            assert_eq!(thread_cache_count(), 0);
+            assert_eq!(b.cached_corner((0, 0, 0)), None);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn picture(gpu: &Gpu, blend: &str) -> Vec<[u8; 4]> {
             terrain: None,
             block_ids: &[],
             sprite_rects: &[],
+            sprite_colours: &[],
             celestial: None,
             gui_size: SIZE,
             clouds: None,

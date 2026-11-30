@@ -263,7 +263,12 @@ pub fn loaded_loot_data(defaults: &ItemDefaults) -> Option<Arc<LootData>> {
         .and_then(|loaded| loaded.data.clone())
 }
 
-/// Let go of the loot data: for a preload no world used
+/// Whether the loot tables are kept (for `horizon-ctl status`).
+pub fn loot_data_kept() -> bool {
+    LOOT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Let go of the loot data: for a preload no world used, and after a world was left
 /// (game/world/world_loading.rs). The next `loot_data` loads it again.
 pub fn forget_loot_data() {
     *LOOT.lock().unwrap_or_else(|e| e.into_inner()) = None;

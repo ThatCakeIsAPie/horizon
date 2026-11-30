@@ -262,6 +262,32 @@ pub struct EarthGenerator {
     pub(super) window_gpu: super::gpu_window::WindowGpuSlot,
     /// What the far view's coarse levels keep ([`super::coarse`]).
     pub(super) coarse: super::coarse::CoarseState,
+    /// Counts this generator in [`live_generators`] (held for its drop).
+    _live: LiveGenerator,
+}
+
+static LIVE_GENERATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Earth generators alive in the process: 0 once every world using one was left (each holds its
+/// stores, memos and coarse levels).
+pub fn live_generators() -> usize {
+    LIVE_GENERATORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// An [`EarthGenerator`]'s count in [`live_generators`].
+struct LiveGenerator;
+
+impl LiveGenerator {
+    fn new() -> Self {
+        LIVE_GENERATORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for LiveGenerator {
+    fn drop(&mut self) {
+        LIVE_GENERATORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The final surfaces and the kinds of one cube column's 16 by 16 blocks (`z << 4 | x`).
@@ -344,6 +370,7 @@ impl EarthGenerator {
             column_memo: ColumnMemo::default(),
             window_gpu: super::gpu_window::WindowGpuSlot::default(),
             coarse: super::coarse::CoarseState::default(),
+            _live: LiveGenerator::new(),
         })
     }
 
@@ -1195,6 +1222,17 @@ impl EarthGenerator {
         };
         let fill = self.classify_heights(ymin, ymax, s_lo, s_hi);
         Ok(self.polar_fill(fill, polar, ymax, s_lo))
+    }
+
+    /// The lowest block height `floor` such that [`EarthGenerator::box_core`] proves air every box over the
+    /// columns of `r` whose bottom is at or over it ([`EarthGenerator::classify_heights`]: over the highest
+    /// surface the rules may raise, and not under the sea level). One elevation read for a whole column.
+    pub(super) fn air_floor_core(&self, a: Access, r: Rect) -> Result<i32, Gap> {
+        let (_, hi) = self.range_of(a, r)?;
+        let raise = if self.land.is_some() { MAX_RAISE } else { 0 };
+        let over = i64::from(self.vertical_block(hi)) + i64::from(raise) + 1;
+        let floor = over.max(i64::from(self.sea_level));
+        Ok(floor.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
     }
 
     /// The lowest block height `floor` such that [`EarthGenerator::box_core`] proves air every box over the
