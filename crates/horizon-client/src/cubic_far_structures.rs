@@ -18,7 +18,10 @@
 //! * Level 0 takes them exactly.
 //! * A coarser voxel shows the structure's most common block when the
 //!   structure fills at least 1/64 of it, whatever the terrain there (built
-//!   blocks win over natural ones, as item 5 asks).
+//!   blocks win over natural ones, as item 5 asks). A voxel of air also needs
+//!   the structure's blocks in it to span [`AIR_SPAN`] of its height, so the
+//!   one layer of a sunken ruin that pokes out of the sea does not stand up as
+//!   a whole coarse voxel (a lump 8 or 16 blocks tall in the far sea).
 //!
 //! The nodes' kept copies on disk are erased under the structure, so they
 //! are rebuilt with it. Villages, temples and monuments thus fill in over
@@ -1114,6 +1117,10 @@ impl CubeWorld for Scratch {
 /// A far voxel of `water` stays water: under the sea, a structure (an ocean ruin, a shipwreck,
 /// a meteor's crater) would fill a coarse voxel up through the surface, and the far view does
 /// not see under the water anyway.
+/// The share of a coarse voxel of air's height a structure's blocks in it must span to fill it
+/// (see the module docs): 0.5 keeps a house's walls and drops a ruin's top layer at the sea.
+pub const AIR_SPAN: f32 = 0.5;
+
 fn overlay(
     node: CubeNode,
     sketches: &[Arc<Sketch>],
@@ -1125,6 +1132,8 @@ fn overlay(
     let shift = u32::from(key.level);
     // Per voxel: (state, count) of the structure's blocks in it.
     let mut counts: HashMap<usize, Vec<(u32, u32)>> = HashMap::new();
+    // Per voxel: the lowest and highest block of the structure (not dug air) in it, from its bottom.
+    let mut spans: HashMap<usize, (i32, i32)> = HashMap::new();
     for sketch in sketches {
         for (pos, blocks) in &sketch.cubes {
             let o = [pos.x * 16, pos.y * 16, pos.z * 16];
@@ -1138,8 +1147,14 @@ fn overlay(
                     continue;
                 }
                 let v = [0, 1, 2].map(|a| ((p[a] - min[a]) >> shift) as usize);
-                let slot = counts.entry(CubeNode::index(v[0], v[1], v[2])).or_default();
+                let index = CubeNode::index(v[0], v[1], v[2]);
+                let slot = counts.entry(index).or_default();
                 let state = b & 0xF_FFFF;
+                if state != air {
+                    let dy = (p[1] - min[1]) & ((1 << shift) - 1);
+                    let e = spans.entry(index).or_insert((dy, dy));
+                    *e = (e.0.min(dy), e.1.max(dy));
+                }
                 match slot.iter_mut().find(|(s, _)| *s == state) {
                     Some(e) => e.1 += 1,
                     None => slot.push((state, 1)),
@@ -1173,6 +1188,12 @@ fn overlay(
         let built = states.iter().filter(|s| s.0 != air);
         let total: u64 = built.clone().map(|s| u64::from(s.1)).sum();
         if total < need {
+            continue;
+        }
+        if dense[index].state.0 == air
+            && let Some(&(lo, hi)) = spans.get(&index)
+            && ((hi - lo + 1) as f32) < AIR_SPAN * (1u32 << shift) as f32
+        {
             continue;
         }
         if let Some(&(state, _)) = built.max_by_key(|s| s.1) {
@@ -1271,7 +1292,35 @@ mod tests {
         assert_eq!(node.get(1, 0, 0).state, BlockStateId(1));
     }
 
+    /// A sunken ruin's top layer over the sea (one block in a coarse voxel of air) does not fill
+    /// the voxel; a wall as tall as the voxel does.
     #[test]
+    fn a_coarse_voxel_of_air_needs_the_structure_to_span_half_its_height() {
+        let key = CubeKey {
+            level: 3,
+            x: 0,
+            y: 0,
+            z: 0,
+        };
+        let air_node = || {
+            CubeNode::uniform(
+                key,
+                Voxel {
+                    state: BlockStateId(0),
+                    biome: 0,
+                },
+            )
+        };
+        let layer: Vec<([i32; 3], u32)> = (0..64).map(|i| ([i % 8, 0, i / 8], 5)).collect();
+        let (node, changed) = overlay(air_node(), &[sketch_at([0; 3], &layer)], 0, None);
+        assert!(!changed, "one layer of a sunken ruin");
+        assert_eq!(node.get(0, 0, 0).state, BlockStateId(0));
+        let wall: Vec<([i32; 3], u32)> = (0..8).map(|y| ([0, y, 0], 5)).collect();
+        let (node, changed) = overlay(air_node(), &[sketch_at([0; 3], &wall)], 0, None);
+        assert!(changed, "a wall as tall as the voxel");
+        assert_eq!(node.get(0, 0, 0).state, BlockStateId(5));
+    }
+
     #[test]
     fn a_far_voxel_of_water_stays_water_under_a_structure() {
         let water = 9;
