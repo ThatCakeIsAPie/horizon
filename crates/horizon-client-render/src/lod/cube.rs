@@ -1734,6 +1734,11 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
                     } else if ratio > 1.0
                         && wave_near.is_some_and(|near| distance > near)
                         && !refined.is_some_and(|r| node.children().iter().any(|c| r.contains(c)))
+                        // A split the last plan made stays while its eight are built: held
+                        // again, they were dropped unbuilt and planned again each time the
+                        // wave moved between the screen and the view behind (forest: 3x the
+                        // jobs, the far view sharp at 30 s instead of 15).
+                        && !was_split.contains(&node)
                         && {
                             // A new split: the node starts a finer level.
                             let min = wave_min_split.get().map_or(node.level, |m: u8| m.min(node.level));

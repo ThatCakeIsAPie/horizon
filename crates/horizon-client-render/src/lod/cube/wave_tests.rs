@@ -132,6 +132,12 @@ fn the_far_view_sharpens_level_by_level() {
         let building: Vec<CubeKey> = (plan.leaves.iter().copied())
             .filter(|k| !drawn.contains(k))
             .collect();
+        // Nothing planned last time is dropped before it is built (the camera
+        // does not move): a piece in the works stays, or the plan goes past it.
+        let now: FxHashSet<CubeKey> = refined_set(&plan.leaves);
+        for k in previous.iter().filter(|k| !drawn.contains(*k)) {
+            assert!(now.contains(k), "{k:?} was dropped before it was built (round {rounds})");
+        }
         if building.is_empty() {
             break;
         }
