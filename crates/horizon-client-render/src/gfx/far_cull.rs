@@ -10,8 +10,8 @@
 //!   water), `animated_layers(mask)`, `check(tiles, now)` (O(all), tests and debug
 //!   builds), `records()`, `cpu_len()`, `water_len()`.
 //! - [`FarCull`]: `supported(..)` / `new(device, hiz_layout)` (`None` with
-//!   `HORIZON_FAR_GPU_CULL=0` or a device without indirect counts; `HORIZON_FAR_HIZ=0`
-//!   leaves occlusion off), a pub field `records`, `prepare(device, uploads, encoder,
+//!   `HORIZON_FAR_GPU_CULL=0` or a device without indirect counts; occlusion only with
+//!   `HORIZON_FAR_HIZ=1`), a pub field `records`, `prepare(device, uploads, encoder,
 //!   &FarInputs, timing) -> bool` (apply + cull + phase 1's draw lists; `false`: draw
 //!   nothing of the far tiles on the GPU, the CPU walks them), `occluding()`,
 //!   `draw(pass, arena, page_group, phase, looks)` (phase 0, or 1 after `test`),
@@ -715,9 +715,11 @@ fn enabled() -> bool {
     std::env::var("HORIZON_FAR_GPU_CULL").as_deref() != Ok("0")
 }
 
-/// `HORIZON_FAR_HIZ=0` turns its occlusion test off.
-fn hiz_enabled() -> bool {
-    std::env::var("HORIZON_FAR_HIZ").as_deref() != Ok("0")
+/// The Hi-Z occlusion test is off unless `HORIZON_FAR_HIZ=1`: its pyramid, test and
+/// second world pass cost more GPU time than the tiles it hides save (walk frame
+/// -19% without it on a GTX 1070 Ti).
+pub(super) fn hiz_enabled() -> bool {
+    std::env::var("HORIZON_FAR_HIZ").as_deref() == Ok("1")
 }
 
 /// Phase 2's passes: the Hi-Z test and the draw lists of what it saw.
@@ -771,7 +773,8 @@ pub(super) struct FarCull {
 impl FarCull {
     /// `None` when it is turned off (`HORIZON_FAR_GPU_CULL=0`), the device cannot count
     /// draws on the GPU, the pipelines fail, or the memory for the buffers is missing.
-    /// `hiz_layout`: `Cull::hiz_read_layout`, for the occlusion test.
+    /// `hiz_layout`: `Cull::hiz_read_layout`, for the occlusion test (`None`: no occlusion;
+    /// the renderer passes it only with [`hiz_enabled`]).
     pub fn new(device: &wgpu::Device, hiz_layout: Option<&wgpu::BindGroupLayout>) -> Option<Self> {
         if !enabled()
             || !device.features().contains(
@@ -780,7 +783,6 @@ impl FarCull {
         {
             return None;
         }
-        let hiz_layout = hiz_layout.filter(|_| hiz_enabled());
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);

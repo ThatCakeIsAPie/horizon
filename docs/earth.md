@@ -656,8 +656,8 @@ The standing rule for all far-view work, Cubic and Earth:
   spawned), there are at most `threads - 2` far workers, and results are handed over within a per-frame budget.
   Knobs, for tuning: `HORIZON_FAR_WORKERS` (default threads - 2, max 8), `HORIZON_FAR_DELIVER_MAX` (256 nodes),
   `HORIZON_FAR_DELIVER_BYTES` (4 MiB), `HORIZON_FAR_DELIVER_US` (1000 us), `HORIZON_FAR_CACHE_MB` (in-memory node
-  cache, 192), `HORIZON_FAR_DISK_MB` (disk cache per world, 1024), `HORIZON_FAR_GPU_CULL=0` and `HORIZON_FAR_HIZ=0`
-  (CPU culling, no occlusion; to compare), `HORIZON_FAR_WHOLE_WHEN_COVERED=1` (skip the coarse pass where something
+  cache, 192), `HORIZON_FAR_DISK_MB` (disk cache per world, 1024), `HORIZON_FAR_GPU_CULL=0`
+  (CPU culling; to compare), `HORIZON_FAR_HIZ=1` (Hi-Z occlusion of far tiles; measured slower, off), `HORIZON_FAR_WHOLE_WHEN_COVERED=1` (skip the coarse pass where something
   is drawn; measured slower, off).
 - **GPU mesher.** With `gpuFarTerrain` on (and compute shaders, and no shader pack drawing terrain), Earth's far
   nodes, still sampled on the CPU, are uploaded into a node pool on the renderer's device

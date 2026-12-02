@@ -4849,7 +4849,12 @@ impl Renderer {
             &device.limits(),
             multi_draw,
         ) {
-            far_cull::FarCull::new(&device, cull.as_ref().and_then(|c| c.hiz_read_layout()))
+            far_cull::FarCull::new(
+                &device,
+                cull.as_ref()
+                    .and_then(|c| c.hiz_read_layout())
+                    .filter(|_| far_cull::hiz_enabled()),
+            )
         } else {
             None
         };
