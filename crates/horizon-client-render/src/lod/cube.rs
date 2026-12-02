@@ -1510,6 +1510,10 @@ pub fn plan_classified(
     })
 }
 
+/// Levels under a child that [`plan_far`] follows down to prove it left out (a node waiting to be drawn whose
+/// eight are all left out is left out too).
+const BARE_DEPTH: u8 = 3;
+
 /// The plan: a node `class` calls [`NodeClass::Air`] is left out with its
 /// whole subtree, one it calls [`NodeClass::Rock`] stays a leaf (nothing
 /// inside shows), unless it holds loaded cubes. A node splits by `rule` (with
@@ -1639,28 +1643,81 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
         _ => None,
     };
     let center = cube_of(camera);
+    // How far `node` (`distance` away) is over its target size: over 1, it splits (or waits to be drawn).
+    let ratio_of = |node: CubeKey, distance: f64| {
+        let merge = if was_split.contains(&node) {
+            MERGE
+        } else {
+            1.0
+        };
+        rule.factor(camera, node) * f64::from(node.size()) * merge / distance
+    };
     // Whether `node`, a child of a node of `region`, would be left out (`Fate::Out` or `Fate::Pruned`, below)
-    // when its parent splits.
-    let bare = |node: CubeKey, region: Region| -> bool {
-        if !in_world(node) || node.distance(camera) > max_distance {
-            return true;
+    // when its parent splits. A mixed node that waits to be drawn before it splits is left out too when each of
+    // its eight would be (`fate`'s rule), so that is followed down, [`BARE_DEPTH`] levels at most: stopping a
+    // level short, its parent was held, drawn, split into nothing and held again, every replan.
+    // One node's own answer: left out, kept, or left out only if each of its eight is (returns its region).
+    let bare_here = |node: CubeKey, region: Region, depth: u8| -> Result<Option<Region>, ()> {
+        if !in_world(node) {
+            return Ok(None);
+        }
+        let distance = node.distance(camera);
+        if distance > max_distance {
+            return Ok(None);
         }
         let region = match (&quadtree, region) {
             (None, _) | (Some(_), Region::Cubes) => Region::Cubes,
             (Some(q), _) => q.region(node),
         };
         if region == Region::Tiles {
-            return true;
+            return Ok(None);
         }
         match loaded_state(node, center, loaded, is_loaded) {
-            Loaded::All => true,
-            Loaded::Some => false,
+            Loaded::All => Ok(None),
+            Loaded::Some => Err(()),
             Loaded::None => match class(node) {
-                NodeClass::Air => !over_loaded_ground(node, center, loaded, is_loaded, class),
-                NodeClass::Rock => region == Region::Split,
-                NodeClass::Mixed => false,
+                NodeClass::Air if over_loaded_ground(node, center, loaded, is_loaded, class) => Err(()),
+                NodeClass::Air => Ok(None),
+                NodeClass::Rock if region == Region::Split => Ok(None),
+                NodeClass::Rock => Err(()),
+                NodeClass::Mixed
+                    if depth < BARE_DEPTH
+                        && region != Region::Split
+                        && node.level > 0
+                        && !beside_loaded(node, center, loaded, is_loaded)
+                        && ratio_of(node, distance) > 1.0
+                        && !may_split(node) =>
+                {
+                    Ok(Some(region))
+                }
+                NodeClass::Mixed => Err(()),
             },
         }
+    };
+    // Whether `node`, a child of a node of `region`, would be left out (`Fate::Out` or `Fate::Pruned`, below)
+    // when its parent splits. A mixed node that waits to be drawn before it splits is left out too when each of
+    // its eight would be (`fate`'s rule), so that is followed down, [`BARE_DEPTH`] levels at most: stopping a
+    // level short, its parent was held, drawn, split into nothing and held again, every replan. Each eight are
+    // looked at before any of them is followed down, so a kept one ends the walk early.
+    let bare = |node: CubeKey, region: Region| -> bool {
+        let mut stack = match bare_here(node, region, 0) {
+            Err(()) => return false,
+            Ok(None) => return true,
+            Ok(Some(region)) => vec![(node, region, 1u8)],
+        };
+        let mut deeper = Vec::new();
+        while let Some((node, region, depth)) = stack.pop() {
+            deeper.clear();
+            for c in node.children() {
+                match bare_here(c, region, depth) {
+                    Err(()) => return false,
+                    Ok(None) => {}
+                    Ok(Some(r)) => deeper.push((c, r, depth + 1)),
+                }
+            }
+            stack.extend_from_slice(&deeper);
+        }
+        true
     };
     let fate = |node: CubeKey, parent: Option<Region>| -> Fate {
         if !in_world(node) {
@@ -1712,13 +1769,7 @@ fn plan_pass(input: &PlanInput, cap: Option<u8>) -> Plan {
                 NodeClass::Mixed if beside_loaded(node, center, loaded, is_loaded) => split(true),
                 NodeClass::Mixed if node.level == 0 => Fate::Leaf(distance, node),
                 NodeClass::Mixed => {
-                    let merge = if was_split.contains(&node) {
-                        MERGE
-                    } else {
-                        1.0
-                    };
-                    let ratio =
-                        rule.factor(camera, node) * f64::from(node.size()) * merge / distance;
+                    let ratio = ratio_of(node, distance);
                     if ratio > 1.0
                         && !may_split(node)
                         && node.children().iter().all(|&c| bare(c, region))
@@ -7901,6 +7952,64 @@ mod tests {
             .parent();
         let class = |k: CubeKey| {
             if k.level < lone.level && ancestor(k, lone.level) == lone {
+                NodeClass::Air
+            } else {
+                NodeClass::Mixed
+            }
+        };
+        let plan = |drawn: &[CubeKey]| {
+            let refined = refined_set(drawn);
+            plan_far(&PlanInput {
+                camera,
+                max_distance: 3000.0,
+                rule: &Rule::distance(DETAIL),
+                loaded: BOX,
+                is_loaded: &nowhere,
+                previous: drawn,
+                class: &class,
+                surface: None,
+                refined: Some(&refined),
+                waves: None,
+            })
+            .leaves
+        };
+        let mut drawn = plan(&[]);
+        let mut seen = vec![drawn.clone()];
+        for _ in 0..40 {
+            let next = plan(&drawn);
+            if next == drawn {
+                break;
+            }
+            assert!(
+                !seen.contains(&next),
+                "the plan went back to an earlier one"
+            );
+            seen.push(next.clone());
+            drawn = next;
+        }
+        assert_eq!(plan(&drawn), drawn, "the plan settles");
+        assert!(
+            !drawn
+                .iter()
+                .any(|k| ancestor(*k, lone.level.max(k.level)) == lone || *k == lone)
+        );
+    }
+
+    #[test]
+    fn a_node_whose_grandchildren_are_air_is_left_out_not_held_back_and_forth() {
+        let camera = [100.5, 64.5, -40.5];
+        let nowhere = |_: SectionPos| false;
+        // A mixed node the target splits twice, whose children are mixed (and would wait to be drawn) and whose
+        // grandchildren are all air.
+        let lone = stepped(camera, None, &nowhere)
+            .into_iter()
+            .filter(|k| k.level >= 3)
+            .max_by(|a, b| a.distance(camera).total_cmp(&b.distance(camera)))
+            .unwrap()
+            .parent()
+            .parent();
+        let class = |k: CubeKey| {
+            if k.level + 1 < lone.level && ancestor(k, lone.level) == lone {
                 NodeClass::Air
             } else {
                 NodeClass::Mixed
